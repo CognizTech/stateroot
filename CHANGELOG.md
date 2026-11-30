@@ -5,6 +5,11 @@ StateRoot is pre-1.0 and milestones land as minor versions.
 
 ## Unreleased
 
+## v0.2.17 — 2026-11-30
+
+- Existing agent sessions can ask each other questions across forks. Replies return to the original session, with delivery recorded for both messages. Pi can wake an idle session. Other integrations deliver at supported hooks or through the session's inbox.
+- The VS Code and Cursor Workbench can find registered peer sessions and open questions and replies by exchange ID.
+- Merge staging can reconcile local capture frontiers and preserve delegation evidence while preparing the candidate.
 - OpenClaw integration follows the current host: the generated plugin sends
   the host or launch working directory explicitly (a general-purpose agent
   outside a project keeps the identity-only path), forwards the session key

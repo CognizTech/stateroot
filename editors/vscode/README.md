@@ -44,6 +44,10 @@ depend on the connected agent and its installed CLI.
 - **Fork:** use separate project copies for independent tasks while sharing useful knowledge.
 - **Merge:** ask your coordinator to review, check and combine the accepted work while preserving its history.
 
+When two agents are already working in this project, ask one to send the other a question through StateRoot. In **Work → Inspect peer messaging**, find registered sessions by harness and fork, copy an exact address for your agent, or open an exchange by its ID to see the question, reply and delivery status. This inspector requires StateRoot CLI **v0.2.17** or later.
+
+> Ask the backend agent on the other fork whether an empty search should return HTTP 200 and `[]`. Bring the reply back here and give me the exchange ID.
+
 ## What carries forward
 
 - **Personality and preferences:** how you want agents to address you, communicate and approach the work.

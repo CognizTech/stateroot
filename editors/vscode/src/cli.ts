@@ -20,6 +20,29 @@ export interface DelegationTargets {
   legacy: boolean;
 }
 
+interface PeerSession {
+  address: string;
+  harness: string;
+  session: string;
+  fork: string | null;
+}
+
+export function isPeerCommandUnavailable(error: unknown): boolean {
+  return error instanceof Error && (error as Error & { code?: number }).code === 2 &&
+    /unrecognized subcommand ['‘]peer['’]/.test(error.message);
+}
+
+export async function readPeerSessions(root: string): Promise<PeerSession[]> {
+  const rows = JSON.parse(await runCli(["peer", "list", "--json"], root, 10_000));
+  if (!Array.isArray(rows) || rows.some((row) =>
+    typeof row?.address !== "string" || !/^[0-9a-f]{32}$/.test(row.address) ||
+    typeof row.harness !== "string" || !row.harness || typeof row.session !== "string" ||
+    !row.session || (row.fork !== null && typeof row.fork !== "string"))) {
+    throw new Error("Invalid peer session list from the StateRoot CLI.");
+  }
+  return rows;
+}
+
 export async function readDelegationTargets(root: string): Promise<DelegationTargets> {
   let text: string;
   try {

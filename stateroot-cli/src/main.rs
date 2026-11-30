@@ -103,6 +103,7 @@ async fn main() -> anyhow::Result<()> {
     let update_allowed = !matches!(
         &cli.command,
         cli::Command::Hook(_)
+            | cli::Command::Peer(_)
             | cli::Command::McpStdio
             | cli::Command::SelfUpdate { .. }
             | cli::Command::Uninstall { .. }
@@ -141,6 +142,7 @@ async fn main() -> anyhow::Result<()> {
             )
             .await?;
         }
+        Command::Peer(args) => commands::peer::run(&ctx, args, actor.as_deref())?,
         Command::Session(args) => match args.action {
             SessionAction::Sync { harness } => commands::session::sync(&ctx, harness.as_deref())?,
             SessionAction::List { harness } => commands::session::list(&ctx, harness.as_deref())?,

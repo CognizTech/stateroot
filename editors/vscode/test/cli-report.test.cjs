@@ -14,8 +14,34 @@ Module._load = function(request, parent) {
   };
   return originalLoad.apply(this, arguments);
 };
-const { runCliReport, cliFailureMessage, readDelegationTargets } = require('../out/cli');
+const { runCliReport, cliFailureMessage, readDelegationTargets, readPeerSessions, isPeerCommandUnavailable } = require('../out/cli');
 Module._load = originalLoad;
+
+test('peer lookup preserves exact session and fork identity and diagnoses older CLIs', async () => {
+  const previous = cp.execFile;
+  const peers = [
+    { address: 'a'.repeat(32), harness: 'codex', session: 'native-one', fork: null },
+    { address: 'b'.repeat(32), harness: 'codex', session: 'native-two', fork: 'backend' },
+  ];
+  let stdout = JSON.stringify(peers);
+  let stderr = '';
+  cp.execFile = (_binary, args, options, callback) => {
+    assert.deepEqual(args, ['peer', 'list', '--json']);
+    assert.equal(options.cwd, '/fixture');
+    callback(stderr ? Object.assign(new Error('CLI failed'), { code: 2 }) : null, stdout, stderr);
+  };
+  try {
+    assert.deepEqual(await readPeerSessions('/fixture'), peers);
+    stdout = '[]';
+    assert.deepEqual(await readPeerSessions('/fixture'), []);
+    stdout = '[{"address":"missing-session"}]';
+    await assert.rejects(readPeerSessions('/fixture'), /Invalid peer session list/);
+    stderr = "error: unrecognized subcommand 'peer'";
+    await assert.rejects(readPeerSessions('/fixture'), isPeerCommandUnavailable);
+    stderr = 'not a registered fork';
+    await assert.rejects(readPeerSessions('/fixture'), error => !isPeerCommandUnavailable(error));
+  } finally { cp.execFile = previous; }
+});
 
 test('timeout identifies the limit and preserves command output', () => {
   const error = Object.assign(new Error('Command failed'), { killed: true, signal: 'SIGTERM' });

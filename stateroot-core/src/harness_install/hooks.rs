@@ -1020,6 +1020,8 @@ function envelope(api: any, ctx: any, event: any, extra: Dict = {}): Dict {
     own(event, "sessionId") ??
     own(event, "session_id");
   if (sessionId) payload.session_id = sessionId;
+  const nativeId = own(ctx, "sessionId") ?? own(event, "sessionId") ?? own(event, "session_id");
+  if (nativeId) payload.native_session_id = nativeId;
   const agentId = own(ctx, "agentId") ?? own(event, "agentId");
   if (agentId) payload.agent_id = agentId;
   const runId = own(ctx, "runId") ?? own(event, "runId");

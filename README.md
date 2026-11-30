@@ -206,6 +206,7 @@ You direct the work; the agents handle checkpoints, shared plans and handoffs. I
 | Plan now, implement elsewhere | “Record a shared StateRoot plan for this task. I will review it before another agent implements it.” |
 | Delegate a bounded task | “Delegate this review to Codex through StateRoot and bring back its findings.” |
 | Work in parallel | “Give these independent tasks separate StateRoot forks. Track each agent's progress.” |
+| Ask an agent on another fork | “Ask the backend agent on its current fork whether an empty search should return HTTP 200 and `[]`. Bring the reply back here.” |
 | Bring the results together | “Review the completed forks, resolve conflicts, run the relevant checks and merge the accepted work.” |
 | Recover an earlier state | “Show what changed since the last good root and restore that state.” |
 | Carry a correction forward | “Remember this preference in StateRoot so the other agents follow it too.” |

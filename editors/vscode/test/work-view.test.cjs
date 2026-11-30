@@ -20,6 +20,15 @@ const BASE = {
   integrationStale: false,
 };
 
+test("Work opens the on-demand peer messaging inspector", () => {
+  const { panel, posted, push } = loadWorkbench();
+  assert.match(push(BASE), /data-act="inspectPeers">Inspect peer messaging/);
+  panel.listeners.click({ target: { nodeType: 1, closest: () => ({
+    getAttribute: key => key === "data-act" ? "inspectPeers" : null,
+  }) } });
+  assert.equal(posted.at(-1).type, "inspectPeers");
+});
+
 test("lineage keeps graph rails and makes missing topology actionable", () => {
   const { push } = loadWorkbench();
   const roots = [{ id: "a".repeat(40), parents: [], mainline: true }];

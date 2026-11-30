@@ -473,6 +473,9 @@ pub async fn run(ctx: &Ctx, event: &str, harness: &str) -> anyhow::Result<u8> {
         && preinvocation_mid_turn(&payload)
         && antigravity_mid_turn_settled(ctx, quirk, project_dir.as_deref(), &payload)
     {
+        if let Some(project) = &project_dir {
+            HookContext::default().emit(ctx, quirk, canonical, project, &payload);
+        }
         return Ok(0);
     }
 
@@ -506,6 +509,8 @@ pub async fn run(ctx: &Ctx, event: &str, harness: &str) -> anyhow::Result<u8> {
                     && post_tool_needs_identity(ctx, quirk, project_dir, &payload);
                 if prompt_injects || post_tool_reanchors {
                     resume_output(ctx, quirk, canonical, project_dir, &payload).await?;
+                } else if !delegated_child && peer_event_delivers(quirk, canonical) {
+                    HookContext::default().emit(ctx, quirk, canonical, project_dir, &payload);
                 }
                 Ok(code)
             }
@@ -907,6 +912,34 @@ fn identity_event_marks(quirk: &registry::HarnessQuirk, canonical: &str) -> bool
     }
 }
 
+fn peer_event_delivers(quirk: &registry::HarnessQuirk, event: &str) -> bool {
+    quirk.delivery().tier == registry::DeliveryTier::Automatic
+        && (identity_event_marks(quirk, event)
+            || (matches!(quirk.id, "claude-code" | "codex") && event == "post_tool_use"))
+}
+
+fn peer_project_matches(quirk: &registry::HarnessQuirk, project: &Path, payload: &Value) -> bool {
+    let explicit = [
+        "cwd",
+        "project_dir",
+        "projectDir",
+        "workspace_dir",
+        "workspace_roots",
+        "workspacePaths",
+    ]
+    .iter()
+    .any(|key| payload.get(*key).is_some_and(|value| !value.is_null()));
+    if !explicit {
+        return true;
+    }
+    hermes_terminal_project(quirk)
+        .or_else(|| payload_project_dir(payload).and_then(|dir| find_project_root(&dir)))
+        .or_else(|| kimi_session_project(quirk, payload))
+        .is_some_and(|root| {
+            stateroot_core::path_identity::same_directory(&root, project).unwrap_or(false)
+        })
+}
+
 fn append_handoff_work(work: &mut String, handoff: &Value, project_dir: &Path) {
     let lineage = stateroot_core::roots::compose_digest_section(project_dir);
     if !lineage.is_empty() {
@@ -1066,6 +1099,7 @@ fn hook_digest_with_identity(
     assemble_hook_context(config_dir, project_dir, harness_id, identity).map(|context| context.full)
 }
 
+#[derive(Default)]
 struct HookContext {
     full: String,
     working: Vec<String>,
@@ -1074,13 +1108,62 @@ struct HookContext {
 
 impl HookContext {
     fn emit(
-        self,
+        mut self,
         ctx: &Ctx,
         quirk: &registry::HarnessQuirk,
         canonical: &str,
         project_dir: &Path,
         payload: &Value,
     ) -> bool {
+        let ordinary_context = !self.full.is_empty();
+        let can_deliver = peer_event_delivers(quirk, canonical);
+        let peer = if can_deliver && peer_project_matches(quirk, project_dir, payload) {
+            super::peer::observed(project_dir, quirk.id, payload).unwrap_or_else(|err| {
+                note!("peer registration unavailable: {err}");
+                None
+            })
+        } else {
+            None
+        };
+        let presentation = peer.as_ref().and_then(|(mail, p)| {
+            mail.try_presentation(p).unwrap_or_else(|err| {
+                note!("peer inbox unavailable: {err}");
+                None
+            })
+        });
+        let pending = peer
+            .as_ref()
+            .filter(|_| presentation.is_some())
+            .and_then(|(mail, p)| {
+                mail.inbox(p, 1)
+                    .unwrap_or_else(|err| {
+                        note!("peer message unavailable: {err}");
+                        Vec::new()
+                    })
+                    .pop()
+            });
+        let notice = pending.as_ref().map(super::peer::notice);
+        let mut block = String::new();
+        if ordinary_context {
+            if let Some((_, p)) = &peer {
+                block = format!("Your StateRoot peer address is {}.", p.address);
+            }
+        }
+        if let Some(text) = &notice {
+            if !block.is_empty() {
+                block.push('\n');
+            }
+            block.push_str(text);
+        }
+        if !block.is_empty() {
+            self.full.push_str("\n\n");
+            self.full.push_str(&block);
+            self.working
+                .insert(usize::from(!self.working.is_empty()), block);
+        }
+        if self.full.is_empty() {
+            return false;
+        }
         let hook_ctx = Ctx {
             cwd: project_dir.to_path_buf(),
             ..ctx.clone()
@@ -1098,6 +1181,13 @@ impl HookContext {
         );
         if !delivery.text.is_empty() {
             print_hook_injection(quirk, canonical, &delivery.text);
+            if let (Some((mail, p)), Some(message), Some(notice)) = (&peer, &pending, &notice) {
+                if !delivery.retry && delivery.text.contains(notice) {
+                    if let Err(err) = mail.acknowledge(p, &message.thread) {
+                        note!("peer presentation receipt pending: {err}");
+                    }
+                }
+            }
         }
         if delivery.retry {
             let home = stateroot_core::harness_install::home_dir()
@@ -1117,7 +1207,7 @@ impl HookContext {
                 false,
             );
         }
-        delivery.working_inline && !delivery.text.is_empty()
+        ordinary_context && delivery.working_inline && !delivery.text.is_empty()
     }
 }
 
@@ -1415,16 +1505,17 @@ async fn resume_output(
     //   RENDER  — at most one full context build, only for a full delivery.
     //   OUTPUT  — serialized here at the command boundary; effects follow a
     //             successful print, never precede one.
-    if let DeliveryDecision::Render(identity) =
-        decide_delivery(ctx, quirk, canonical, project_dir, payload)
-    {
-        if let Some(digest) =
+    let digest = match decide_delivery(ctx, quirk, canonical, project_dir, payload) {
+        DeliveryDecision::Render(identity) => {
             assemble_hook_context(&ctx.config_dir, project_dir, quirk.id, &identity)
-        {
-            if digest.emit(ctx, quirk, canonical, project_dir, payload) {
-                record_delivery_effects(ctx, quirk, canonical, project_dir, payload);
-            }
         }
+        DeliveryDecision::Silent => None,
+    };
+    if digest
+        .unwrap_or_default()
+        .emit(ctx, quirk, canonical, project_dir, payload)
+    {
+        record_delivery_effects(ctx, quirk, canonical, project_dir, payload);
     }
     // Maintenance is eligible at the session boundary whether or not this
     // event printed — a silent dedupe repeat must not skip the intended

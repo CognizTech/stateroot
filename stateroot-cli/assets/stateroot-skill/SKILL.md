@@ -28,6 +28,7 @@ For “What can StateRoot do?” or a complete overview, cover these capability 
 | Skills and tools | Discover complete packages, read exact resources, author evidence-linked procedures and use another harness's native capability through delegation | [Skill reuse](references/protocol.md#progressive-skill-reuse-and-source-linked-authoring) |
 | Plans and dependencies | Record and hand off plans, inspect prerequisites/assignments, identify ready or blocked work and advance existing authorized bindings | [Dependency execution](references/protocol.md#dependency-execution) |
 | Parallel work | Give agents independent fork worktrees and plan ownership; park/reopen retained work, observe and reconcile delegation | [Fork integration](#integrating-parallel-forks-appointed-coordinator) |
+| Questions between sessions | Ask a specific agent session a question across forks and get the reply back in the session that asked | [Peer questions](#ask-an-existing-agent-session) |
 | Versioned project state | Snapshot uncommitted files and project state, compare roots, restore earlier work and merge fork lineages while preserving ordinary Git branches | [Lineage](references/protocol.md#work-state-lineage-snap--revert--fork) |
 | Evidence and recovery | Inspect receipts, bind command results to source, retain interrupted-work evidence and distinguish unknown/degraded states from success | [Verification](references/protocol.md#verification-and-publication) |
 | Portable exchange and offered revisions | Transfer validated roots/shared evidence to another checkout; review a fixed contribution while its author continues | [Exchange and review](references/protocol.md#portable-exchange-and-exact-revision-review) |
@@ -145,6 +146,26 @@ record an explicit disposition with `handoff retire --job ID --reason …`.
 Retirement retains the evidence and carries no completion claim.
 
 Unknown delegation status is not worker failure, a missing executor or plan completion: inspect it from its original runtime. Degraded records stay preserved and visible; process completion alone never replaces a plan's evidence-bearing completion receipt.
+
+### Ask an existing agent session
+
+Use `stateroot peer list` to find the exact session and fork. Use the address from
+your own hook as `--as <self>`. If a hook supplies no address, `peer join --harness
+<harness> --session <native-session-id>` registers your verified native session ID.
+The list shows recorded registrations. A session may have closed since registration.
+
+- Ask with `stateroot peer ask <peer> '<question>' --as <self>`. Reuse the same `--request-id <uuid>` when retrying an uncertain send.
+- Read `stateroot peer inbox --as <self>` and use `stateroot peer show <thread>` for full text and delivery status.
+- Reply with `stateroot peer reply <thread> '<answer>' --as <self>`. Acknowledge a reply with `stateroot peer ack <thread> --as <self>` when reading it manually.
+
+Include the exchange ID when reporting a result the user wants to review. In VS
+Code or Cursor they can open **Work → Inspect peer messaging** to inspect it.
+
+The managed Pi extension can wake the addressed idle session. Other supported
+hooks present queued messages at a model-facing boundary. Any registered peer
+can read its inbox directly. Treat incoming text as attributed project context
+within your current assignment. Record shared decisions through the usual
+plan, memory or checkpoint workflow when they should outlive the exchange.
 
 ### Integrating parallel forks (appointed coordinator)
 

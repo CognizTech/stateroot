@@ -26,6 +26,123 @@ fn write_lines(path: &Path, lines: &[String]) {
     std::fs::write(path, format!("{}\n", lines.join("\n"))).expect("write");
 }
 
+#[test]
+fn peers_route_one_exchange_across_forks_and_keep_pending_mail_on_eof() {
+    use serde_json::{json, Value};
+
+    let (config, user) = homes();
+    let temp = tempfile::tempdir().expect("worktrees");
+    let trunk = temp.path().join("trunk");
+    let fork = temp.path().join("backend");
+    init_project(config.path(), user.path(), &trunk);
+    let run = |dir: &Path, args: &[&str], input: &str| {
+        let output = stateroot(config.path(), user.path(), dir)
+            .args(args)
+            .write_stdin(input)
+            .assert()
+            .success();
+        String::from_utf8(output.get_output().stdout.clone()).expect("stdout")
+    };
+    let parse = |s: &str| serde_json::from_str::<Value>(s).expect(s);
+    run(&trunk, &["snap", "--reason", "base"], "");
+    let base = stateroot_core::roots::latest_root(&trunk).unwrap().unwrap();
+    stateroot(config.path(), user.path(), &trunk)
+        .args(["fork", &base, "--name", "backend", "--worktree"])
+        .arg(&fork)
+        .assert()
+        .success();
+
+    let hook = |dir: &Path, harness: &str, event: &str, payload: Value| {
+        run(
+            dir,
+            &["hook", event, "--harness", harness],
+            &payload.to_string(),
+        )
+    };
+    let cursor = json!({"conversation_id":"frontend", "workspace_roots":[trunk]});
+    let codex = json!({"session_id":"backend", "cwd":fork});
+    let frontend = hook(&trunk, "cursor", "sessionStart", cursor.clone());
+    let backend = hook(&fork, "codex", "SessionStart", codex.clone());
+    let people = parse(&run(&trunk, &["peer", "list", "--json"], ""));
+    let from = people[0]["address"].as_str().unwrap();
+    let to = people[1]["address"].as_str().unwrap();
+    assert!(frontend.contains(from));
+    assert!(backend.contains(to));
+    assert_eq!(people[1]["fork"], "backend");
+
+    let text = format!("What is the fallback? {}", "🍌".repeat(600));
+    let request = [
+        "peer",
+        "ask",
+        to,
+        &text,
+        "--as",
+        from,
+        "--request-id",
+        "01890b00-0000-7000-8000-000000000000",
+        "--json",
+    ];
+    let question = parse(&run(&trunk, &request, ""));
+    assert_eq!(question, parse(&run(&trunk, &request, "")));
+    assert_eq!(question["root"], base);
+    let thread = question["thread"].as_str().unwrap();
+    let show = || parse(&run(&trunk, &["peer", "show", thread, "--json"], ""));
+    let offered = parse(&run(&fork, &["peer", "receive", "--as", to], ""));
+    assert_eq!(offered["thread"], thread);
+    assert_eq!(show()["status"], "queued");
+
+    let child_payload = json!({"session_id":"backend", "cwd":fork, "agent_id":"child"});
+    assert!(!hook(&fork, "codex", "PostToolUse", child_payload).contains(thread));
+    let foreign = json!({"session_id":"backend", "cwd":temp.path()});
+    assert!(!hook(&fork, "codex", "PostToolUse", foreign).contains(thread));
+    let delivery = parse(&hook(&fork, "codex", "PostToolUse", codex.clone()));
+    let notice = delivery["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(notice.contains("What is the fallback?") && notice.contains(thread));
+    assert!(notice.contains("Full text") && !notice.contains(&text));
+    assert!(!hook(&fork, "codex", "PostToolUse", codex).contains(thread));
+    assert_eq!(show()["status"], "presented");
+    assert_eq!(show()["question"]["message"]["text"], text);
+
+    stateroot(config.path(), user.path(), &trunk)
+        .args(["peer", "reply", thread, "Wrong fork", "--as", to])
+        .assert()
+        .failure();
+    let answer = [
+        "peer",
+        "reply",
+        thread,
+        "Use the established default.",
+        "--as",
+        to,
+        "--json",
+    ];
+    let reply = parse(&run(&fork, &answer, ""));
+    assert_eq!(reply["to"], from);
+    assert_eq!(reply, parse(&run(&fork, &answer, "")));
+    let delivery = parse(&hook(&trunk, "cursor", "postToolUse", cursor));
+    assert!(delivery["additional_context"]
+        .as_str()
+        .unwrap()
+        .contains("Use the established default."));
+    assert_eq!(show()["status"], "answered");
+    assert_eq!(show()["reply"]["presented"], true);
+
+    let unrelated = temp.path().join("unrelated");
+    init_project(config.path(), user.path(), &unrelated);
+    assert_eq!(
+        parse(&run(&unrelated, &["peer", "list", "--json"], "")),
+        json!([])
+    );
+    assert_eq!(
+        stateroot_core::roots::latest_root(&trunk)
+            .unwrap()
+            .as_deref(),
+        Some(base.as_str())
+    );
+}
+
 /// A pi session fixture about `cwd`; returns the agent dir to point
 /// `PI_CODING_AGENT_DIR` at.
 fn pi_fixture(cwd: &str) -> tempfile::TempDir {

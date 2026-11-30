@@ -57,6 +57,8 @@ pub enum Command {
     Import(ImportArgs),
     /// Canonical session store (sync/list/show/purge) and cross-harness transfer.
     Session(SessionArgs),
+    /// Ask another existing project session a question or return its answer
+    Peer(PeerArgs),
     /// Central plan artifacts + lifecycle (record/list/show/approve/activate/done/abandon).
     Plan(PlanArgs),
     /// Federated harness todo lists (plan-bound and standalone).
@@ -264,6 +266,51 @@ pub struct ImportArgs {
     /// Print what would be imported without writing anything.
     #[arg(long)]
     pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PeerArgs {
+    /// This session's address, printed by its hook or peer join.
+    #[arg(long = "as", global = true, value_name = "ADDRESS")]
+    pub address: Option<String>,
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub action: PeerAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PeerAction {
+    /// List registered sessions in this project and its forks
+    List,
+    /// Register the current session, or recover its existing address
+    Join {
+        #[arg(long)]
+        harness: String,
+        #[arg(long)]
+        session: String,
+    },
+    /// Queue a question for one exact peer
+    Ask {
+        to: String,
+        question: String,
+        /// Reuse this UUID when retrying the same send to this recipient.
+        #[arg(long)]
+        request_id: Option<uuid::Uuid>,
+    },
+    /// Send an answer back to the session that asked
+    Reply { thread: String, answer: String },
+    /// Read pending messages for this session
+    Inbox {
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Native bridge: offer one notice as JSON, then accept its thread ID on stdin
+    Receive,
+    /// Acknowledge presentation of a question or reply to this session
+    Ack { thread: String },
+    /// Inspect the full exchange and its delivery receipts
+    Show { thread: String },
 }
 
 #[derive(Debug, Args)]

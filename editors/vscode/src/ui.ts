@@ -713,6 +713,7 @@ document.getElementById('panel').addEventListener('click', (event) => {
   else if (act === 'reassign') vscode.postMessage({ type: 'reassign', id });
   else if (act === 'toggleFork') vscode.postMessage({ type: 'toggleFork', id });
   else if (act === 'prepareMerge') vscode.postMessage({ type: 'prepareMerge' });
+  else if (act === 'inspectPeers') vscode.postMessage({ type: 'inspectPeers' });
   else if (act === 'cancelFork') vscode.postMessage({ type: 'cancelFork', id });
   else if (act === 'openWorktree') vscode.postMessage({ type: 'openWorktree', path: btn.getAttribute('data-path') });
   else if (act === 'copyCmd') vscode.postMessage({ type: 'copyCmd', text: btn.getAttribute('data-cmd') });
@@ -1013,7 +1014,7 @@ function work() {
   const merge = ready.length ? '<div class="row"><button data-act="prepareMerge"' + (selected.length ? '' : ' disabled') + '>Prepare integration (' + selected.length + ')</button></div><div class="muted">A coordinating agent reviews conflicts and continues a prepared merge; this panel never chooses source resolutions.</div>' : '';
   const compat = renderIntegrationCompat(!!state.integrationStale);
   const attemptBlock = renderAttemptBlock(state.attempt);
-  return '<div class="muted">Work is the crew view: assigned agents and their independent lineages.</div>' + compat + readiness + work + degraded + branches + attemptBlock + merge;
+  return '<div class="row"><button class="secondary" data-act="inspectPeers">Inspect peer messaging</button></div>' + compat + readiness + work + degraded + branches + attemptBlock + merge;
 }
 function learningsPanel() {
   const rows = state.learnings || [];

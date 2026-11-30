@@ -41,6 +41,7 @@ pub mod mcp_stdio;
 pub mod memory;
 pub mod obligation;
 pub mod observations;
+pub mod peer;
 pub mod persona;
 pub mod plan;
 pub mod projects;

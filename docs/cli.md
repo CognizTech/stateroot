@@ -232,6 +232,38 @@ with `SkillWriteRequest` and `SkillInspection`. Both CLI `skill write` and MCP
 valid; optional resource and evidence fields use the same staged package
 publication contract and immediate activation.
 
+## `stateroot peer`
+
+Use `peer` to ask a question of an existing agent session on the same project or
+another registered fork. Each agent continues its own assignment. The reply
+returns to the session that asked, even when several sessions use the same harness.
+
+```bash
+stateroot peer list
+stateroot peer ask "$recipient" 'What should the API return for an empty result?' --as "$self"
+stateroot peer inbox --as "$self"
+stateroot peer reply "$thread" 'Return an empty array.' --as "$self"
+stateroot peer show "$thread" --json
+```
+
+Use the exact address from your session’s hook or `peer join --harness <harness>
+--session <native-session-id>`. The list contains registered addresses, including
+sessions that may have closed. Retrying an uncertain send with the same
+`--request-id <uuid>`, recipient and text returns the original question. The
+recipient can acknowledge a notice with `peer ack <thread> --as <address>`.
+
+Pi’s managed extension can wake an idle, already-open session. Cursor and Command
+Code can present messages after a tool call. Codex and Claude Code can also use
+their post-tool context hooks. Other sessions can use a supported model-facing
+prompt hook or read their inbox explicitly. Notices show the source harness,
+fork and available root and plan. Open long messages in full with `peer show`.
+
+`queued` means the message is in the recipient’s inbox. `presented` records an
+offer through a hook, a recorded Pi message or an explicit acknowledgement.
+`answered` means the reply exists. `peer show --json` reports each leg’s receipt
+independently. Peer messages live in the local project store shared by its registered
+worktrees. Persist project decisions in the relevant plan or shared project context.
+
 ## `stateroot delegate` — cross-harness subagents, async-only
 
 `stateroot delegate --to <harness> --task "<bounded task>"` spawns another

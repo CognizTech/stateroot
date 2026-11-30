@@ -9,6 +9,8 @@ import {
   type DelegateListReport,
   refreshCliProbe,
   readDelegationTargets,
+  readPeerSessions,
+  isPeerCommandUnavailable,
   type DelegationTargets,
   runCliReport,
   runCli,
@@ -323,8 +325,60 @@ export function activate(context: vscode.ExtensionContext) {
     await fn(root);
   };
 
+  const inspectPeers = singleFlight(() => withProject(async (root) => {
+    try {
+      const peers = await readPeerSessions(root);
+      if (projectRoot() !== root) return;
+      const picked = await vscode.window.showQuickPick([
+        { label: "Inspect an exchange by ID", address: undefined },
+        ...peers.map(peer => ({
+          label: `${peer.harness} · ${peer.fork ?? "trunk"}`,
+          description: peer.session,
+          detail: peer.address,
+          address: peer.address,
+        })),
+      ], {
+        title: "StateRoot peer messaging",
+        placeHolder: peers.length
+          ? "Select a registered session to copy its address"
+          : "No sessions have registered in this project yet",
+        matchOnDescription: true,
+        matchOnDetail: true,
+      });
+      if (!picked || projectRoot() !== root) return;
+      if (picked.address) {
+        await vscode.env.clipboard.writeText(picked.address);
+        void vscode.window.showInformationMessage("Copied the peer address. Give it to your agent to ask this session a question.");
+        return;
+      }
+      const validThread = (value: string) => /^[0-9a-f]{32}@[0-9a-f]{32}$/.test(value.trim());
+      const thread = await vscode.window.showInputBox({
+        prompt: "Paste the exchange ID reported by your agent",
+        validateInput: value => validThread(value) ? undefined : "Enter the full StateRoot peer exchange ID.",
+      });
+      if (!thread || !validThread(thread) || projectRoot() !== root) return;
+      const exchange = await runCli(["peer", "show", thread.trim()], root, 10_000);
+      if (projectRoot() !== root) return;
+      output.appendLine(exchange.trimEnd());
+      output.show(true);
+    } catch (error) {
+      if (projectRoot() !== root) return;
+      if (isPeerCommandUnavailable(error)) {
+        void vscode.window.showInformationMessage("Update the StateRoot CLI to inspect peer messages.");
+      } else {
+        const message = error instanceof Error ? error.message : String(error);
+        output.appendLine(`Peer messaging inspection: ${message}`);
+        void vscode.window.showErrorMessage("Could not inspect peer messages. See the StateRoot output for details.");
+      }
+    }
+  }));
+
   const onMessage = async (msg: Record<string, unknown>) => {
     const type = String(msg.type || "");
+    if (type === "inspectPeers") {
+      await inspectPeers();
+      return;
+    }
     if (type === "lineagePage") {
       void loadLineagePage(Number(msg.offset));
       return;
@@ -1032,6 +1086,7 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.window.registerWebviewViewProvider(SidebarProvider.viewId, sidebar, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
+    vscode.commands.registerCommand("stateroot.inspectPeers", inspectPeers),
     vscode.commands.registerCommand("stateroot.openWorkbench", (tab?: string) => {
       if (typeof tab === "string") {
         selectedTab = tab;

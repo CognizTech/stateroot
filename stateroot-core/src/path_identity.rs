@@ -20,7 +20,7 @@ pub fn equivalent_project_key(dir: &Path) -> String {
 /// Physical equality at ownership boundaries. DrvFs can preserve differently
 /// cased locator strings even when both resolve to the same directory inode.
 /// Text folding alone could conflate distinct case-sensitive directories.
-pub(crate) fn same_directory(a: &Path, b: &Path) -> std::io::Result<bool> {
+pub fn same_directory(a: &Path, b: &Path) -> std::io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

@@ -115,7 +115,10 @@ pub fn render_ts_plugin(quirk: &HarnessQuirk) -> String {
     match quirk.id {
         "opencode" => out.push_str(OPENCODE_BODY),
         "omp" => out.push_str(&omp_body()),
-        "pi" => out.push_str(PI_BODY),
+        "pi" => {
+            out.push_str(include_str!("pi_peers.ts"));
+            out.push_str(PI_BODY);
+        }
         _ => {}
     }
     out
@@ -137,6 +140,7 @@ const OPENCODE_BODY: &str = r#"export const StaterootHooks = async ({ directory 
       model: input?.model,
       messageID: input?.messageID,
       session_id: input?.sessionID ?? input?.session_id ?? input?.messageID,
+      native_session_id: input?.sessionID ?? input?.session_id,
       parts: output?.parts,
     })).trim();
     if (digest) {
@@ -209,7 +213,12 @@ const PI_BODY: &str = r#"function piPayload(event: any, ctx: any, extra: Record<
 }
 
 export default function StaterootExtension(pi: any): void {
-  pi.on("session_start", (event: any, ctx: any) => hook("session_start", piPayload(event, ctx)));
+  const peers = piPeerReceiver(pi);
+  pi.on("session_start", (event: any, ctx: any) => {
+    const payload = piPayload(event, ctx);
+    hook("session_start", payload);
+    void peers.start(ctx, payload.session_id);
+  });
   pi.on("before_agent_start", async (event: any, ctx: any) => {
     const digest = (await hookAsync("before_agent_start", piPayload(event, ctx))).trim();
     if (!digest) {
@@ -240,7 +249,10 @@ export default function StaterootExtension(pi: any): void {
   pi.on("session_before_compact", (event: any, ctx: any) => hook("session_before_compact", piPayload(event, ctx)));
   pi.on("session_compact", (event: any, ctx: any) => hook("session_compact", piPayload(event, ctx)));
   pi.on("agent_end", (event: any, ctx: any) => hook("agent_end", piPayload(event, ctx)));
-  pi.on("session_shutdown", (event: any, ctx: any) => hook("session_shutdown", piPayload(event, ctx)));
+  pi.on("session_shutdown", (event: any, ctx: any) => {
+    peers.stop();
+    hook("session_shutdown", piPayload(event, ctx));
+  });
 }
 "#;
 

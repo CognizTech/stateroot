@@ -33,6 +33,7 @@ pub mod obligations;
 pub mod observations;
 pub mod openclaw_identity;
 pub mod path_identity;
+pub mod peers;
 pub mod persona_injection;
 pub mod plan_federation;
 pub mod plans;

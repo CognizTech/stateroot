@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.31
+
+- Workbench can find registered peer sessions by harness and fork and copy their exact addresses. Inspect an exchange by ID to see both messages and their delivery status. The inspector uses the installed CLI on demand.
+
 ## 0.2.30
 
 - Plans and Crew use the CLI's available delegation targets, including
