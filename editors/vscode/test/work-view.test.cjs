@@ -124,6 +124,21 @@ test("staged candidate offers final checks without claiming verified publication
   assert.ok(!html.includes("No conflicts —"));
 });
 
+test("publication blockers name the exact paths and withhold continue", () => {
+  const { push } = loadWorkbench();
+  const attempt = parseMergeAttempt(JSON.stringify({
+    ...READY_ATTEMPT,
+    state: "attention",
+    worktree: "/tmp/candidate",
+    publication_blockers: [".stateroot/unknown-runtime/state.json"],
+  }));
+  const html = push({ ...BASE, attempt });
+  assert.ok(html.includes("Publication blockers"));
+  assert.ok(html.includes(attempt.publication_blockers[0]));
+  assert.ok(html.includes("merge --stage ma-ready-1"));
+  assert.ok(!html.includes("merge --continue ma-ready-1"));
+});
+
 test("a stale integration CLI renders the compat message exactly once", () => {
   // Drive it from the failure signature, as prepareMerge does.
   let stale = false;

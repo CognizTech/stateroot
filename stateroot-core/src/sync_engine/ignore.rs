@@ -126,13 +126,16 @@ impl IgnoreRules {
         if rel == ".stateroot/local" || rel.starts_with(".stateroot/local/") {
             return true;
         }
-        // Capture's existing locks live beside its durable segments, not in
-        // the evidence itself. Never pin/transport ownership tokens.
+        // Capture and delegation coordinate local writers with these locks.
+        // Their execution evidence lives outside the lock paths.
         if matches!(
             rel,
-            ".stateroot/spool/current.lock" | ".stateroot/spool/current.lock.guard"
+            ".stateroot/spool/current.lock"
+                | ".stateroot/spool/current.lock.guard"
+                | ".stateroot/delegations/locks"
         ) || (rel.starts_with(".stateroot/spool/segments/")
             && (rel.ends_with(".lock") || rel.ends_with(".lock.guard")))
+            || rel.starts_with(".stateroot/delegations/locks/")
         {
             return true;
         }

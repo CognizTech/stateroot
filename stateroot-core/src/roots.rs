@@ -113,14 +113,14 @@ pub(crate) fn materialization_guards(
     materialization_guards_retaining_main(repo, project, before, target, retain_controls, &[])
 }
 
-fn materialization_guards_retaining_main(
+fn materialization_requirements(
     repo: &Repository,
     project: &Path,
     before: git2::Oid,
     target: git2::Oid,
     retain_controls: bool,
     keep_main: &[RetainedMainPath],
-) -> Result<Vec<crate::safe_io::ResourceLock>, RootsError> {
+) -> Result<(BTreeSet<String>, Vec<String>), RootsError> {
     let before = repo.find_tree(before)?;
     let target = repo.find_tree(target)?;
     let delta = repo.diff_tree_to_tree(Some(&before), Some(&target), None)?;
@@ -191,7 +191,11 @@ fn materialization_guards_retaining_main(
                 .get_path(Path::new(&path))
                 .or_else(|_| before.get_path(Path::new(&path)))?;
             let blob = repo.find_blob(entry.id())?;
-            let segment = crate::observations::acknowledgement_segment(blob.content(), key)?;
+            let Ok(segment) = crate::observations::acknowledgement_segment(blob.content(), key)
+            else {
+                unsupported.push(path);
+                continue;
+            };
             names.insert(format!(
                 "08-segment:{}",
                 segment.strip_suffix(".jsonl").unwrap()
@@ -226,8 +230,28 @@ fn materialization_guards_retaining_main(
             unsupported.push(path);
         }
     }
+    Ok((names, unsupported))
+}
+
+fn unsupported_store_writes(paths: &[String]) -> RootsError {
+    RootsError::Merge(format!(
+        "no safe concurrent-writer contract for changed existing state paths; nothing overwritten or published; preserve/reconcile their source explicitly: {}",
+        paths.join(", ")
+    ))
+}
+
+fn materialization_guards_retaining_main(
+    repo: &Repository,
+    project: &Path,
+    before: git2::Oid,
+    target: git2::Oid,
+    retain_controls: bool,
+    keep_main: &[RetainedMainPath],
+) -> Result<Vec<crate::safe_io::ResourceLock>, RootsError> {
+    let (names, unsupported) =
+        materialization_requirements(repo, project, before, target, retain_controls, keep_main)?;
     if !unsupported.is_empty() {
-        return Err(RootsError::Merge(format!("no safe concurrent-writer contract for changed existing state paths; nothing overwritten or published; preserve/reconcile their source explicitly: {}",unsupported.join(", "))));
+        return Err(unsupported_store_writes(&unsupported));
     }
     let mut guards = Vec::new();
     for name in names {
@@ -3178,6 +3202,9 @@ pub struct MergeAttempt {
     pub state: String,
     #[serde(default)]
     pub conflicts: Vec<MergeAttemptConflict>,
+    /// State paths that lack a safe writer contract for the complete fold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publication_blockers: Vec<String>,
     /// Forks that folded cleanly before the first conflict, in fold order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folded_forks: Vec<MergeAttemptFork>,
@@ -3540,12 +3567,13 @@ pub fn prepare_merge_attempt(
         harness: harness.into(),
         trunk_tip: trunk_tip.to_string(),
         forks: frozen,
-        state: if analysis.conflicts.is_empty() {
+        state: if analysis.conflicts.is_empty() && analysis.publication_blockers.is_empty() {
             "ready".into()
         } else {
             "attention".into()
         },
         conflicts: analysis.conflicts,
+        publication_blockers: analysis.publication_blockers,
         folded_forks: analysis.folded,
         pending_forks: analysis.pending,
         worktree: analysis.worktree,
@@ -3562,6 +3590,7 @@ pub fn prepare_merge_attempt(
 
 struct AttemptAnalysis {
     conflicts: Vec<MergeAttemptConflict>,
+    publication_blockers: Vec<String>,
     folded: Vec<MergeAttemptFork>,
     pending: Vec<MergeAttemptFork>,
     worktree: Option<String>,
@@ -3614,6 +3643,7 @@ fn analyze_merge_attempt(
             let worktree = materialize_resolution_worktree(project_dir, attempt_id, repo, tree)?;
             return Ok(AttemptAnalysis {
                 conflicts,
+                publication_blockers: Vec::new(),
                 folded,
                 pending: forks[position..].to_vec(),
                 worktree: Some(worktree),
@@ -3623,11 +3653,30 @@ fn analyze_merge_attempt(
         head_oid = tip;
         folded.push(fork.clone());
     }
+    let (_, publication_blockers) = materialization_requirements(
+        repo,
+        project_dir,
+        repo.find_commit(trunk_tip)?.tree_id(),
+        current_tree.id(),
+        true,
+        &[],
+    )?;
+    let worktree = if publication_blockers.is_empty() {
+        None
+    } else {
+        Some(materialize_resolution_worktree(
+            project_dir,
+            attempt_id,
+            repo,
+            current_tree.id(),
+        )?)
+    };
     Ok(AttemptAnalysis {
         conflicts: Vec::new(),
+        publication_blockers,
         folded,
         pending: Vec::new(),
-        worktree: None,
+        worktree,
     })
 }
 
@@ -3894,6 +3943,9 @@ pub fn continue_merge_attempt(
         require_supported_root_metadata(project_dir, &fork.tip)?;
     }
     verify_attempt_inputs(&repo, &attempt)?;
+    if !attempt.publication_blockers.is_empty() {
+        return Err(unsupported_store_writes(&attempt.publication_blockers));
+    }
     match attempt.state.as_str() {
         "staged" => continue_staged_attempt(project_dir, &repo, &attempt, evidence),
         "ready" => {
@@ -3987,9 +4039,12 @@ pub fn stage_merge_attempt_retaining_main(
         ));
     }
     let mut attempt = merge_attempt(project, prefix)?;
-    if !keep_main_paths.is_empty() && attempt.state != "staged" {
+    let candidate_fully_folded = attempt.worktree.is_some()
+        && attempt.conflicts.is_empty()
+        && attempt.pending_forks.is_empty();
+    if !keep_main_paths.is_empty() && !candidate_fully_folded {
         return Err(RootsError::Merge(
-            "keep-main requires a fully staged candidate; resolve reported source conflicts first"
+            "keep-main requires a fully folded candidate; stage and resolve reported source conflicts first"
                 .into(),
         ));
     }
@@ -4221,6 +4276,20 @@ pub fn stage_merge_attempt_retaining_main(
             attempt.folded_forks.push(fork.clone());
         }
     }
+    let fully_folded = attempt.conflicts.is_empty() && attempt.pending_forks.is_empty();
+    attempt.publication_blockers = if fully_folded {
+        materialization_requirements(
+            &repo,
+            project,
+            trunk_tree.id(),
+            current.id(),
+            true,
+            &attempt.retained_main_paths,
+        )?
+        .1
+    } else {
+        Vec::new()
+    };
     verify_attempt_inputs(&repo, &attempt)?;
     let live_now = build_tree(&repo, project)?.tree;
     verify_retained_main_paths(&repo.find_tree(live_now)?, &attempt.retained_main_paths)?;
@@ -4230,7 +4299,7 @@ pub fn stage_merge_attempt_retaining_main(
         ));
     }
     update_staged_worktree(&repo, &dir, before, current.id())?;
-    attempt.state = if attempt.conflicts.is_empty() && attempt.pending_forks.is_empty() {
+    attempt.state = if fully_folded && attempt.publication_blockers.is_empty() {
         "staged"
     } else {
         "attention"
@@ -5741,16 +5810,74 @@ pub(crate) fn receiver_owned_path(path: &str, controls: bool) -> bool {
     crate::todo_federation::current_binding_path(path)
         || matches!(path, INGEST_GOV_PATH | SPOOL_CURRENT_PATH)
         || (controls
-            && matches!(
+            && (matches!(
                 path,
                 ".stateroot/project/state.json" | ".stateroot/handoffs/current.json"
-            ))
+            ) || path.starts_with(".stateroot/delegations/")))
 }
 
 fn immutable_evidence_path(path: &str) -> bool {
     path.starts_with(".stateroot/spool/acknowledgements/")
         || path.starts_with(".stateroot/plans/verification/")
         || path.starts_with(".stateroot/plan-bindings/history/")
+}
+
+const SPOOL_SEGMENTS_PREFIX: &str = ".stateroot/spool/segments/";
+
+fn capture_frontier_stem(path: &str) -> Option<&str> {
+    let stem = path
+        .strip_prefix(SPOOL_SEGMENTS_PREFIX)?
+        .strip_suffix(".frontier.json")?;
+    (stem.contains("__") && !stem.contains(['/', '\\'])).then_some(stem)
+}
+
+fn reconcile_capture_frontier(
+    repo: &Repository,
+    index: &mut git2::Index,
+    sources: &[git2::Index; 3],
+    path: &Path,
+    stem: &str,
+) -> Result<(), RootsError> {
+    let file = format!("{stem}.jsonl");
+    let segment_path = format!("{SPOOL_SEGMENTS_PREFIX}{file}");
+    let segment_path = Path::new(&segment_path);
+    let Some(segment) = index.get_path(segment_path, 0) else {
+        return Ok(());
+    };
+    let frontier = index.get_path(path, 0);
+    let conflict = index.conflict_get(path).is_ok();
+    if !conflict
+        && sources.iter().any(|source| {
+            source.get_path(segment_path, 0).map(|entry| entry.id) == Some(segment.id)
+                && source.get_path(path, 0).map(|entry| entry.id)
+                    == frontier.as_ref().map(|entry| entry.id)
+        })
+    {
+        return Ok(());
+    }
+    // Prefer the receiver's exact representation if it describes this segment.
+    let entries = [&sources[1], &sources[2], &sources[0]]
+        .into_iter()
+        .filter_map(|source| source.get_path(path, 0))
+        .collect::<Vec<_>>();
+    let blobs = entries
+        .iter()
+        .map(|entry| repo.find_blob(entry.id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let versions = blobs.iter().map(|blob| blob.content()).collect::<Vec<_>>();
+    let segment = repo.find_blob(segment.id)?;
+    if let (Some(bytes), Some(mut entry)) = (
+        crate::observations::merge_frontier(&file, segment.content(), &versions)?,
+        entries.into_iter().next(),
+    ) {
+        if conflict {
+            index.conflict_remove(path)?;
+        }
+        entry.id = repo.blob(&bytes)?;
+        entry.flags &= !0x3000;
+        index.add(&entry)?;
+    }
+    Ok(())
 }
 
 /// Retention and execution ownership are independent. Preserve exact binding
@@ -5780,6 +5907,7 @@ fn apply_receiver_records(
             receiver_owned_path(path, controls)
                 || immutable_evidence_path(path)
                 || IgnoreRules::none().is_ignored(path, false)
+                || (controls && capture_frontier_stem(path).is_some())
         })
         .collect();
     for path in paths {
@@ -5790,6 +5918,10 @@ fn apply_receiver_records(
             if index.get_path(Path::new(&path), 0).is_some() {
                 index.remove_path(Path::new(&path))?;
             }
+            continue;
+        }
+        if let Some(stem) = capture_frontier_stem(&path) {
+            reconcile_capture_frontier(repo, index, &sources, Path::new(&path), stem)?;
             continue;
         }
         if crate::todo_federation::current_binding_path(&path) {
@@ -9466,7 +9598,12 @@ mod tests {
         for path in paths {
             write(&candidate, path, "{\"fixture\":\"operator candidate\"}\n");
         }
-        stage_merge_attempt(&dir, &attempt.id, &[]).unwrap();
+        let blocked = stage_merge_attempt(&dir, &attempt.id, &[]).unwrap();
+        assert_eq!(
+            blocked.publication_blockers,
+            [paths[4].to_string(), paths[5].to_string()]
+        );
+        assert_eq!(blocked.state, "attention");
         let repo = ensure_repo(&dir).unwrap();
         let initial_candidate = build_tree(&repo, &candidate).unwrap().tree;
         for invalid in [
@@ -11846,6 +11983,136 @@ mod tests {
         assert!(attempt.conflicts.is_empty(), "{:?}", attempt.conflicts);
         assert!(attempt.worktree.is_none());
         abort_merge_attempt(&dir, &attempt.id).expect("abort");
+    }
+
+    #[test]
+    fn prepared_merge_rebuilds_capture_frontiers_and_retains_delegation_owners() {
+        use crate::observations::{capture, session_watermark, CaptureRequest, SessionWatermark};
+
+        let (_tmp, dir) = project();
+        crate::local_store::ensure_collab_files(&dir.join(".stateroot"), &mut Vec::new()).unwrap();
+        write(&dir, "starter.txt", "shared base");
+        let (base, _) = create_root(&dir, "cli", "base", None).unwrap();
+        let observe = |path: &Path, id: &str| {
+            capture(
+                path,
+                CaptureRequest {
+                    ts: "2026-11-25T11:02:02Z".into(),
+                    event: "post_tool_use".into(),
+                    harness: "cursor".into(),
+                    session_id: Some("shared".into()),
+                    session_identity: "native".into(),
+                    event_identity: Some(("tool_use_id".into(), id.into())),
+                    text: id.into(),
+                    kind_hint: None,
+                    tool: None,
+                    excerpt: None,
+                    source: None,
+                    local_payload: None,
+                    source_status: "complete".into(),
+                    meta: None,
+                },
+            )
+            .unwrap();
+        };
+        let delegation = ".stateroot/delegations/portraits.json";
+        let log = ".stateroot/delegations/portraits.log";
+        let lock = ".stateroot/delegations/locks/portraits.lock.guard";
+        let (frontend, frontend_tip) = fork_with_work(&dir, &base.id, "frontend", |worktree| {
+            observe(worktree, "fork-event");
+            write(worktree, "frontend.txt", "portrait works");
+            write(worktree, delegation, "retained fork outcome");
+            write(worktree, log, "retained worker log");
+            write(worktree, lock, "local worker guard");
+        });
+        observe(&dir, "trunk-event");
+        write(&dir, delegation, "trunk worker state");
+        let (trunk, _) = create_root(&dir, "cli", "trunk observation", None).unwrap();
+
+        let attempt = prepare_merge_attempt(&dir, &["frontend".into()], "cli").unwrap();
+        assert_eq!(attempt.state, "ready", "{attempt:?}");
+        let staged = stage_merge_attempt(&dir, &attempt.id, &[]).unwrap();
+        let candidate = PathBuf::from(staged.worktree.unwrap());
+        let SessionWatermark::Present(staged_frontier) =
+            session_watermark(&candidate, "cursor", "shared")
+        else {
+            panic!("the candidate must have the merged frontier");
+        };
+        assert_eq!(staged_frontier.records, 2);
+        assert_eq!(
+            std::fs::read_to_string(candidate.join(delegation)).unwrap(),
+            "trunk worker state"
+        );
+        assert!(!candidate.join(log).exists());
+        assert!(!candidate.join(lock).exists());
+
+        // A live capture and a worker update must both survive publication.
+        observe(&dir, "late-trunk-event");
+        write(&dir, delegation, "new live trunk worker state");
+        let (merged, _, _) = continue_merge_attempt(&dir, &attempt.id, &[]).unwrap();
+        assert_eq!(merged.parents, vec![trunk.id, frontend_tip.clone()]);
+        let SessionWatermark::Present(published) = session_watermark(&dir, "cursor", "shared")
+        else {
+            panic!("the published frontier must be readable");
+        };
+        assert_eq!(published.records, 3);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(delegation)).unwrap(),
+            "new live trunk worker state"
+        );
+        assert!(!dir.join(log).exists());
+        assert!(!dir.join(lock).exists());
+        let repo = Repository::open(&dir).unwrap();
+        let retained = repo
+            .find_commit(frontend_tip.parse().unwrap())
+            .unwrap()
+            .tree()
+            .unwrap();
+        assert!(retained.get_path(Path::new(delegation)).is_ok());
+        assert!(retained.get_path(Path::new(log)).is_ok());
+        assert!(retained.get_path(Path::new(lock)).is_err());
+        assert!(frontend.path().join("checkout").join(lock).is_file());
+    }
+
+    #[test]
+    fn prepare_and_stage_report_unsupported_operational_writes_before_publish() {
+        let (_tmp, dir) = project();
+        write(&dir, "starter.txt", "base");
+        let (base, _) = create_root(&dir, "cli", "base", None).unwrap();
+        let unsupported = ".stateroot/unknown-runtime/state.json";
+        let (_fork, tip) = fork_with_work(&dir, &base.id, "backend", |worktree| {
+            write(worktree, "backend.txt", "accepted work");
+            write(worktree, unsupported, r#"{"owner":"foreign"}"#);
+        });
+
+        let attempt = prepare_merge_attempt(&dir, &["backend".into()], "cli").unwrap();
+        assert_eq!(attempt.state, "attention");
+        assert!(attempt.conflicts.is_empty());
+        assert_eq!(attempt.publication_blockers, [unsupported]);
+        let candidate = PathBuf::from(attempt.worktree.unwrap());
+        let staged = stage_merge_attempt(&dir, &attempt.id, &[]).unwrap();
+        assert_eq!(staged.publication_blockers, [unsupported]);
+        assert!(staged.staged_tree.is_none());
+        assert!(continue_merge_attempt(&dir, &attempt.id, &[])
+            .unwrap_err()
+            .to_string()
+            .contains(unsupported));
+        assert_eq!(
+            latest_root(&dir).unwrap().as_deref(),
+            Some(base.id.as_str())
+        );
+        assert!(!dir.join("backend.txt").exists());
+
+        std::fs::remove_file(candidate.join(unsupported)).unwrap();
+        let staged = stage_merge_attempt(&dir, &attempt.id, &[]).unwrap();
+        assert_eq!(staged.state, "staged");
+        assert!(staged.publication_blockers.is_empty());
+        let (merged, _, _) = continue_merge_attempt(&dir, &attempt.id, &[]).unwrap();
+        assert_eq!(merged.parents, vec![base.id, tip]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("backend.txt")).unwrap(),
+            "accepted work"
+        );
     }
 
     #[test]

@@ -930,6 +930,52 @@ fn frontier_from_parsed(
     frontier
 }
 
+fn frontier_from_segment(file: &str, text: &str) -> SessionFrontier {
+    let parsed = text
+        .lines()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            serde_json::from_str(line)
+                .ok()
+                .map(|value| (idx + 1, value))
+        })
+        .collect::<Vec<_>>();
+    frontier_from_parsed(file, &parsed, None)
+}
+
+/// Rebuild a known frontier from the segment the merge actually retained.
+/// Prefer an exact matching record so the bookkeeping timestamp is preserved.
+pub(crate) fn merge_frontier(
+    file: &str,
+    segment: &[u8],
+    existing: &[&[u8]],
+) -> Result<Option<Vec<u8>>, serde_json::Error> {
+    let Ok(text) = std::str::from_utf8(segment) else {
+        return Ok(None);
+    };
+    let mut rebuilt = frontier_from_segment(file, text);
+    if rebuilt.records != 0 && rebuilt.last_capture_id.is_none() {
+        return Ok(None);
+    }
+    let mut matching = None;
+    for bytes in existing {
+        let Ok(frontier) = serde_json::from_slice::<SessionFrontier>(bytes) else {
+            return Ok(None);
+        };
+        if frontier.schema != FRONTIER_SCHEMA_V1 || frontier.segment != file {
+            return Ok(None);
+        }
+        if frontier == rebuilt {
+            matching.get_or_insert(*bytes);
+        }
+    }
+    if let Some(bytes) = matching {
+        return Ok(Some(bytes.to_vec()));
+    }
+    rebuilt.updated_at = rebuilt.last_ts.clone().unwrap_or_default();
+    serde_json::to_vec_pretty(&rebuilt).map(Some)
+}
+
 /// Write the session frontier when it changed (a replay sighting that does
 /// not move the frontier skips the write). Atomic replace: a reader never
 /// observes a torn frontier.
@@ -2052,16 +2098,7 @@ pub fn recover_session_frontier(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    let parsed: Vec<(usize, Value)> = text
-        .lines()
-        .enumerate()
-        .filter_map(|(idx, line)| {
-            serde_json::from_str::<Value>(line)
-                .ok()
-                .map(|v| (idx + 1, v))
-        })
-        .collect();
-    let mut frontier = frontier_from_parsed(&file, &parsed, None);
+    let mut frontier = frontier_from_segment(&file, &text);
     frontier.updated_at = local_store::now_rfc3339();
     let value = serde_json::to_value(&frontier).map_err(std::io::Error::other)?;
     safe_io::atomic_replace_json(&frontier_path(&segment), &value)?;

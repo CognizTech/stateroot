@@ -29,6 +29,7 @@ export interface MergeAttempt {
   forks: MergeAttemptFork[];
   state: "ready" | "attention" | "staged";
   conflicts: MergeAttemptConflict[];
+  publication_blockers?: string[];
   folded_forks?: MergeAttemptFork[];
   pending_forks?: MergeAttemptFork[];
   /** Machine-local candidate, present for reconciliation and staged checks. */
@@ -58,7 +59,10 @@ export function parseMergeAttempt(text: string): MergeAttempt {
     typeof value.id !== "string" ||
     !["ready", "attention", "staged"].includes(value.state) ||
     !Array.isArray(value.forks) ||
-    !Array.isArray(value.conflicts)
+    !Array.isArray(value.conflicts) ||
+    (value.publication_blockers !== undefined &&
+      (!Array.isArray(value.publication_blockers) ||
+        value.publication_blockers.some((path) => typeof path !== "string")))
   ) {
     throw new Error(UNSUPPORTED_ATTEMPT_ERROR);
   }

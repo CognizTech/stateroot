@@ -150,15 +150,15 @@ Unknown delegation status is not worker failure, a missing executor or plan comp
 
 When fork lineages are ready to fold into the trunk and the user appoints you to coordinate the integration:
 
-1. `stateroot merge --prepare <fork>… --json` freezes the trunk tip and every fork tip and returns a durable attempt: `ready` when clean, `attention` with exact conflict paths/kinds when not. Preparing changes no refs or worktrees.
+1. `stateroot merge --prepare <fork>… --json` freezes the trunk tip and every fork tip. A clean fold is `ready`. An `attention` attempt reports exact conflicts or `publication_blockers` for operational paths without a safe writer contract. Preparation leaves the trunk and fork checkouts and refs intact.
 2. `ready` → `stateroot merge --continue <attempt>` publishes one N+1-parent root (frozen refs are CAS-revalidated first).
 3. `attention` → the attempt record names a machine-local **reconciliation worktree**: the accumulated clean fold with every text conflict rendered with standard markers (`trunk (accumulated fold)` vs `fork <name>`). Edit and test **in that worktree**, then `stateroot merge --continue <attempt> --evidence "<tests you ran>"`. Continue refuses while markers remain and refuses stale frozen refs — prepare again after any source moved. Never resolve by silently picking a side; the reconciled worktree IS the resolution.
 4. `stateroot merge --status <attempt> --json` is read-only; `--abort <attempt>` removes only attempt-local state.
 5. Merged fork worktrees are marked `cleanup_pending` (the merge never waits on deletion); `stateroot merge --cleanup <fork>…` is bounded and idempotent.
 6. `stateroot merge <fork>…` without `--prepare` still runs the one-shot deterministic fold; conflicts report paths and create no root.
-7. For a reviewed reconciliation, `stateroot merge --stage <attempt>` folds the candidate without publishing and seals its tree for gates and exact `--continue`. If a fully staged candidate would overwrite a reviewed live operational record, add `--keep-main <path>` for each exact path. After editing the candidate, stage and gate it again.
+7. For a reviewed reconciliation, `stateroot merge --stage <attempt>` folds the candidate without publishing and seals its tree for gates and exact `--continue`. Resolve reported publication blockers and stage again before running gates. Once all source conflicts are resolved and the candidate is fully folded, `--keep-main <path>` can retain an eligible reviewed live record, including one whose incoming copy blocks publication.
 8. Run `plan verify` inside the candidate to observe its source, then restage verification metadata and publish from the owning project. Candidate lineage mutations refuse; verification never creates a private repository or moves the frozen trunk/fork tips. Metadata-only changes preserve source identity. If a legacy candidate already has a private `.git`, preserve its evidence and prepare a new attempt from the owner before rerunning verification.
-9. Generated provenance describes the published result; parent declarations and fork binding versions remain history. Receiver routing/cursors stay receiver-owned, including absence. Immutable acknowledgement identities retain their exact frontier; conflicting bodies require reconciliation, not routine per-file picks.
+9. Parent declarations, fork binding versions, and worker evidence remain in their owning history. Merge derives known capture frontiers from the accepted segments and keeps the receiver’s live delegation records, including absence. Delegation locks stay local. Immutable acknowledgements keep their exact captured frontier and competing evidence stays visible for reconciliation.
 
 ### 2b) Work-state lineage -> automatic snap
 

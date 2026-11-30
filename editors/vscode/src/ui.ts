@@ -54,6 +54,7 @@ export function renderAttemptBlock(attempt?: MergeAttempt): string {
   const folded = (attempt.folded_forks || []).map((fork) => esc(fork.name)).join(", ");
   const pending = (attempt.pending_forks || []).map((fork) => esc(fork.name)).join(", ");
   const conflicts = attempt.conflicts || [];
+  const publicationBlockers = attempt.publication_blockers || [];
   const conflictsBlock = conflicts.length
     ? `<div class="kicker">Conflicts (${conflicts.length})</div>` +
       conflicts
@@ -63,17 +64,21 @@ export function renderAttemptBlock(attempt?: MergeAttempt): string {
         )
         .join("")
     : "";
+  const publicationBlock = publicationBlockers.length
+    ? `<div class="kicker">Publication blockers</div>` +
+      publicationBlockers.map((path) => `<div class="conflict-row"><code>${esc(path)}</code></div>`).join("")
+    : "";
   let handoff = "";
   if (state === "attention") {
     const worktree = attempt.worktree
-      ? `<div class="muted">Conflicts are materialized in the reconciliation worktree:</div>${commandRow(attempt.worktree)}`
+      ? `<div class="muted">Reconciliation worktree</div>${commandRow(attempt.worktree)}`
       : "";
     handoff =
       `<div class="kicker">Reconciliation handoff</div>` +
       worktree +
       commandRow(`stateroot merge --status ${attempt.id} --json`) +
       commandRow(`stateroot merge --stage ${attempt.id}`) +
-      commandRow(`stateroot merge --continue ${attempt.id} --evidence "<tests run>"`) +
+      (publicationBlockers.length ? "" : commandRow(`stateroot merge --continue ${attempt.id} --evidence "<tests run>"`)) +
       commandRow(`stateroot merge --abort ${attempt.id}`) +
       `<div class="muted">Hand these to the coordinating agent — this panel never runs them and never chooses resolutions.</div>`;
   } else if (state === "staged") {
@@ -95,6 +100,7 @@ export function renderAttemptBlock(attempt?: MergeAttempt): string {
     (folded ? `<div class="muted">folded: ${folded}</div>` : "") +
     (pending ? `<div class="muted">pending: ${pending}</div>` : "") +
     conflictsBlock +
+    publicationBlock +
     handoff +
     `</div>`
   );

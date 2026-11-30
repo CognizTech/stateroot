@@ -464,9 +464,10 @@ worktree.
 
 For an appointed agent coordinating an integration, `stateroot merge
 --prepare <fork>… --json` freezes the trunk and fork tips and reports either
-a `ready` attempt or structured `attention` conflicts (path, conflict kind,
-plus base/ours/theirs blob identities). It changes no refs or worktrees of
-the trunk. A conflicted attempt additionally materializes an isolated
+a `ready` attempt or an `attention` attempt with conflicts or publication
+blockers. Conflicts include the path, kind, and base/ours/theirs blob
+identities. Preparation leaves the trunk and fork refs and checkouts intact.
+A conflicted attempt additionally materializes an isolated
 reconciliation worktree under machine-local state: the accumulated clean
 fold with each text conflict rendered with standard conflict markers. The
 appointed agent edits and tests in that worktree, then `--continue
@@ -478,13 +479,25 @@ transition. `--status` is read-only and `--abort` removes only the local
 attempt record and its worktree. StateRoot never chooses a model or
 silently chooses a source side.
 
+The merge reconciles generated capture frontiers from the retained session
+segments. Competing observation evidence and acknowledgement identities
+retain their existing conflict rules. The trunk keeps its own delegation
+records, including their absence. A worker’s records and logs remain in
+its owning checkout and retained roots. Delegation locks stay machine-local.
+
+Once all selected forks have folded, preparation and staging report
+`publication_blockers` for exact operational paths that lack a safe writer
+contract. Reconcile those paths in the candidate and stage again before
+testing it. Publication still checks the live workspace under the existing
+writer guards.
+
 For a reviewed candidate, `stateroot merge --stage <attempt>` folds the
 remaining forks into the reconciliation worktree without publishing. A
 fully staged candidate has a sealed tree for acceptance checks; edit it,
 then stage and check it again. `--stage <attempt> --keep-main <path>` retains
-one specifically reviewed live operational record that staging would
-otherwise overwrite (repeat the flag for additional exact paths). Publish
-only the gated candidate with `--continue <attempt>`.
+one eligible, specifically reviewed live record in a fully folded candidate,
+including when its incoming copy blocks publication. Repeat the flag for
+additional exact paths. Publish the gated candidate with `--continue <attempt>`.
 
 Run `plan verify` inside the reconciliation worktree to bind observations to
 the candidate's eligible source. The recorded attempt identifies its owning

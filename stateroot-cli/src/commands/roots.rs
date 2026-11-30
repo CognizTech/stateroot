@@ -653,7 +653,16 @@ pub fn merge(
             for fork in &attempt.forks {
                 println!("fork {}: {}", fork.name, fork.tip);
             }
-            if attempt.conflicts.is_empty() {
+            if !attempt.publication_blockers.is_empty() {
+                println!("publication needs operational reconciliation before checks:");
+                for path in &attempt.publication_blockers {
+                    println!("  {path}");
+                }
+                if let Some(worktree) = &attempt.worktree {
+                    println!("reconciliation worktree: {worktree}");
+                }
+                println!("reconcile these paths in the candidate, then stage again: stateroot merge --stage {}", attempt.id);
+            } else if attempt.conflicts.is_empty() {
                 if attempt.state == "staged" {
                     println!(
                         "sealed candidate tree: {}",
