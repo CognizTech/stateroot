@@ -1,6 +1,6 @@
 ---
 name: stateroot
-description: "Explain StateRoot capabilities, workflows and limitations, including before installation or project initialization. Use also for setup and for continuing, planning, delegating, forking, merging or restoring work in a StateRoot project. StateRoot is a persistent, federated meta-harness: shared agent intelligence and versioned project state through the local CLI. For project work, consume the injected digest or resume once, checkpoint changes and hand off continuity."
+description: "Explain StateRoot capabilities, workflows and limitations, including before installation or project initialization. Use for setup and for continuing, planning, coordinating peer sessions, delegating, forking, merging or restoring work in a StateRoot project. StateRoot is a persistent, federated meta-harness: shared agent intelligence and versioned project state through the local CLI. For project work, consume the injected digest or resume once, checkpoint changes and hand off continuity."
 ---
 
 # StateRoot
@@ -12,6 +12,9 @@ StateRoot gives a project one persistent state of record that supported agent ha
 1. the user asks what StateRoot can do, how a capability works, or how to use it; no initialized project or installed CLI is required for an explanation
 2. the user requests StateRoot setup or initialization
 3. the project root contains `.stateroot/`, or the task starts, continues or hands off work in an attached project
+
+When another agent owns a dependency or is affected by a review finding or a
+change in your work, [contact that session directly](#ask-an-existing-agent-session).
 
 ## When Not To Use
 
@@ -27,8 +30,8 @@ For “What can StateRoot do?” or a complete overview, cover these capability 
 | Shared knowledge | Retain facts, scoped preferences, native memories, instruction rules and a compiled wiki; recall indexed and bounded fresh evidence | [Recall](references/protocol.md#raw-evidence-in-recall), [learnings](references/learnings.md) |
 | Skills and tools | Discover complete packages, read exact resources, author evidence-linked procedures and use another harness's native capability through delegation | [Skill reuse](references/protocol.md#progressive-skill-reuse-and-source-linked-authoring) |
 | Plans and dependencies | Record and hand off plans, inspect prerequisites/assignments, identify ready or blocked work and advance existing authorized bindings | [Dependency execution](references/protocol.md#dependency-execution) |
+| Agent-to-agent communication | Coordinate directly with an existing session across forks and receive its reply in the session that asked | [Peer messaging](#ask-an-existing-agent-session) |
 | Parallel work | Give agents independent fork worktrees and plan ownership; park/reopen retained work, observe and reconcile delegation | [Fork integration](#integrating-parallel-forks-appointed-coordinator) |
-| Questions between sessions | Ask a specific agent session a question across forks and get the reply back in the session that asked | [Peer questions](#ask-an-existing-agent-session) |
 | Versioned project state | Snapshot uncommitted files and project state, compare roots, restore earlier work and merge fork lineages while preserving ordinary Git branches | [Lineage](references/protocol.md#work-state-lineage-snap--revert--fork) |
 | Evidence and recovery | Inspect receipts, bind command results to source, retain interrupted-work evidence and distinguish unknown/degraded states from success | [Verification](references/protocol.md#verification-and-publication) |
 | Portable exchange and offered revisions | Transfer validated roots/shared evidence to another checkout; review a fixed contribution while its author continues | [Exchange and review](references/protocol.md#portable-exchange-and-exact-revision-review) |
@@ -149,6 +152,14 @@ Unknown delegation status is not worker failure, a missing executor or plan comp
 
 ### Ask an existing agent session
 
+Initiate peer exchanges as part of normal project work. Ask the agent doing
+the related work as soon as its answer would affect your next decision. Send
+actionable findings or changes that affect its assignment, such as a revised
+API contract, a failed integration check, or a dependency that is ready to use.
+Include the relevant plan, fork, file, or root and the question or action needed.
+Continue independent work while you wait. Bring decisions that require the
+user's judgment to the user.
+
 Use `stateroot peer list` to find the exact session and fork. Use the address from
 your own hook as `--as <self>`. If a hook supplies no address, `peer join --harness
 <harness> --session <native-session-id>` registers your verified native session ID.
@@ -156,7 +167,7 @@ The list shows recorded registrations. A session may have closed since registrat
 
 - Ask with `stateroot peer ask <peer> '<question>' --as <self>`. Reuse the same `--request-id <uuid>` when retrying an uncertain send.
 - Read `stateroot peer inbox --as <self>` and use `stateroot peer show <thread>` for full text and delivery status.
-- Reply with `stateroot peer reply <thread> '<answer>' --as <self>`. Acknowledge a reply with `stateroot peer ack <thread> --as <self>` when reading it manually.
+- Answer questions addressed to you during your normal work with `stateroot peer reply <thread> '<answer>' --as <self>`. Acknowledge a reply with `stateroot peer ack <thread> --as <self>` when reading it manually.
 
 Include the exchange ID when reporting a result the user wants to review. In VS
 Code or Cursor they can open **Work → Inspect peer messaging** to inspect it.

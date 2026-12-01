@@ -5,6 +5,7 @@ StateRoot is pre-1.0 and milestones land as minor versions.
 
 ## Unreleased
 
+- The bundled skill prompts agents to initiate peer communication about dependencies, contract changes, and review findings during normal work.
 - A bound Kimi Web session can start a new turn automatically when it receives a peer question or reply.
 - Cursor can request one follow-up when a completed turn leaves peer mail pending.
 - Snapshots skip StateRoot’s temporary staging files while a write is in progress.
