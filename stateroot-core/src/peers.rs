@@ -52,6 +52,13 @@ pub struct Thread {
     pub reply: Option<Delivery>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KimiWebWake {
+    pub port: u16,
+    pub server_id: String,
+    pub home: PathBuf,
+}
+
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))[..32].to_owned()
 }
@@ -226,6 +233,32 @@ impl Mailbox {
             ));
         }
         Ok(peer)
+    }
+
+    pub fn bind_kimi_web(&self, address: &str, route: &KimiWebWake) -> io::Result<()> {
+        let peer = self.own(address, Some("kimi"))?;
+        let path = self.directory_for(&peer.address)?.join("kimi-web.json");
+        safe_io::atomic_replace_json(&path, &serde_json::to_value(route)?)
+    }
+
+    pub fn kimi_web_target(
+        &self,
+        address: &str,
+    ) -> io::Result<Option<(Peer, KimiWebWake, PathBuf)>> {
+        let Some(route) = read(&self.directory_for(address)?.join("kimi-web.json"))? else {
+            return Ok(None);
+        };
+        let peer = self
+            .registration(address)?
+            .filter(|p| p.harness == "kimi")
+            .ok_or_else(|| io::Error::other("Kimi Web wake binding has no Kimi peer"))?;
+        let owner = roots::retained_storage_owner(&self.project).map_err(io::Error::other)?;
+        let checkout = match &peer.fork {
+            Some(fork) => roots::registered_worktree_path(&owner, fork)
+                .ok_or_else(|| io::Error::other("The receiving worktree is unavailable"))?,
+            None => owner,
+        };
+        Ok(Some((peer, route, checkout)))
     }
 
     fn lookup(&self, recipient: &str, thread: &str) -> io::Result<Option<Delivery>> {

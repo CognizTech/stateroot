@@ -121,6 +121,21 @@ fn peers_route_one_exchange_across_forks_and_keep_pending_mail_on_eof() {
     let reply = parse(&run(&fork, &answer, ""));
     assert_eq!(reply["to"], from);
     assert_eq!(reply, parse(&run(&fork, &answer, "")));
+    let mut stop = cursor.clone();
+    stop["status"] = json!("aborted");
+    stop["loop_count"] = json!(0);
+    assert!(hook(&trunk, "cursor", "stop", stop.clone())
+        .trim()
+        .is_empty());
+    stop["status"] = json!("completed");
+    let followup = parse(&hook(&trunk, "cursor", "stop", stop.clone()));
+    assert!(followup["followup_message"]
+        .as_str()
+        .unwrap()
+        .contains(from));
+    assert_eq!(show()["reply"]["presented"], false);
+    stop["loop_count"] = json!(1);
+    assert!(hook(&trunk, "cursor", "stop", stop).trim().is_empty());
     let delivery = parse(&hook(&trunk, "cursor", "postToolUse", cursor));
     assert!(delivery["additional_context"]
         .as_str()
@@ -141,6 +156,129 @@ fn peers_route_one_exchange_across_forks_and_keep_pending_mail_on_eof() {
             .as_deref(),
         Some(base.as_str())
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kimi_web_wake_uses_the_bound_profile_and_keeps_the_delivery_receipt_separate() {
+    use serde_json::{json, Value};
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().expect("project");
+    init_project(config.path(), user.path(), project.path());
+    let server = MockServer::start().await;
+    let port = server.address().port();
+    let profile = tempfile::tempdir().expect("Kimi profile");
+    let instances = profile.path().join("server/instances");
+    std::fs::create_dir_all(&instances).unwrap();
+    std::fs::write(profile.path().join("server.token"), "test-token").unwrap();
+    std::fs::write(
+        instances.join("fixture.json"),
+        json!({
+            "host":"127.0.0.1", "port":port, "heartbeat_at":chrono::Utc::now().timestamp_millis()
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let session = "session_web";
+    let request = |args: &[&str]| {
+        let output = stateroot(config.path(), user.path(), project.path())
+            .env_remove("KIMI_CODE_HOME")
+            .args(args)
+            .assert()
+            .success();
+        serde_json::from_slice::<Value>(&output.get_output().stdout).unwrap()
+    };
+    let kimi = request(&[
+        "peer",
+        "join",
+        "--harness",
+        "kimi",
+        "--session",
+        session,
+        "--json",
+    ]);
+    let target = kimi["peer"]["address"].as_str().unwrap();
+    let codex = request(&[
+        "peer",
+        "join",
+        "--harness",
+        "codex",
+        "--session",
+        "sender",
+        "--json",
+    ]);
+    let sender = codex["peer"]["address"].as_str().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/meta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code":0,"data":{"server_id":"web-1","dangerous_bypass_auth":false}
+        })))
+        .mount(&server)
+        .await;
+    let session_path = format!("/api/v1/sessions/{session}");
+    Mock::given(method("GET"))
+        .and(path(&session_path))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code":0,"data":{"id":session,"archived":false,"metadata":{"cwd":project.path()}}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{session_path}/prompts")))
+        .respond_with(|accepted: &wiremock::Request| {
+            let submitted: Value = serde_json::from_slice(&accepted.body).unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "code":0,"data":{"prompt_id":submitted["prompt_id"],"status":"running"}
+            }))
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    stateroot(config.path(), user.path(), project.path())
+        .env("KIMI_CODE_HOME", profile.path())
+        .args([
+            "peer",
+            "bind-kimi-web",
+            "--as",
+            target,
+            "--port",
+            &port.to_string(),
+        ])
+        .assert()
+        .success();
+    let send = [
+        "peer",
+        "ask",
+        target,
+        "Check the test",
+        "--as",
+        sender,
+        "--request-id",
+        "01890b00-0000-7000-8000-000000000000",
+        "--json",
+    ];
+    let first = request(&send);
+    assert_eq!(first, request(&send));
+    let thread = first["thread"].as_str().unwrap();
+    let state = request(&["peer", "show", thread, "--json"]);
+    assert_eq!(state["status"], "queued");
+    assert_eq!(state["question"]["presented"], false);
+    let prompts = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path().ends_with("/prompts"))
+        .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[0]["prompt_id"], prompts[1]["prompt_id"]);
 }
 
 /// A pi session fixture about `cwd`; returns the agent dir to point

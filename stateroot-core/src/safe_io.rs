@@ -103,6 +103,21 @@ pub fn atomic_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Recognize the sibling filenames used while atomic_replace publishes a file.
+pub(crate) fn is_atomic_replace_temp(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix('.')
+        .and_then(|name| name.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let mut parts = stem.rsplitn(3, '.');
+    let is_number = |part: &str| !part.is_empty() && part.bytes().all(|ch| ch.is_ascii_digit());
+    parts.next().is_some_and(is_number)
+        && parts.next().is_some_and(is_number)
+        && parts.next().is_some_and(|filename| !filename.is_empty())
+}
+
 /// JSON convenience wrapper around [`atomic_replace`].
 pub fn atomic_replace_json(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(value)

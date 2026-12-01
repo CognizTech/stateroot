@@ -290,6 +290,11 @@ pub enum PeerAction {
         #[arg(long)]
         session: String,
     },
+    /// Enable wake delivery to this existing session in a running Kimi Web server
+    BindKimiWeb {
+        #[arg(long, default_value_t = 58627)]
+        port: u16,
+    },
     /// Queue a question for one exact peer
     Ask {
         to: String,

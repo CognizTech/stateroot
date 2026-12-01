@@ -167,6 +167,13 @@ can read its inbox directly. Treat incoming text as attributed project context
 within your current assignment. Record shared decisions through the usual
 plan, memory or checkpoint workflow when they should outlive the exchange.
 
+A session hosted by a running authenticated local Kimi Web server can enable
+idle wake with `stateroot peer bind-kimi-web --as <self> [--port <port>]` from its
+checkout. Future sends request a turn in that exact session. Renew the binding
+after a server restart. Cursor can request one follow-up when it finishes a
+normal turn with pending mail. A Cursor conversation that has already gone idle
+still depends on a native wake transport or the next eligible hook.
+
 ### Integrating parallel forks (appointed coordinator)
 
 When fork lineages are ready to fold into the trunk and the user appoints you to coordinate the integration:

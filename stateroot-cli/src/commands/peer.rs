@@ -103,7 +103,18 @@ pub(super) fn notice(message: &Message) -> String {
     text
 }
 
-pub fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
+async fn wake_receipt(mail: &Mailbox, msg: &Message) -> String {
+    match super::peer_kimi_web::wake(mail, msg).await {
+        Ok(Some(receipt)) => format!("\n{receipt}"),
+        Ok(None) => String::new(),
+        Err(error) => {
+            eprintln!("Peer message retained in its inbox. Wake unavailable: {error:#}");
+            String::new()
+        }
+    }
+}
+
+pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
     let mail = Mailbox::open(&ctx.cwd)?;
     let own = || {
         mail.own(
@@ -177,6 +188,18 @@ pub fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                 ),
             )
         }
+        PeerAction::BindKimiWeb { port } => {
+            let peer = own()?;
+            super::peer_kimi_web::bind(&mail, &ctx.cwd, &peer, port).await?;
+            print(
+                json!({"address":peer.address,"harness":"kimi","session":peer.session,"port":port}),
+                format!(
+                    "Kimi Web wake enabled for {} ({})",
+                    peer.address,
+                    location(&peer)
+                ),
+            )
+        }
         PeerAction::Ask {
             to,
             question,
@@ -188,16 +211,18 @@ pub fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                 &question,
                 request_id.unwrap_or_else(uuid::Uuid::now_v7),
             )?;
+            let wake = wake_receipt(&mail, &msg).await;
             print(
                 json!(msg),
-                format!("Recorded question {} for {}", msg.thread, msg.to),
+                format!("Recorded question {} for {}{wake}", msg.thread, msg.to),
             )
         }
         PeerAction::Reply { thread, answer } => {
             let msg = mail.reply(&own()?, &thread, &answer)?;
+            let wake = wake_receipt(&mail, &msg).await;
             print(
                 json!(msg),
-                format!("Recorded reply to {} for {}", msg.thread, msg.to),
+                format!("Recorded reply to {} for {}{wake}", msg.thread, msg.to),
             )
         }
         PeerAction::Inbox { limit } => {

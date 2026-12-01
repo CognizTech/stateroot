@@ -258,6 +258,17 @@ their post-tool context hooks. Other sessions can use a supported model-facing
 prompt hook or read their inbox explicitly. Notices show the source harness,
 fork and available root and plan. Open long messages in full with `peer show`.
 
+For an existing session in a running local Kimi Web server, run
+`stateroot peer bind-kimi-web --as <address> [--port <port>]` from its checkout.
+Future peer sends submit a wake prompt to that native session automatically.
+The binding checks the exact Kimi session and worktree and is scoped to the
+authenticated loopback server instance. Renew it after a server restart.
+
+Cursor can request one follow-up when a normal turn ends with pending mail.
+The queued message remains available to the next eligible hook or inbox read.
+Once the desktop conversation is already idle, delivery still needs a native
+wake transport or a new eligible event.
+
 `queued` means the message is in the recipient’s inbox. `presented` records an
 offer through a hook, a recorded Pi message or an explicit acknowledgement.
 `answered` means the reply exists. `peer show --json` reports each leg’s receipt

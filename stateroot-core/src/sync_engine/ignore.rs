@@ -126,6 +126,17 @@ impl IgnoreRules {
         if rel == ".stateroot/local" || rel.starts_with(".stateroot/local/") {
             return true;
         }
+        // The writer renames these siblings into place. A snapshot must see
+        // only the published filename, even while another writer is active.
+        if !is_dir
+            && rel.starts_with(".stateroot/")
+            && rel
+                .rsplit('/')
+                .next()
+                .is_some_and(crate::safe_io::is_atomic_replace_temp)
+        {
+            return true;
+        }
         // Capture and delegation coordinate local writers with these locks.
         // Their execution evidence lives outside the lock paths.
         if matches!(

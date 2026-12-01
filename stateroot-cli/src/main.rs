@@ -142,7 +142,7 @@ async fn main() -> anyhow::Result<()> {
             )
             .await?;
         }
-        Command::Peer(args) => commands::peer::run(&ctx, args, actor.as_deref())?,
+        Command::Peer(args) => commands::peer::run(&ctx, args, actor.as_deref()).await?,
         Command::Session(args) => match args.action {
             SessionAction::Sync { harness } => commands::session::sync(&ctx, harness.as_deref())?,
             SessionAction::List { harness } => commands::session::list(&ctx, harness.as_deref())?,

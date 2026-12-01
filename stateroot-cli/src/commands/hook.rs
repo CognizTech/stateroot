@@ -545,6 +545,9 @@ pub async fn run(ctx: &Ctx, event: &str, harness: &str) -> anyhow::Result<u8> {
                 }
                 let code =
                     checkpoint_from_spool(ctx, quirk, canonical, project_dir, &payload).await?;
+                if code == 0 && quirk.id == "cursor" && canonical == "stop" {
+                    cursor_peer_followup(quirk, project_dir, &payload);
+                }
                 // Plan federation: session boundaries pull the firing
                 // harness's native plans into the store (interval-gated).
                 if let Ok(home) = stateroot_core::harness_install::home_dir() {
@@ -916,6 +919,35 @@ fn peer_event_delivers(quirk: &registry::HarnessQuirk, event: &str) -> bool {
     quirk.delivery().tier == registry::DeliveryTier::Automatic
         && (identity_event_marks(quirk, event)
             || (matches!(quirk.id, "claude-code" | "codex") && event == "post_tool_use"))
+}
+
+fn cursor_peer_followup(quirk: &registry::HarnessQuirk, project_dir: &Path, payload: &Value) {
+    // Cursor accepts this response while it is finishing a normal turn. The
+    // loop counter prevents a second follow-up if the first leaves mail queued.
+    if payload["status"] != "completed"
+        || payload["loop_count"].as_u64() != Some(0)
+        || !peer_project_matches(quirk, project_dir, payload)
+    {
+        return;
+    }
+    let result = (|| -> anyhow::Result<()> {
+        let Some((mail, peer)) = super::peer::observed(project_dir, quirk.id, payload)? else {
+            return Ok(());
+        };
+        if !mail.inbox(&peer, 1)?.is_empty() {
+            println!(
+                "{}",
+                json!({ "followup_message": format!(
+                "StateRoot has a peer message for this session. Run stateroot peer inbox --as {} to read it and continue the existing work.",
+                peer.address
+            ) })
+            );
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        note!("Cursor peer follow-up unavailable: {error}");
+    }
 }
 
 fn peer_project_matches(quirk: &registry::HarnessQuirk, project: &Path, payload: &Value) -> bool {

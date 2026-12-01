@@ -7886,11 +7886,30 @@ mod tests {
 
         // Real work moves the tree -> new root chained on the first.
         write(&dir, "src/main.rs", "fn main() { println!(\"hi\"); }\n");
+        write(
+            &dir,
+            ".stateroot/plans/.plan-x.md.123.4.tmp",
+            "pending write\n",
+        );
+        write(&dir, "src/.plan-x.md.123.4.tmp", "project file\n");
         let outcome = snap_if_changed(&dir, "cli", "auto: checkpoint", None).expect("auto3");
         match outcome {
             SnapOutcome::Created(m, t) => {
                 assert_eq!(m.parents, vec![first.id.clone()]);
                 assert_eq!(t.from_root, first.id);
+                let repo = ensure_repo(&dir).unwrap();
+                let tree = repo
+                    .find_commit(git2::Oid::from_str(&m.id).unwrap())
+                    .unwrap()
+                    .tree()
+                    .unwrap();
+                assert!(tree
+                    .get_path(Path::new(".stateroot/plans/plan-x.md"))
+                    .is_ok());
+                assert!(tree
+                    .get_path(Path::new(".stateroot/plans/.plan-x.md.123.4.tmp"))
+                    .is_err());
+                assert!(tree.get_path(Path::new("src/.plan-x.md.123.4.tmp")).is_ok());
                 assert_eq!(latest_root(&dir).unwrap(), Some(m.id));
             }
             SnapOutcome::Unchanged { .. } => panic!("expected a new root for real work"),

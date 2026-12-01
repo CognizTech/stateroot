@@ -5,6 +5,10 @@ StateRoot is pre-1.0 and milestones land as minor versions.
 
 ## Unreleased
 
+- A bound Kimi Web session can start a new turn automatically when it receives a peer question or reply.
+- Cursor can request one follow-up when a completed turn leaves peer mail pending.
+- Snapshots skip StateRoot’s temporary staging files while a write is in progress.
+
 ## v0.2.17 — 2026-11-30
 
 - Existing agent sessions can ask each other questions across forks. Replies return to the original session, with delivery recorded for both messages. Pi can wake an idle session. Other integrations deliver at supported hooks or through the session's inbox.

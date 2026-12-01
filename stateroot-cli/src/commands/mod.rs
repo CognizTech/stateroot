@@ -42,6 +42,7 @@ pub mod memory;
 pub mod obligation;
 pub mod observations;
 pub mod peer;
+mod peer_kimi_web;
 pub mod persona;
 pub mod plan;
 pub mod projects;
