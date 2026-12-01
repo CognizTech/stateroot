@@ -861,7 +861,9 @@ pub fn assess(
                         format!("Handoff #{seq} is stale — activity continued after it"),
                     );
                     item.detail = format!("latest activity {activity} postdates the handoff");
-                    item.action = "stateroot handoff write (refresh the formal handoff)".into();
+                    item.action =
+                        "Use the newer checkpoints. Write a handoff at the next work transfer."
+                            .into();
                     item.handoff_seq = Some(seq);
                     attention.push(item);
                 }

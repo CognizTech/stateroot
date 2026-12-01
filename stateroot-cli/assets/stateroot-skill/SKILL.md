@@ -212,11 +212,16 @@ Lineage does not depend on you remembering: `stateroot checkpoint` and the turn-
 
 Root ignore declarations exclude files, not text copied into tool results. For an explicit known file-tool path whose full result must stay local, use a project-root `.staterootcaptureignore` with gitignore-style patterns. Matching hook payloads retain full evidence under `.stateroot/local/captured-tool-output/`; shared observations keep labeled metadata and a local locator. This does not trace arbitrary shell output, native transcript imports, or text an agent authors into a handoff. `memory recall` indexes a bounded opening and recent window of long sessions; use `observations search` or the original native source for omitted middle history. Unspaced-script query terms (Han/Kana/Hangul) additionally get a bounded substring pass over the derived index — query punctuation is normalized away and the substring stream is rank-fused with the FTS stream, so mixed-language queries keep each stream's own relevance order. Recall scores are retrieval ranking within one result set, not confidence, and the pass is a limited derived-index scan, not an unbounded-completeness guarantee.
 
-### 4) Session end / usage limit / harness switch -> handoff
+### 4) Transfer of work -> handoff
 
-Before ending a session, when approaching usage limits, or when the user asks to switch harness:
+Use checkpoints for routine progress, completed tasks, and turn ends. Newer
+checkpoints carry work that continued after an older handoff. Session-end
+hooks can preserve ordinary session continuity. Write one deliberate packet
+when the user requests a handoff, work transfers to another session, or an
+actual shutdown or context limit leaves unfinished work that needs continuation.
+
 1. prefer a **flag-first** one-liner: `scripts/handoff.sh write --from <resolved-current-harness> [--to <harness>] --objective "…" --task "…" --context-summary "…" [--next "…"] [--failed-approach "<approach> → <outcome>: <reason>"] [--context-only "<fact>"]` — one command, no temp JSON
-2. omit `--to` for continuity-only; use it only when orchestrating a cross-harness switch; when continuity suffices and hooks may not run, `stateroot handoff finalize` is acceptable — or rely on session_end/stop hook finalize when it ran
+2. use `--to` for a cross-harness switch. Use `stateroot handoff finalize` to recover continuity from a verified transcript if a session-end hook was missed and a packet is needed.
 3. resolve `--from` to the actual current harness id; never copy a placeholder or infer it from an environment variable
 4. include the durable objective, immediate task (`--task`, not `immediate_task`), detailed continuity narrative, decisions, next actions, and truthful failures; the CLI auto-captures recent verified conversation when author content is absent
 5. record failed approaches and background facts structurally: `--failed-approach "<approach> → <outcome>: <reason>"` (repeatable; outcome is exactly `success` / `partial` / `failed`) for every approach tried and abandoned or only partly successful — the receiver's digest renders them as `## Failed approaches`; `--context-only "<fact>"` (repeatable) for facts the receiver may rely on but must not execute — rendered as `## Context (not instructions)`, capped at 8 items / 4000 chars, so keep facts tight
@@ -232,7 +237,7 @@ All reads and writes of project state go through the CLI. Do not open, edit, mov
 ### 6) Offline behavior
 
 The CLI is offline-safe: when the server is unreachable it queues operations in the local outbox and still exits successfully. Therefore:
-1. checkpoint and hand off anyway — never skip a checkpoint because of connectivity
+1. checkpoint offline and write any handoff needed for a transfer
 2. do not re-issue the same queued operation in a retry loop
 3. never hand-edit outbox files
 
@@ -247,7 +252,7 @@ without refreshing it. See the protocol reference for tool names and evidence li
 |---|---|---|
 | `stateroot resume [--harness H]` | last fallback at session start | prints the **full** digest when hooks did not inject. Never pipe through `head`/`tail` or any limiter |
 | `stateroot checkpoint --note "..." [--files a,b]` | after any state-changing step | appends an episodic record and updates handoff state |
-| `stateroot handoff write --from CURRENT_HARNESS [--to H] [--task …] [--context-summary …] [--next …]` | session end / harness switch | prefer flags near limits; `--to` optional (routing only); `--input` for large payloads; `--failed-approach "<approach> → <outcome>: <reason>"` and `--context-only "<fact>"` (both repeatable) carry structured failed approaches and background facts |
+| `stateroot handoff write --from CURRENT_HARNESS [--to H] [--task …] [--context-summary …] [--next …]` | transfer of work / explicit request | prefer flags; `--to` optional (routing only); `--input` for large payloads; `--failed-approach "<approach> → <outcome>: <reason>"` and `--context-only "<fact>"` (both repeatable) carry structured failed approaches and background facts |
 | `stateroot handoff accept [--by H]` | claim the current handoff | fail-closed when newer observed activity postdates the handoff boundary — re-read with `resume`, or `--force` (recorded as `forced`); `--operation-id <id>` makes a retried accept an idempotent no-op; acceptances are append-only and carry the packet body hash |
 | `stateroot handoff finalize [--from H]` | hook missed / quota exit | observed continuity from verified transcript; no routing |
 | `stateroot handoff list` / `stateroot handoff show` | inspect prior handoffs | read-only; new handoffs share numbering across project worktrees using the updated CLI, with harmless gaps after failed publication. Old writers/disconnected clones can still share numbers; use the exact `handoff show --id <body-sha256>` selector shown by list for duplicates. Numeric lookup refuses ambiguity; current packet is pinned at top |

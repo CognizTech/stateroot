@@ -45,7 +45,9 @@ All normal CLI commands are available, with dot provenance:
 commands whose names overlap the dot convenience commands. The equivalent native
 form is `stateroot --project PROJECT --actor dot COMMAND ...`.
 
-At a session boundary run the normal handoff writer, for example:
+Checkpoint ordinary progress. Write one handoff when the user requests it,
+work transfers to another session, or unfinished work needs continuation after
+an actual shutdown or context limit. For example:
 `stateroot dot --project PROJECT run -- handoff write --from dot --objective "..." --task "..." --context-summary "..." --next "..."`.
 Omit `--to` for continuity, or name the registered destination for a transfer.
 For a large packet use `handoff --input -` with JSON on stdin. Never stage the

@@ -171,6 +171,52 @@ fn inspection_lists_every_retained_job_without_advancing_or_rewriting() {
 }
 
 #[test]
+fn routine_turn_stops_keep_snapshots_and_capture_without_handoff_packets() {
+    let (config, user) = homes();
+    let project = tempfile::tempdir().expect("project");
+    init_project(config.path(), user.path(), project.path());
+    let path = project.path();
+    for turn in ["one", "two"] {
+        std::fs::write(path.join("work.txt"), turn).unwrap();
+        hook_event(
+            config.path(),
+            user.path(),
+            path,
+            "tool_result",
+            &serde_json::json!({"session_id":"same-session", "cwd":path,
+                "toolName":"read", "toolCallId":turn,"output":turn})
+            .to_string(),
+        )
+        .success();
+        hook_event(
+            config.path(),
+            user.path(),
+            path,
+            "stop",
+            &serde_json::json!({"session_id":"same-session","cwd":path,"event_id":turn})
+                .to_string(),
+        )
+        .success();
+        stateroot(config.path(), user.path(), path)
+            .arg("_drain-finalize")
+            .assert()
+            .success();
+    }
+    let jobs = journal_files(path);
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs.iter().all(|job| job["phase"] == "complete"
+        && job["checkpoint_only"] == true
+        && job["handoff_seq"].is_null()
+        && job["capture_watermark"]["status"] == "present"
+        && job["root"].is_string()));
+    assert_ne!(jobs[0]["root"], jobs[1]["root"]);
+    assert!(!path.join(".stateroot/handoffs/current.json").exists());
+    assert!(stateroot_core::local_store::list_handoffs_local(path)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn boundary_job_flows_to_one_snap_one_bound_handoff_one_ingest() {
     let (config_home, user_home) = homes();
     let project = tempfile::tempdir().expect("project");

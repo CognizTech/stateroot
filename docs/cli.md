@@ -1323,6 +1323,11 @@ not evidence of real quota-exhaustion or native-harness recovery in the wild.
 
 ## `stateroot handoff` — write flags and accept gates
 
+Use checkpoints for routine progress. Turn stops retain checkpoints, snapshots,
+and captured evidence. Session-end hooks can retain a transcript-backed handoff.
+Write a packet when work transfers, a user requests one, or a real interruption
+leaves unfinished work for another session.
+
 New handoffs reserve a project-wide number across checkouts sharing the same
 Git common directory. The counter is machine-local, locked and atomically
 updated; failed publication may leave a harmless gap. Initial allocation (or

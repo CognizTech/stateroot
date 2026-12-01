@@ -20,9 +20,9 @@
 //!   an explicitly declared file-tool capture exclusion keeps them local).
 //! - checkpoint (`tool_failure`, `pre_compact`, `post_compaction`, `stop`,
 //!   `session_end`): checkpoint from the observation tail into the local
-//!   episodic log; `stop`/`session_end` enqueue transcript finalize + snap +
-//!   ingest onto the outbox and return (a detached `_drain-finalize` worker
-//!   finishes the heavy work, including post-ingest segment sealing). Stop
+//!   episodic log. `stop`/`session_end` enqueue snapshot and ingest work, with
+//!   transcript handoff finalization at session end. The detached
+//!   `_drain-finalize` worker also handles post-ingest segment sealing. Stop
 //!   never scans or seals segments synchronously — stop latency stays
 //!   bounded on long segments. Evidence is never rotated, cleared, or
 //!   truncated.
@@ -2097,7 +2097,10 @@ async fn checkpoint_from_spool(
                 locator,
                 &lineage_ref,
                 &occurrence,
-                Some(capture_watermark),
+                stateroot_core::finalize_journal::BoundaryCapture {
+                    watermark: Some(capture_watermark),
+                    checkpoint_only: canonical == "stop",
+                },
             ) {
                 Ok(job) if job.requires_attention() => {
                     note!(

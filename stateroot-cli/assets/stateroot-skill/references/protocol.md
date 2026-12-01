@@ -337,7 +337,8 @@ to paste tokens into chat. Keep login optional for normal public updates.
 
 ## Handoff Packet Fields
 
-Near usage limits or harness switches, prefer a **flag-first** write (one command, no temp JSON). Use `--input` only when the payload is large.
+Use checkpoints for ordinary progress. When work needs a deliberate handoff,
+prefer a **flag-first** write. Use `--input -` for a large packet.
 
 ```bash
 stateroot handoff write --from <resolved-current-harness> [--to <harness>] \
@@ -347,7 +348,12 @@ stateroot handoff write --from <resolved-current-harness> [--to <harness>] \
   --next "First concrete next action"
 ```
 
-Resolve `--from` explicitly to the actual current harness. Omit `--to` for normal session-end continuity (no routing hint); prefer `stateroot handoff finalize` or the stop hook when no cross-harness route is needed. Use `--to` only for orchestrated/auto harness selection when handing to a different harness. The CLI rejects unknown keys and owns schema, project, sequence, timestamps, source, optional routing destination, provenance, and transcript-derived fields. Never write under `.stateroot/handoffs/` by hand.
+Resolve `--from` explicitly to the actual current harness. Use `--to` for a
+harness switch. A session-end hook can preserve continuity automatically, and
+`stateroot handoff finalize` can recover a needed packet from a verified
+transcript if that hook was missed. The CLI owns packet identity, routing,
+provenance, and transcript-derived fields. Never write under
+`.stateroot/handoffs/` by hand.
 
 1. **objective** — the durable goal that can span multiple sessions (`--objective` or JSON `objective`).
 2. **task** — the immediate work boundary for the receiving agent (`--task` or JSON `task`; not `immediate_task`).

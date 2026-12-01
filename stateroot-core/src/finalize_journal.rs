@@ -36,6 +36,9 @@ pub const MAX_ATTEMPTS: u32 = 10;
 /// One session-boundary job.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BoundaryJob {
+    /// Routine turn stops retain evidence without publishing a handoff.
+    #[serde(default)]
+    pub checkpoint_only: bool,
     /// Explicit author-context references frozen at enqueue, not inventory.
     #[serde(default)]
     pub artifact_refs: Vec<crate::fidelity::ArtifactRef>,
@@ -197,7 +200,7 @@ pub enum Phase {
     Queued,
     /// Snapshot committed (job.root set).
     Snapped,
-    /// Handoff finalized against job.root (job.handoff_seq set).
+    /// Handoff finalized against job.root, or skipped for a routine stop.
     HandoffFinalized,
     /// Ingest/index committed.
     Ingested,
@@ -266,8 +269,14 @@ pub fn enqueue_occurrence(
         transcript,
         lineage_ref,
         occurrence,
-        None,
+        BoundaryCapture::default(),
     )
+}
+
+#[derive(Default)]
+pub struct BoundaryCapture {
+    pub watermark: Option<serde_json::Value>,
+    pub checkpoint_only: bool,
 }
 
 /// Capture-aware enqueue: the caller freezes a verified session frontier before
@@ -279,7 +288,7 @@ pub fn enqueue_with_capture(
     transcript: Option<&str>,
     lineage_ref: &str,
     occurrence: &str,
-    capture_watermark: Option<serde_json::Value>,
+    capture: BoundaryCapture,
 ) -> std::io::Result<BoundaryJob> {
     let _lock = crate::safe_io::ResourceLock::acquire_with_budget(
         dir(project_dir).join("enqueue.lock"),
@@ -308,7 +317,8 @@ pub fn enqueue_with_capture(
             .unwrap_or_default(),
         occurrence: occurrence.to_string(),
         project_path: project_dir.to_string_lossy().into_owned(),
-        capture_watermark,
+        capture_watermark: capture.watermark,
+        checkpoint_only: capture.checkpoint_only,
         snapshot_timing: "unresolved".into(),
         boundary_source_root: crate::roots::latest_root(project_dir).ok().flatten(),
         plan_ref: crate::plans::active(project_dir).map(

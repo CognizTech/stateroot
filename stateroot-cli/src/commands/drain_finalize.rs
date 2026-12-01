@@ -5,7 +5,7 @@
 //! returns inside its latency budget. Every later safe entrypoint may
 //! resume delivery — this worker is an optimization, never the only
 //! recovery path. Phases commit in order with atomic persistence between
-//! them: snap → handoff finalized against that exact root → ingest.
+//! them: snap → optional session-end handoff against that exact root → ingest.
 
 use std::path::Path;
 
@@ -220,14 +220,13 @@ async fn advance_one(ctx: &Ctx, job: &mut BoundaryJob) -> Result<()> {
             journal::transition(&ctx.cwd, job, Phase::Snapped, Some(root), None)?;
         }
         Phase::Snapped => {
-            // 2. Finalize the handoff AGAINST the boundary's exact root.
-            let root = job
-                .root
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("snapped job without a root"))?;
-            let _ = root;
-            let seq = super::handoff::finalize_bound_job(ctx, job)?;
-            journal::transition(&ctx.cwd, job, Phase::HandoffFinalized, None, Some(seq))?;
+            anyhow::ensure!(job.root.is_some(), "snapped job without a root");
+            let seq = if job.checkpoint_only {
+                None
+            } else {
+                Some(super::handoff::finalize_bound_job(ctx, job)?)
+            };
+            journal::transition(&ctx.cwd, job, Phase::HandoffFinalized, None, seq)?;
         }
         Phase::HandoffFinalized => {
             // 3. Ingest/index (wiki inbox + FTS rebuild-if-needed).

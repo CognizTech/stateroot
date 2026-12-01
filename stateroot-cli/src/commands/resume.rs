@@ -1183,7 +1183,9 @@ skipping duplicate. If this session has no digest in context, pass --force to re
             }
         }
         None => {
-            out.push_str("(no handoff yet — write one with `stateroot handoff write`)\n");
+            out.push_str(
+                "No handoff recorded. Continue from the retained project activity below.\n",
+            );
             let lineage = stateroot_core::roots::compose_digest_section(&ctx.cwd);
             if !lineage.is_empty() {
                 out.push('\n');
