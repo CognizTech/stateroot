@@ -252,7 +252,8 @@ sessions that may have closed. Retrying an uncertain send with the same
 `--request-id <uuid>`, recipient and text returns the original question. The
 recipient can acknowledge a notice with `peer ack <thread> --as <address>`.
 
-Pi’s managed extension can wake an idle, already-open session. Cursor and Command
+The managed Pi and DeepSeek Harness integrations can wake an idle, already-open
+session. Cursor and Command
 Code can present messages after a tool call. Codex and Claude Code can also use
 their post-tool context hooks. Other sessions can use a supported model-facing
 prompt hook or read their inbox explicitly. Notices show the source harness,
@@ -263,6 +264,19 @@ For an existing session in a running local Kimi Web server, run
 Future peer sends submit a wake prompt to that native session automatically.
 The binding checks the exact Kimi session and worktree and is scoped to the
 authenticated loopback server instance. Renew it after a server restart.
+
+On a Unix host, Codex can wake a thread through the native app server that
+already owns it. For a server started with `--listen unix://<absolute-path>`,
+run `stateroot peer bind-codex --as <address> --socket <absolute-path>` from
+the receiving checkout. StateRoot verifies the loaded session and worktree.
+
+For the Codex editor extension, `stateroot peer codex-launcher --codex
+<absolute-path-to-native-codex>` prints a launcher path. Set the Codex
+extension's `chatgpt.cliExecutable` to that path on the host running Codex,
+reload the editor, and reopen the conversation. The launcher registers
+loaded threads with their original IDs. The extension labels this executable
+override as a development setting. The wake path reports native turn
+admission separately from the inbox presentation receipt.
 
 Cursor can request one follow-up when a normal turn ends with pending mail.
 The queued message remains available to the next eligible hook or inbox read.

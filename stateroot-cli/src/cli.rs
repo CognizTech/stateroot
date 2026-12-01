@@ -5,7 +5,7 @@
 //! is left out of M1 entirely, not stubbed.
 
 use clap::{Args, Parser, Subcommand};
-use std::ffi::OsString;
+use std::{ffi::OsString, path::PathBuf};
 
 /// Exact version embedded in this binary. Rolling CI previews append an
 /// automatically increasing `-dev.<run>` suffix without mutating Cargo.toml;
@@ -294,6 +294,23 @@ pub enum PeerAction {
     BindKimiWeb {
         #[arg(long, default_value_t = 58627)]
         port: u16,
+    },
+    /// Bind this session to the local Codex app server that owns it
+    BindCodex {
+        #[arg(long)]
+        socket: PathBuf,
+    },
+    /// Create an editor launcher that exposes native Codex wake delivery
+    CodexLauncher {
+        #[arg(long)]
+        codex: PathBuf,
+    },
+    #[command(hide = true)]
+    CodexHost {
+        #[arg(long)]
+        codex: PathBuf,
+        #[arg(last = true)]
+        args: Vec<OsString>,
     },
     /// Queue a question for one exact peer
     Ask {

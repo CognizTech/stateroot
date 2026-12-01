@@ -172,7 +172,8 @@ The list shows recorded registrations. A session may have closed since registrat
 Include the exchange ID when reporting a result the user wants to review. In VS
 Code or Cursor they can open **Work → Inspect peer messaging** to inspect it.
 
-The managed Pi extension can wake the addressed idle session. Other supported
+The managed Pi and DeepSeek Harness integrations can wake the addressed idle
+session. Other supported
 hooks present queued messages at a model-facing boundary. Any registered peer
 can read its inbox directly. Treat incoming text as attributed project context
 within your current assignment. Record shared decisions through the usual
@@ -181,7 +182,12 @@ plan, memory or checkpoint workflow when they should outlive the exchange.
 A session hosted by a running authenticated local Kimi Web server can enable
 idle wake with `stateroot peer bind-kimi-web --as <self> [--port <port>]` from its
 checkout. Future sends request a turn in that exact session. Renew the binding
-after a server restart. Cursor can request one follow-up when it finishes a
+after a server restart. Codex on a Unix host can wake through the native app
+server that owns the thread. The managed editor launcher registers loaded
+threads, and a native UNIX socket host can use `peer bind-codex`. See
+[Codex wake setup](references/protocol.md#codex-peer-wake). A sender should
+report the message as queued until the receiving session presents it.
+Cursor can request one follow-up when it finishes a
 normal turn with pending mail. A Cursor conversation that has already gone idle
 still depends on a native wake transport or the next eligible hook.
 

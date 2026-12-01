@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, writeFile, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { apply } from './hooks.mjs'
 
 // Exercise the installed plugin's real subprocess/stdin/stdout boundary.
@@ -114,4 +115,56 @@ test('tool failures use their native boundary and failed capture is visible', as
   soft.handlers.get('tools/result')({ agent: { session: soft.session }, name: 'failed_tool', arguments: {} }, { isError: true, content: [] })
   await soft.stop()
   assert.ok(soft.warnings.some(text => text.includes('capture could not be persisted')))
+})
+
+test('an idle DSH agent wakes on peer mail and acknowledges after native admission', async t => {
+  const f = await fixture(t)
+  const { cwd } = f.session.header
+  await mkdir(join(cwd, 'pending'))
+  await writeFile(join(cwd, 'pending', 'exchange.json'), '{}')
+  await writeFile(join(cwd, 'peer'), `
+const fs = require('node:fs')
+if (process.argv[2] === 'join') process.stdout.write(JSON.stringify({
+  peer: { address: 'receiver' }, inbox_directory: require('node:path').resolve('pending')
+}))
+if (process.argv[2] === 'receive') {
+  process.stdout.write(JSON.stringify({ thread: 'exchange', to: 'receiver', notice: 'Peer update' }) + '\\n')
+  let ack = ''
+  process.stdin.on('data', data => ack += data)
+  process.stdin.on('end', () => {
+    if (ack === 'exchange\\n') {
+      fs.unlinkSync('pending/exchange.json')
+      fs.writeFileSync('ack', ack)
+    }
+  })
+}
+`)
+  const messages = []
+  f.session.deriveMessages = () => messages
+  let admit
+  const followup = new Promise(resolve => {
+    f.handlers.get('agent/created')({
+      agent: { session: f.session, status: 'idle', followup(message) {
+        admit = () => {
+          messages.push(message)
+          f.handlers.get('session/event')(f.session, { type: 'user/message', data: message })
+        }
+        resolve(message)
+      }},
+    })
+  })
+  const message = await Promise.race([
+    followup,
+    delay(4000, undefined, { ref: false }).then(() => { throw new Error('no idle wake') }),
+  ])
+  assert.equal(message.content[0].text, 'Peer update')
+  await assert.rejects(readFile(join(cwd, 'ack')))
+  admit()
+  let ack
+  for (let attempt = 0; attempt < 40 && !ack; attempt++) {
+    await delay(25)
+    ack = await readFile(join(cwd, 'ack'), 'utf8').catch(() => undefined)
+  }
+  assert.equal(ack, 'exchange\n')
+  assert.equal(messages.length, 1)
 })

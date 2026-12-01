@@ -104,9 +104,16 @@ pub(super) fn notice(message: &Message) -> String {
 }
 
 async fn wake_receipt(mail: &Mailbox, msg: &Message) -> String {
-    match super::peer_kimi_web::wake(mail, msg).await {
+    async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'static str>> {
+        #[cfg(unix)]
+        if let Some(receipt) = super::peer_codex::wake(mail, msg).await? {
+            return Ok(Some(receipt));
+        }
+        super::peer_kimi_web::wake(mail, msg).await
+    }
+    match wake(mail, msg).await {
         Ok(Some(receipt)) => format!("\n{receipt}"),
-        Ok(None) => String::new(),
+        Ok(None) => "\nQueued for the receiving session. No native wake was confirmed.".into(),
         Err(error) => {
             eprintln!("Peer message retained in its inbox. Wake unavailable: {error:#}");
             String::new()
@@ -115,6 +122,15 @@ async fn wake_receipt(mail: &Mailbox, msg: &Message) -> String {
 }
 
 pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
+    if let PeerAction::CodexLauncher { codex } = &args.action {
+        #[cfg(unix)]
+        return super::peer_codex::launcher(&ctx.config_dir, codex);
+        #[cfg(not(unix))]
+        {
+            let _ = codex;
+            anyhow::bail!("The Codex peer launcher requires a Unix host");
+        }
+    }
     let mail = Mailbox::open(&ctx.cwd)?;
     let own = || {
         mail.own(
@@ -199,6 +215,29 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                     location(&peer)
                 ),
             )
+        }
+        PeerAction::BindCodex { socket } => {
+            #[cfg(unix)]
+            {
+                let peer = own()?;
+                super::peer_codex::bind(&mail, &ctx.cwd, &peer, &socket).await?;
+                print(
+                    json!({"address":peer.address,"harness":"codex","session":peer.session}),
+                    format!(
+                        "Codex wake enabled for {} ({})",
+                        peer.address,
+                        location(&peer)
+                    ),
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = socket;
+                anyhow::bail!("The Codex peer transport requires a Unix host");
+            }
+        }
+        PeerAction::CodexLauncher { .. } | PeerAction::CodexHost { .. } => {
+            anyhow::bail!("Codex peer launcher unavailable")
         }
         PeerAction::Ask {
             to,

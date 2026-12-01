@@ -5,8 +5,11 @@
 // and injects the resume digest into the first model step through the
 // `agent/pre-step` waterfall. It depends only on Node builtins so the DSH
 // profile never needs an npm install.
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { watch } from 'node:fs'
+import { readdir } from 'node:fs/promises'
+import { createInterface } from 'node:readline'
 
 export const name = 'stateroot'
 
@@ -30,6 +33,96 @@ function frozenMessage(text) {
   })
 }
 
+async function receivePeers(command, agent, signal) {
+  const session = agent.session
+  const cwd = session.header?.cwd
+  if (!cwd || !session.id || typeof agent.followup !== 'function') return
+  const options = { cwd, timeout: 8000, windowsHide: true }
+  const registration = await new Promise(resolve => {
+    execFile(command, ['peer', 'join', '--harness', 'dsh', '--session', String(session.id), '--json'],
+      options, (error, stdout) => {
+        if (error) return resolve(undefined)
+        try { resolve(JSON.parse(stdout)) } catch { resolve(undefined) }
+      })
+  })
+  const address = registration?.peer?.address
+  const directory = registration?.inbox_directory
+  if (!address || !directory || signal.aborted) return
+
+  let reading = false
+  let child, offered, issued
+  const recorded = (id) => session.deriveMessages().some(message => message.id === id)
+  function accept(id) {
+    if (offered?.id === id && child?.stdin.writable) {
+      child.stdin.end(offered.thread + '\n')
+      offered = undefined
+    }
+  }
+  async function pump() {
+    if (signal.aborted || reading || child || agent.status !== 'idle') return
+    reading = true
+    try {
+      const files = await readdir(directory)
+      if (signal.aborted || agent.status !== 'idle' || !files.some(file => file.endsWith('.json'))) return
+      if (issued && files.includes(issued.thread + '.json') && !recorded(issued.id)) return
+      const bridge = spawn(command, ['peer', 'receive', '--as', address], {
+        cwd, timeout: 30000, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+      })
+      child = bridge
+      bridge.on('error', () => {})
+      bridge.stdin.on('error', () => {})
+      const lines = createInterface({ input: bridge.stdout })
+      lines.once('line', line => {
+        try {
+          if (signal.aborted || agent.status !== 'idle') throw new Error('recipient is busy')
+          const item = JSON.parse(line)
+          if (item.to !== address || typeof item.thread !== 'string' || typeof item.notice !== 'string') {
+            throw new Error('unexpected peer delivery')
+          }
+          const id = `stateroot-peer/${address}/${item.thread}`
+          offered = { id, thread: item.thread }
+          if (recorded(id)) return accept(id)
+          issued = { id, thread: item.thread }
+          agent.followup({
+            id, role: 'user', content: [{ type: 'text', text: item.notice }],
+            source: { kind: 'stateroot', form: 'peer' },
+          })
+        } catch {
+          issued = undefined
+          bridge.stdin.end()
+        }
+      })
+      bridge.once('close', () => {
+        lines.close()
+        child = offered = undefined
+        if (issued && recorded(issued.id)) {
+          issued = undefined
+          void pump()
+        }
+      })
+    } catch {
+      // A removed inbox or unavailable process leaves mail queued.
+    } finally {
+      reading = false
+    }
+  }
+
+  let watcher
+  try {
+    watcher = watch(directory, { persistent: false }, () => { void pump() })
+    watcher.on('error', () => watcher.close())
+  } catch { /* The periodic check also covers shared filesystems. */ }
+  const timer = setInterval(pump, 5000)
+  timer.unref()
+  signal.addEventListener('abort', () => {
+    clearInterval(timer)
+    watcher?.close()
+    child?.stdin.end()
+  }, { once: true })
+  void pump()
+  return accept
+}
+
 /**
  * Install the StateRoot bridge on one DSH composition.
  * @param ctx - cordis plugin context (root or agent scope; listeners are scoped to it).
@@ -41,6 +134,7 @@ export function apply(ctx, config = {}) {
   const started = new WeakSet()
   const reanchor = new WeakMap()
   const captures = new WeakMap()
+  const peers = new WeakMap()
   const waiters = []
   let inflight = 0
 
@@ -145,6 +239,23 @@ export function apply(ctx, config = {}) {
     hook_event_name: event,
   })
 
+  ctx.on('agent/created', ({ agent }) => {
+    const session = agent?.session
+    if (!session || typeof session.deriveMessages !== 'function') return
+    peers.get(session)?.controller.abort()
+    const controller = new AbortController()
+    const state = { controller }
+    peers.set(session, state)
+    void receivePeers(command, agent, controller.signal).then(accept => {
+      state.accept = accept
+    }).catch(error => ctx.logger?.warn?.(`stateroot peer wake: ${error.message}`))
+  })
+
+  ctx.on('agent/disposed', ({ agent }) => {
+    peers.get(agent?.session)?.controller.abort()
+    peers.delete(agent?.session)
+  })
+
   // First model step of a session delivers the digest; the first step of every
   // later turn only records the user prompt. Compaction stashes a re-anchor.
   ctx.on('agent/pre-step', async (payload, next) => {
@@ -217,6 +328,7 @@ export function apply(ctx, config = {}) {
   // Store the promise immediately so the next step waits for re-anchoring,
   // including compaction between steps of the same turn.
   ctx.on('session/event', (session, event) => {
+    if (event?.type === 'user/message') peers.get(session)?.accept?.(event.data?.id)
     if (event?.type !== 'compaction/end') return
     const cwd = session?.header?.cwd
     if (!cwd) return
@@ -228,6 +340,8 @@ export function apply(ctx, config = {}) {
   // Session teardown finalizes continuity best-effort; the turn stop already
   // checkpointed, so a disappearing process must not block.
   ctx.on('session/disposed', (session) => {
+    peers.get(session)?.controller.abort()
+    peers.delete(session)
     const cwd = session?.header?.cwd
     if (!cwd) return
     return capture(session, 'session_end', payloadFor(session, 'SessionEnd'), { timeout: 30000 })

@@ -390,6 +390,26 @@ Full bar, examples, and anti-examples: `references/learnings.md`. Short version:
 4. `stateroot status` shows outbox depth and project attachment; `stateroot doctor` diagnoses sync and auth problems.
 5. After reconnecting, run `stateroot resume` to see synced state. If a write reports a conflict or stale revision, re-read with `resume` and retry the write exactly once.
 
+## Codex peer wake
+
+With an already-running Codex app server listening on a Unix control socket,
+bind the receiving address from its checkout with
+`stateroot peer bind-codex --as <self> --socket <absolute-path>`.
+The server must already own the loaded thread in that worktree.
+
+For an editor-hosted thread on a Unix host, run `stateroot peer codex-launcher
+--codex <path-to-native-codex>` and point the Codex extension's
+`chatgpt.cliExecutable` development setting at the printed path. Reload the
+editor and reopen the existing conversation. The launcher uses the chosen
+native executable, connects the editor to its local socket, and registers the
+loaded conversation. Future peer sends can request a turn there. The launcher
+can also pick up retained mail as the editor reopens the thread.
+
+Use `peer show` for presentation and reply evidence. A started or accepted
+native turn and a presented message are separate observations. If the thread
+is active, its hook can present queued mail. If the socket or exact thread is
+unavailable, the message stays in the same inbox.
+
 ## Claude Code native sessions
 
 `session sync` retains supported Claude Code session prefixes under

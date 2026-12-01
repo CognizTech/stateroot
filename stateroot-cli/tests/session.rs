@@ -158,6 +158,120 @@ fn peers_route_one_exchange_across_forks_and_keep_pending_mail_on_eof() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_wake_targets_the_bound_thread_once_and_leaves_presentation_pending() {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::net::UnixListener;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let socket = runtime.path().join("codex.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let cwd = project.path().canonicalize().unwrap();
+    let other = runtime.path().canonicalize().unwrap();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let total = starts.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut socket = accept_async(socket).await.unwrap();
+            while let Some(Ok(Message::Text(line))) = socket.next().await {
+                let call: Value = serde_json::from_str(&line).unwrap();
+                let id = &call["id"];
+                let result = match call["method"].as_str() {
+                    Some("initialize") => json!({}),
+                    Some("initialized") => continue,
+                    Some("thread/read") => {
+                        let thread = &call["params"]["threadId"];
+                        let path = if thread == "thread-other" {
+                            &other
+                        } else {
+                            &cwd
+                        };
+                        json!({"thread":{"id":thread,"cwd":path,"status":{"type":"idle"}}})
+                    }
+                    Some("turn/start") => {
+                        assert_eq!(call["params"]["threadId"], "thread-receiver");
+                        total.fetch_add(1, Ordering::Relaxed);
+                        json!({"turn":{"id":"verified-turn"}})
+                    }
+                    _ => panic!("unexpected method: {}", call["method"]),
+                };
+                socket
+                    .send(Message::text(json!({"id":id,"result":result}).to_string()))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let command = || stateroot(config.path(), user.path(), project.path());
+    let join = |harness, native| {
+        let output = command()
+            .args([
+                "peer",
+                "join",
+                "--harness",
+                harness,
+                "--session",
+                native,
+                "--json",
+            ])
+            .assert()
+            .success();
+        let value: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        value["peer"]["address"].as_str().unwrap().to_owned()
+    };
+    let other = join("codex", "thread-other");
+    command()
+        .args(["peer", "bind-codex", "--as", &other, "--socket"])
+        .arg(&socket)
+        .assert()
+        .failure();
+    let receiver = join("codex", "thread-receiver");
+    command()
+        .args(["peer", "bind-codex", "--as", &receiver, "--socket"])
+        .arg(&socket)
+        .assert()
+        .success();
+    let sender = join("cursor", "sender");
+    let request = uuid::Uuid::new_v4().to_string();
+    let send = || {
+        command()
+            .args([
+                "peer",
+                "ask",
+                &receiver,
+                "Continue",
+                "--as",
+                &sender,
+                "--request-id",
+                &request,
+            ])
+            .assert()
+            .success()
+    };
+    let output = send();
+    let output = std::str::from_utf8(&output.get_output().stdout).unwrap();
+    assert!(output.contains("Codex accepted a turn request"));
+    let thread = output.split_whitespace().nth(2).unwrap();
+    send();
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+    command()
+        .args(["peer", "show", thread, "--json"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(r#""status":"queued""#));
+    server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kimi_web_wake_uses_the_bound_profile_and_keeps_the_delivery_receipt_separate() {
     use serde_json::{json, Value};

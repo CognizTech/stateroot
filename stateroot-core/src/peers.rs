@@ -248,17 +248,51 @@ impl Mailbox {
         let Some(route) = read(&self.directory_for(address)?.join("kimi-web.json"))? else {
             return Ok(None);
         };
+        let (peer, checkout) = self.wake_target(address, "kimi")?;
+        Ok(Some((peer, route, checkout)))
+    }
+
+    pub fn bind_codex_socket(&self, address: &str, socket: &Path) -> io::Result<bool> {
+        let peer = self.own(address, Some("codex"))?;
+        let path = self.directory_for(&peer.address)?.join("codex-socket.json");
+        if read::<PathBuf>(&path)?.as_deref() == Some(socket) {
+            return Ok(false);
+        }
+        safe_io::atomic_replace_json(&path, &serde_json::to_value(socket)?)?;
+        Ok(true)
+    }
+
+    pub fn codex_target(&self, address: &str) -> io::Result<Option<(Peer, PathBuf, PathBuf)>> {
+        let Some(socket) = read(&self.directory_for(address)?.join("codex-socket.json"))? else {
+            return Ok(None);
+        };
+        let (peer, checkout) = self.wake_target(address, "codex")?;
+        Ok(Some((peer, socket, checkout)))
+    }
+
+    fn wake_target(&self, address: &str, harness: &str) -> io::Result<(Peer, PathBuf)> {
         let peer = self
             .registration(address)?
-            .filter(|p| p.harness == "kimi")
-            .ok_or_else(|| io::Error::other("Kimi Web wake binding has no Kimi peer"))?;
+            .filter(|peer| peer.harness == harness)
+            .ok_or_else(|| io::Error::other("wake binding has no matching peer"))?;
         let owner = roots::retained_storage_owner(&self.project).map_err(io::Error::other)?;
         let checkout = match &peer.fork {
             Some(fork) => roots::registered_worktree_path(&owner, fork)
                 .ok_or_else(|| io::Error::other("The receiving worktree is unavailable"))?,
             None => owner,
         };
-        Ok(Some((peer, route, checkout)))
+        Ok((peer, checkout))
+    }
+
+    /// Serialize turn starts independently of the receiving hook. Retain an
+    /// attempt before submitting to a native API without a retry guarantee.
+    pub fn codex_wake_paths(&self, msg: &Message) -> io::Result<(PathBuf, PathBuf)> {
+        question_recipient(&msg.thread)?;
+        let dir = self.directory_for(&msg.to)?;
+        Ok((
+            dir.join("codex-wake"),
+            dir.join(format!("codex-wake-{}.json", msg.thread)),
+        ))
     }
 
     fn lookup(&self, recipient: &str, thread: &str) -> io::Result<Option<Delivery>> {
