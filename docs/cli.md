@@ -241,6 +241,7 @@ returns to the session that asked, even when several sessions use the same harne
 ```bash
 stateroot peer list
 stateroot peer ask "$recipient" 'What should the API return for an empty result?' --as "$self"
+stateroot peer notify fork:backend 'The binding changed; use the updated contract.' --mode steer --as "$self"
 stateroot peer inbox --as "$self"
 stateroot peer reply "$thread" 'Return an empty array.' --as "$self"
 stateroot peer show "$thread" --json
@@ -250,43 +251,68 @@ Use the exact address from your session’s hook or `peer join --harness <harnes
 --session <native-session-id>`. The list contains registered addresses, including
 sessions that may have closed. Retrying an uncertain send with the same
 `--request-id <uuid>`, recipient and text returns the original question. The
-recipient can acknowledge a notice with `peer ack <thread> --as <address>`.
+recipient can acknowledge a manually read notice with `peer ack <thread> --as <address>`.
+For asks and notices, `fork:<name>`, `plan:<open-plan-id>`, or
+`trunk:<harness>` selects a unique registered session. Ambiguous matches
+require an exact address. A retry with the same selector and request ID stays
+bound to the original recipient. A one-way `peer notify` carries no request for a reply.
 
-The managed Pi and DeepSeek Harness integrations can wake an idle, already-open
-session. Cursor and Command
-Code can present messages after a tool call. Codex and Claude Code can also use
+The managed Command Code terminal mod, Pi extension, and DeepSeek Harness
+integration can wake an idle, already-open session after normal setup.
+Ordinary messages request a follow-up. Use `--mode steer` on an ask, reply,
+or notice for a correction the receiver needs during active work. The receiving
+host chooses its supported boundary and retains its tool permissions.
+Cursor can present messages after a tool call. Codex and Claude Code can also use
 their post-tool context hooks. Other sessions can use a supported model-facing
 prompt hook or read their inbox explicitly. Notices show the source harness,
 fork and available root and plan. Open long messages in full with `peer show`.
 
-For an existing session in a running local Kimi Web server, run
+On Linux and WSL, StateRoot can automatically bind Kimi Web when the native
+session and its authenticated local server provide matching ownership evidence.
+For an explicit binding to an existing session in a running Kimi Web server, run
 `stateroot peer bind-kimi-web --as <address> [--port <port>]` from its checkout.
 Future peer sends submit a wake prompt to that native session automatically.
 The binding checks the exact Kimi session and worktree and is scoped to the
-authenticated loopback server instance. Renew it after a server restart.
+authenticated loopback server instance. Renew an explicit binding after a server restart.
 
-On a Unix host, Codex can wake a thread through the native app server that
+On Linux and WSL, compatible stock Codex editors can receive an addressed
+follow-up through their native queue after ordinary StateRoot setup. At send
+time StateRoot verifies the unique live editor owner, native thread, and
+checkout, including for a peer registered before an upgrade. It submits the
+attributed message through the editor's bundled app-server protocol. Other
+editor builds retain queued mail for their supported delivery route.
+
+On a Unix host, Codex can also wake a thread through the native app server that
 already owns it. For a server started with `--listen unix://<absolute-path>`,
 run `stateroot peer bind-codex --as <address> --socket <absolute-path>` from
 the receiving checkout. StateRoot verifies the loaded session and worktree.
 
-For the Codex editor extension, `stateroot peer codex-launcher --codex
+For an explicitly launcher-managed Codex editor, `stateroot peer codex-launcher --codex
 <absolute-path-to-native-codex>` prints a launcher path. Set the Codex
 extension's `chatgpt.cliExecutable` to that path on the host running Codex,
 reload the editor, and reopen the conversation. The launcher registers
 loaded threads with their original IDs. The extension labels this executable
-override as a development setting. The wake path reports native turn
-admission separately from the inbox presentation receipt.
+override as a development setting. A compatible app server accepts the wake
+through its native follow-up queue. It starts an idle thread or waits behind
+an active turn. StateRoot reports native acceptance separately from the inbox
+presentation receipt. Older servers without the native queue keep the mail
+pending for the next eligible hook.
 
 Cursor can request one follow-up when a normal turn ends with pending mail.
 The queued message remains available to the next eligible hook or inbox read.
 Once the desktop conversation is already idle, delivery still needs a native
 wake transport or a new eligible event.
 
-`queued` means the message is in the recipient’s inbox. `presented` records an
-offer through a hook, a recorded Pi message or an explicit acknowledgement.
+`queued` means the message is in the recipient’s inbox. A native receipt
+identifies host acceptance and the effective mode when known. An uncertain
+submission stays inspectable. `presented` records an offer through a hook,
+a host-recorded message, or an explicit acknowledgement.
 `answered` means the reply exists. `peer show --json` reports each leg’s receipt
-independently. Peer messages live in the local project store shared by its registered
+independently. Acknowledgements are bookkeeping and do not ask an agent to start
+another turn. If the sender exits between recording and submitting mail, installed
+receivers and the continuity service recover pending delivery through a verified
+native route. A native attempt with an unknown outcome is retained for readback.
+Peer messages live in the local project store shared by its registered
 worktrees. Persist project decisions in the relevant plan or shared project context.
 
 ## `stateroot delegate` — cross-harness subagents, async-only

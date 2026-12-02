@@ -1039,6 +1039,10 @@ async fn scan_all_projects(ctx: &Ctx) -> usize {
                 &format!("reconcile {}: {err}", dir.display()),
             ),
         }
+        drop(_project_guard);
+        if let Err(err) = super::peer::schedule_recovery(&dir) {
+            tracing::debug!("peer delivery reconciliation unavailable: {err:#}");
+        }
         if let Err(error) = write_heartbeat(&ctx.config_dir, scanned) {
             log_line(
                 &log_path(&ctx.config_dir),

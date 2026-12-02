@@ -125,7 +125,7 @@ test('an idle DSH agent wakes on peer mail and acknowledges after native admissi
   await writeFile(join(cwd, 'peer'), `
 const fs = require('node:fs')
 if (process.argv[2] === 'join') process.stdout.write(JSON.stringify({
-  peer: { address: 'receiver' }, inbox_directory: require('node:path').resolve('pending')
+  peer: { address: 'receiver', harness: 'dsh', session: 'fixture-session' }, inbox_directory: require('node:path').resolve('pending')
 }))
 if (process.argv[2] === 'receive') {
   process.stdout.write(JSON.stringify({ thread: 'exchange', to: 'receiver', notice: 'Peer update' }) + '\\n')
@@ -167,4 +167,69 @@ if (process.argv[2] === 'receive') {
   }
   assert.equal(ack, 'exchange\n')
   assert.equal(messages.length, 1)
+})
+
+test('busy DSH accepts steering while an ordinary follow-up awaits presentation', async t => {
+  const f = await fixture(t)
+  const { cwd } = f.session.header
+  const pending = join(cwd, 'pending')
+  await mkdir(pending)
+  await writeFile(join(cwd, 'peer'), `
+const fs = require('node:fs')
+const thread = process.argv.at(-1)
+const mode = thread === 'steer' ? 'steer' : 'followup'
+if (process.argv[2] === 'join') process.stdout.write(JSON.stringify({
+  peer: { address: 'receiver', harness: 'dsh', session: 'fixture-session' }, inbox_directory: require('node:path').resolve('pending'),
+  receive_modes: true, receive_thread: true, receive_attempts: true
+}))
+if (process.argv[2] === 'receive' && fs.existsSync('pending/'+thread+'.json')) {
+  const uncertain = fs.existsSync('attempt-'+thread)
+  process.stdout.write(JSON.stringify({ thread, to: 'receiver', notice: thread, mode, uncertain })+'\\n')
+  require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+    const ack = JSON.parse(line)
+    if (ack.stage === 'attempting') {
+      fs.writeFileSync('attempt-'+thread, line)
+      process.stdout.write(JSON.stringify({thread, stage:'attempting'})+'\\n')
+    } else {
+      fs.unlinkSync('pending/'+thread+'.json')
+      fs.writeFileSync('ack-'+thread, line)
+    }
+  })
+}
+`)
+  const admitted = []
+  const offers = new Map()
+  await writeFile(join(cwd, 'attempt-abandoned'), 'uncertain')
+  await writeFile(join(pending, 'abandoned.json'), '{}')
+  f.session.deriveMessages = () => admitted
+  const agent = {
+    session: f.session, status: 'running',
+    followup: message => {
+      assert.equal(message.source.mode, 'followup')
+      offers.set(message.content[0].text, message)
+    },
+    steer: message => {
+      assert.equal(message.source.mode, 'steer')
+      offers.set(message.content[0].text, message)
+    },
+  }
+  f.handlers.get('agent/created')({ agent })
+  for (const mode of ['followup', 'steer']) {
+    await writeFile(join(pending, mode + '.json'), '{}')
+    for (let i = 0; !offers.has(mode) && i < 160; i++) await delay(25)
+    assert.equal(offers.get(mode)?.content[0].text, mode)
+    await assert.rejects(readFile(join(cwd, 'ack-' + mode)))
+  }
+  assert.equal(offers.has('abandoned'), false, 'an uncertain older offer cannot block or duplicate a later follow-up')
+  for (const mode of ['steer', 'followup']) {
+    const message = offers.get(mode)
+    admitted.push(message)
+    f.handlers.get('session/event')(f.session, { type: 'user/message', data: message })
+    let receipt
+    for (let i = 0; !receipt && i < 80; i++) {
+      await delay(25)
+      receipt = await readFile(join(cwd, 'ack-' + mode), 'utf8').catch(() => undefined)
+    }
+    assert.deepEqual(JSON.parse(receipt), { thread: mode, mode, native_id: message.id })
+  }
 })

@@ -172,6 +172,45 @@ fn commandcode_entries(quirk: &HarnessQuirk) -> Map<String, Value> {
     out
 }
 
+fn commandcode_mod(home: &Path, install: bool) -> Result<Option<String>, HarnessError> {
+    const SOURCE: &str = include_str!("commandcode_peers.ts");
+    const MARKER: &str = "// StateRoot managed Command Code peer receiver";
+    let path = paths::commandcode_root(home).join("mods/stateroot-peer.ts");
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(content) if content.lines().next() == Some(MARKER) => Some(content),
+        Ok(_) if !install => return Ok(None),
+        Ok(_) => {
+            return Err(HarnessError::Invalid(format!(
+                "existing foreign mod at {} was preserved",
+                path.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(io_err(&path)(e)),
+    };
+    if install {
+        let source = SOURCE
+            .replace(
+                "__STATEROOT_RECEIVER__",
+                include_str!("dsh/peer_receiver.mjs"),
+            )
+            .replace(
+                "__STATEROOT_BIN__",
+                &serde_json::to_string(&paths::stateroot_binary())?,
+            );
+        if existing.as_deref() == Some(&source) {
+            return Ok(None);
+        }
+        crate::safe_io::atomic_replace(&path, source.as_bytes()).map_err(io_err(&path))?;
+        Ok(Some(format!("peer mod installed → {}", path.display())))
+    } else if existing.is_some() {
+        std::fs::remove_file(&path).map_err(io_err(&path))?;
+        Ok(Some(format!("peer mod removed → {}", path.display())))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Install an event-keyed nested entry map into a `settings.json`-style file.
 /// `hooks`-wrapped files keep their wrapper; devin's `hooks.v1.json` IS the
 /// event map. Foreign hooks (other events, other handlers under our events)
@@ -343,7 +382,11 @@ pub fn install_hooks(home: &Path, quirk: &HarnessQuirk) -> Result<Vec<String>, H
         // Same `version` + `hooks` envelope as FlatJson, Copilot entry shape.
         HookFormat::CopilotJson => install_flat_style(&path, &copilot_entries(quirk)),
         // Nested `hooks` object like NestedJson, but matcher-less entries.
-        HookFormat::CommandCodeJson => install_nested_entries(&path, &commandcode_entries(quirk)),
+        HookFormat::CommandCodeJson => {
+            let mut actions = install_nested_entries(&path, &commandcode_entries(quirk))?;
+            actions.extend(commandcode_mod(home, true)?);
+            Ok(actions)
+        }
         HookFormat::TomlHooks => install_toml_hooks(&path, quirk),
         HookFormat::ZeroExecJson => install_zero_hooks(&path, quirk),
         HookFormat::NamedGroupsJson => install_named_groups(&path, quirk),
@@ -775,6 +818,9 @@ pub fn remove_hooks(home: &Path, quirk: &HarnessQuirk) -> Result<Vec<String>, Ha
         return super::dsh::uninstall(home);
     }
     let mut actions = Vec::new();
+    if target.format == HookFormat::CommandCodeJson {
+        actions.extend(commandcode_mod(home, false)?);
+    }
     for path in paths::hook_target_candidates(home, quirk) {
         if !path.is_file() {
             continue;
@@ -2485,12 +2531,23 @@ mod tests {
         );
 
         // Reinstall is byte-identical, and removal strips only our handlers.
+        let peer_mod = home.path().join(".commandcode/mods/stateroot-peer.ts");
+        let mod_source = std::fs::read_to_string(&peer_mod).expect("installed peer receiver");
+        assert!(!mod_source.contains("__STATEROOT_"));
         install_hooks(home.path(), q).expect("second install");
         let after: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
         assert_eq!(doc, after, "second install is byte-identical");
 
         remove_hooks(home.path(), q).expect("remove");
+        assert!(!peer_mod.exists());
+        std::fs::write(&peer_mod, "export default function operator() {}").expect("foreign mod");
+        assert!(install_hooks(home.path(), q).is_err());
+        remove_hooks(home.path(), q).expect("remove with foreign mod");
+        assert_eq!(
+            std::fs::read_to_string(&peer_mod).unwrap(),
+            "export default function operator() {}"
+        );
         let stripped: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
         let stripped_hooks = stripped["hooks"].as_object().expect("hooks object");

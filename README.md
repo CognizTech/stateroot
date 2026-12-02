@@ -93,6 +93,12 @@ Each agent keeps its own model, interface and strengths. Have one agent plan, ot
 
 Shared project knowledge, useful preferences and saved work carry between connected agents. Each agent can continue the task or work independently on a fork while retaining the relevant shared context.
 
+### Agent-to-agent messages
+
+Ask one agent to send a question or update to another conversation in the project, including on a different fork. Replies return to the conversation that asked. Supported integrations can wake an idle recipient automatically.
+
+**Cursor Desktop.** An already-idle Cursor chat needs a prompt to pick up waiting messages. The sending agent should tell you which chat has mail waiting and include the exchange ID. In that same Cursor chat, say “Check your StateRoot peer inbox and handle the waiting message.”
+
 ## What it shares
 
 | What carries forward | What it lets you do |

@@ -12,11 +12,35 @@ use stateroot_core::{
 };
 use std::{fs, path::Path, time::Duration};
 
+#[cfg(target_os = "linux")]
+mod owner;
+
 #[derive(Deserialize)]
 struct Instance {
     host: String,
     port: u16,
     heartbeat_at: i64,
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    pid: u32,
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    server_id: String,
+}
+
+fn instances(home: &Path) -> Result<Vec<Instance>> {
+    let now = chrono::Utc::now().timestamp_millis();
+    Ok(fs::read_dir(home.join("server/instances"))
+        .context("no Kimi Web server registry")?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|entry| fs::read(entry.path()).ok())
+        .filter_map(|bytes| serde_json::from_slice::<Instance>(&bytes).ok())
+        .filter(|entry| {
+            entry.host == "127.0.0.1"
+                && (0..=60_000).contains(&now.saturating_sub(entry.heartbeat_at))
+        })
+        .collect())
 }
 
 struct NativeSession {
@@ -32,18 +56,7 @@ impl NativeSession {
             peer.harness == "kimi",
             "the addressed peer is not a Kimi session"
         );
-        let now = chrono::Utc::now().timestamp_millis();
-        let running = fs::read_dir(home.join("server/instances"))
-            .context("no Kimi Web server registry")?
-            .filter_map(Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-            .filter_map(|entry| fs::read(entry.path()).ok())
-            .filter_map(|bytes| serde_json::from_slice::<Instance>(&bytes).ok())
-            .any(|entry| {
-                entry.host == "127.0.0.1"
-                    && entry.port == port
-                    && (0..=60_000).contains(&now.saturating_sub(entry.heartbeat_at))
-            });
+        let running = instances(home)?.iter().any(|entry| entry.port == port);
         ensure!(
             running,
             "no current loopback Kimi Web server on port {port}"
@@ -124,38 +137,116 @@ pub(super) async fn bind(mail: &Mailbox, checkout: &Path, peer: &Peer, port: u16
             port,
             server_id: native.server_id,
             home,
+            owner: None,
         },
     )?;
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+async fn discover(
+    home: &Path,
+    peer: &Peer,
+    checkout: &Path,
+    receiver: bool,
+) -> Result<Option<KimiWebWake>> {
+    let Some((instance, owner)) = owner::find(home, &peer.session, receiver) else {
+        return Ok(None);
+    };
+    let native = NativeSession::connect(home, instance.port, peer, checkout).await?;
+    Ok(Some(KimiWebWake {
+        port: instance.port,
+        server_id: native.server_id,
+        home: home.to_path_buf(),
+        owner: Some(owner),
+    }))
+}
+
+/// Pin the native receiving process before its active writer lease is released
+/// for the idle interval. Sender-side discovery requires a live writer.
+#[cfg(target_os = "linux")]
+pub(super) async fn observe_profile(project: &Path, harness: &str, payload: &Value) -> Result<()> {
+    let home =
+        kimi_code_root_in(&home_dir()?, std::env::var_os("KIMI_CODE_HOME")).canonicalize()?;
+    let Some((mail, peer)) = super::peer::observed(project, harness, payload)? else {
+        return Ok(());
+    };
+    if owner::foreign_hook(&home, &peer.session) {
+        mail.clear_auto_kimi_web(&peer.address)?;
+    } else if let Some(route) = discover(&home, &peer, project, true).await? {
+        mail.bind_kimi_web(&peer.address, &route)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'static str>> {
-    let Some((peer, route, checkout)) = mail.kimi_web_target(&msg.to)? else {
+    let bound = mail.kimi_web_target(&msg.to)?;
+    #[cfg(target_os = "linux")]
+    let bound = match bound {
+        Some((peer, route, checkout))
+            if route.owner.as_ref().is_some_and(|owner| {
+                !owner::matches(&route.home, &peer.session, route.port, owner)
+            }) =>
+        {
+            let recovered = discover(&route.home, &peer, &checkout, false)
+                .await?
+                .context("Kimi Web native session owner is unavailable")?;
+            Some((peer, recovered, checkout))
+        }
+        Some(bound) => Some(bound),
+        None => {
+            let Some((peer, checkout)) = mail.kimi_session_target(&msg.to)? else {
+                return Ok(None);
+            };
+            let home = kimi_code_root_in(&home_dir()?, std::env::var_os("KIMI_CODE_HOME"));
+            discover(&home, &peer, &checkout, false)
+                .await?
+                .map(|route| (peer, route, checkout))
+        }
+    };
+    let Some((peer, route, checkout)) = bound else {
         return Ok(None);
     };
     let exchange = mail.thread(&msg.thread)?;
-    let presented = match msg.kind {
-        Kind::Question => exchange.question.presented,
-        Kind::Reply => exchange.reply.is_some_and(|delivery| delivery.presented),
+    let leg = match msg.kind {
+        Kind::Question => exchange.question,
+        Kind::Reply => exchange.reply.context("peer reply is missing")?,
     };
-    if presented {
+    if leg.presented {
         return Ok(Some("Already presented to the receiving session."));
+    }
+    if leg.native.is_some() {
+        return Ok(Some(
+            "Kimi Web already accepted a wake request for this message.",
+        ));
     }
     let mut native = NativeSession::connect(&route.home, route.port, &peer, &checkout).await?;
     ensure!(
         native.server_id == route.server_id,
         "the Kimi Web server changed; rebind the exact session"
     );
+    if let Some(expected) = &route.owner {
+        #[cfg(target_os = "linux")]
+        ensure!(
+            owner::matches(&route.home, &peer.session, route.port, expected),
+            "Kimi Web no longer owns this native session"
+        );
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = expected;
+            anyhow::bail!("Kimi Web native owner cannot be verified on this platform");
+        }
+    }
     native
         .session_url
         .path_segments_mut()
         .expect("HTTP has path segments")
         .push("prompts");
-    let input = format!(
-        "StateRoot has an addressed peer message for this session. Read the attached StateRoot peer notice. If it is missing, run stateroot peer inbox --as {}. Continue your existing work in this checkout.",
-        peer.address
-    );
+    let input = super::peer::native_input(msg);
     let prompt_id = format!("sr-peer-{}-{}", msg.thread.replace('@', "-"), msg.to);
+    // The authenticated endpoint deduplicates this stable ID. If the
+    // response is lost, recovery can retry the same submission.
+    mail.record_receiver_attempt(msg)?;
     let receipt = data(
         native
             .client
@@ -171,11 +262,16 @@ pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'stati
         receipt["prompt_id"] == prompt_id,
         "Kimi Web returned a different prompt receipt"
     );
-    match receipt["status"].as_str() {
-        Some("running") => Ok(Some("Kimi Web started a turn in the addressed session.")),
-        Some("queued") => Ok(Some(
-            "Kimi Web accepted the wake prompt for the addressed session.",
-        )),
+    let status = match receipt["status"].as_str() {
+        Some("running") => "Kimi Web started a turn in the addressed session.",
+        Some("queued") => "Kimi Web accepted the wake prompt for the addressed session.",
         _ => anyhow::bail!("Kimi Web did not start or queue the wake prompt"),
-    }
+    };
+    mail.record_native(
+        msg,
+        "kimi-web",
+        stateroot_core::peers::DeliveryMode::Followup,
+        Some(&prompt_id),
+    )?;
+    Ok(Some(status))
 }

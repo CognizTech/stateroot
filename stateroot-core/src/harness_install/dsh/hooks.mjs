@@ -5,11 +5,9 @@
 // and injects the resume digest into the first model step through the
 // `agent/pre-step` waterfall. It depends only on Node builtins so the DSH
 // profile never needs an npm install.
-import { execFile, spawn } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { watch } from 'node:fs'
-import { readdir } from 'node:fs/promises'
-import { createInterface } from 'node:readline'
+import { registerPeerReceiver } from './peer_receiver.mjs'
 
 export const name = 'stateroot'
 
@@ -37,90 +35,32 @@ async function receivePeers(command, agent, signal) {
   const session = agent.session
   const cwd = session.header?.cwd
   if (!cwd || !session.id || typeof agent.followup !== 'function') return
-  const options = { cwd, timeout: 8000, windowsHide: true }
-  const registration = await new Promise(resolve => {
-    execFile(command, ['peer', 'join', '--harness', 'dsh', '--session', String(session.id), '--json'],
-      options, (error, stdout) => {
-        if (error) return resolve(undefined)
-        try { resolve(JSON.parse(stdout)) } catch { resolve(undefined) }
+  const nativeId = (thread, to) => `stateroot-peer/${to}/${thread}`
+  const receiver = await registerPeerReceiver({
+    command, cwd, session: String(session.id), harness: 'dsh',
+    current: () => !signal.aborted && agent.session === session,
+    recorded(thread, to) {
+      const id = nativeId(thread, to)
+      const message = session.deriveMessages().find(msg => msg.id === id)
+      return message && { mode: message.source?.mode ?? 'followup', native_id: id }
+    },
+    admitted(thread, to) {
+      const id = nativeId(thread, to)
+      return [agent.inbox?.nextTurn, agent.inbox?.nextStep].some(
+        list => Array.isArray(list) && list.some(message => message.id === id)
+      )
+    },
+    effectiveMode: mode => mode === 'steer' && typeof agent.steer === 'function' ? 'steer' : 'followup',
+    submit(item, mode, to) {
+      agent[mode]({
+        id: nativeId(item.thread, to), role: 'user', content: [{ type: 'text', text: item.notice }],
+        source: { kind: 'stateroot', form: 'peer', mode },
       })
+    },
   })
-  const address = registration?.peer?.address
-  const directory = registration?.inbox_directory
-  if (!address || !directory || signal.aborted) return
-
-  let reading = false
-  let child, offered, issued
-  const recorded = (id) => session.deriveMessages().some(message => message.id === id)
-  function accept(id) {
-    if (offered?.id === id && child?.stdin.writable) {
-      child.stdin.end(offered.thread + '\n')
-      offered = undefined
-    }
-  }
-  async function pump() {
-    if (signal.aborted || reading || child || agent.status !== 'idle') return
-    reading = true
-    try {
-      const files = await readdir(directory)
-      if (signal.aborted || agent.status !== 'idle' || !files.some(file => file.endsWith('.json'))) return
-      if (issued && files.includes(issued.thread + '.json') && !recorded(issued.id)) return
-      const bridge = spawn(command, ['peer', 'receive', '--as', address], {
-        cwd, timeout: 30000, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
-      })
-      child = bridge
-      bridge.on('error', () => {})
-      bridge.stdin.on('error', () => {})
-      const lines = createInterface({ input: bridge.stdout })
-      lines.once('line', line => {
-        try {
-          if (signal.aborted || agent.status !== 'idle') throw new Error('recipient is busy')
-          const item = JSON.parse(line)
-          if (item.to !== address || typeof item.thread !== 'string' || typeof item.notice !== 'string') {
-            throw new Error('unexpected peer delivery')
-          }
-          const id = `stateroot-peer/${address}/${item.thread}`
-          offered = { id, thread: item.thread }
-          if (recorded(id)) return accept(id)
-          issued = { id, thread: item.thread }
-          agent.followup({
-            id, role: 'user', content: [{ type: 'text', text: item.notice }],
-            source: { kind: 'stateroot', form: 'peer' },
-          })
-        } catch {
-          issued = undefined
-          bridge.stdin.end()
-        }
-      })
-      bridge.once('close', () => {
-        lines.close()
-        child = offered = undefined
-        if (issued && recorded(issued.id)) {
-          issued = undefined
-          void pump()
-        }
-      })
-    } catch {
-      // A removed inbox or unavailable process leaves mail queued.
-    } finally {
-      reading = false
-    }
-  }
-
-  let watcher
-  try {
-    watcher = watch(directory, { persistent: false }, () => { void pump() })
-    watcher.on('error', () => watcher.close())
-  } catch { /* The periodic check also covers shared filesystems. */ }
-  const timer = setInterval(pump, 5000)
-  timer.unref()
-  signal.addEventListener('abort', () => {
-    clearInterval(timer)
-    watcher?.close()
-    child?.stdin.end()
-  }, { once: true })
-  void pump()
-  return accept
+  if (signal.aborted) receiver?.close()
+  else if (receiver) signal.addEventListener('abort', () => receiver.close(), { once: true })
+  return receiver ? () => setImmediate(receiver.changed) : undefined
 }
 
 /**
@@ -328,7 +268,7 @@ export function apply(ctx, config = {}) {
   // Store the promise immediately so the next step waits for re-anchoring,
   // including compaction between steps of the same turn.
   ctx.on('session/event', (session, event) => {
-    if (event?.type === 'user/message') peers.get(session)?.accept?.(event.data?.id)
+    if (event?.type === 'user/message') peers.get(session)?.accept?.()
     if (event?.type !== 'compaction/end') return
     const cwd = session?.header?.cwd
     if (!cwd) return

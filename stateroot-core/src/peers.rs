@@ -28,6 +28,35 @@ pub enum Kind {
     Reply,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeliveryMode {
+    #[default]
+    Followup,
+    Steer,
+}
+
+impl std::fmt::Display for DeliveryMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Followup => "followup",
+            Self::Steer => "steer",
+        })
+    }
+}
+
+impl std::str::FromStr for DeliveryMode {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "followup" => Ok(Self::Followup),
+            "steer" => Ok(Self::Steer),
+            _ => Err("choose followup or steer"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
     pub thread: String,
@@ -38,12 +67,29 @@ pub struct Message {
     pub root: Option<String>,
     pub plan: Option<String>,
     pub text: String,
+    #[serde(default)]
+    pub mode: DeliveryMode,
+    // The existing question envelope stays readable by earlier clients.
+    #[serde(default)]
+    pub one_way: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NativeReceipt {
+    pub route: String,
+    pub effective_mode: Option<DeliveryMode>,
+    pub native_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Delivery {
     pub message: Message,
     pub presented: bool,
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeReceipt>,
 }
 
 #[derive(Debug, Serialize)]
@@ -57,6 +103,16 @@ pub struct KimiWebWake {
     pub port: u16,
     pub server_id: String,
     pub home: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<KimiWebOwner>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct KimiWebOwner {
+    pub registry_id: String,
+    pub lease_digest: String,
+    #[serde(default)]
+    pub receiver_bound: bool,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -141,20 +197,60 @@ impl Mailbox {
 
     /// Overlapping hook processes may offer mail to the same session. Only
     /// serialize presentation when there is mail; senders can still enqueue.
-    pub fn try_presentation(
+    pub fn offer(
         &self,
         peer: &Peer,
-    ) -> io::Result<Option<safe_io::ResourceMutationGuard>> {
-        if fs::read_dir(self.pending_dir(peer)?)?
-            .next()
-            .transpose()?
-            .is_none()
+        mode: Option<DeliveryMode>,
+    ) -> io::Result<Option<(safe_io::ResourceMutationGuard, Message)>> {
+        for message in self.inbox(peer, usize::MAX)? {
+            if mode.is_some_and(|wanted| message.mode != wanted) {
+                continue;
+            }
+            if let Some(offer) = self.claim(peer, mode, &message.thread, false)? {
+                return Ok(Some(offer));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn offer_thread(
+        &self,
+        peer: &Peer,
+        mode: Option<DeliveryMode>,
+        thread: &str,
+    ) -> io::Result<Option<(safe_io::ResourceMutationGuard, Message)>> {
+        self.claim(peer, mode, thread, true)
+    }
+
+    fn claim(
+        &self,
+        peer: &Peer,
+        mode: Option<DeliveryMode>,
+        thread: &str,
+        reconcile: bool,
+    ) -> io::Result<Option<(safe_io::ResourceMutationGuard, Message)>> {
+        question_recipient(thread)?;
+        let dir = self.directory_for(&peer.address)?;
+        if !dir
+            .join("pending")
+            .join(format!("{thread}.json"))
+            .try_exists()?
         {
             return Ok(None);
         }
-        safe_io::ResourceMutationGuard::acquire(
-            self.directory_for(&peer.address)?.join("presentation"),
-        )
+        let Some(guard) =
+            safe_io::ResourceMutationGuard::acquire(dir.join(format!("presentation-{thread}")))?
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .lookup(&peer.address, thread)?
+            .filter(|leg| {
+                !leg.presented
+                    && (reconcile || leg.state == "queued")
+                    && mode.is_none_or(|m| m == leg.message.mode)
+            })
+            .map(|leg| (guard, leg.message)))
     }
 
     fn registration(&self, address: &str) -> io::Result<Option<Peer>> {
@@ -200,7 +296,7 @@ impl Mailbox {
         Ok(peer)
     }
 
-    pub fn peers(&self) -> io::Result<Vec<Peer>> {
+    pub fn registrations(&self) -> io::Result<Vec<io::Result<Peer>>> {
         let dirs = match fs::read_dir(&self.directory) {
             Ok(dirs) => dirs,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -208,13 +304,27 @@ impl Mailbox {
         };
         let mut peers = Vec::new();
         for dir in dirs {
-            let name = dir?.file_name();
+            let name = match dir {
+                Ok(dir) => dir.file_name(),
+                Err(err) => {
+                    peers.push(Err(err));
+                    continue;
+                }
+            };
             if let Some(address) = name.to_str().filter(|s| valid_address(s)) {
-                if let Some(peer) = self.registration(address)? {
+                if let Some(peer) = self.registration(address).transpose() {
                     peers.push(peer);
                 }
             }
         }
+        Ok(peers)
+    }
+
+    pub fn peers(&self) -> io::Result<Vec<Peer>> {
+        let mut peers = self
+            .registrations()?
+            .into_iter()
+            .collect::<io::Result<Vec<_>>>()?;
         peers.sort_by(|a, b| {
             (&a.fork, &a.harness, &a.session).cmp(&(&b.fork, &b.harness, &b.session))
         });
@@ -237,8 +347,28 @@ impl Mailbox {
 
     pub fn bind_kimi_web(&self, address: &str, route: &KimiWebWake) -> io::Result<()> {
         let peer = self.own(address, Some("kimi"))?;
-        let path = self.directory_for(&peer.address)?.join("kimi-web.json");
+        let directory = self.directory_for(&peer.address)?;
+        let _guard = safe_io::ResourceLock::acquire(directory.join("kimi-web.lock"))
+            .map_err(io::Error::other)?;
+        let path = directory.join("kimi-web.json");
+        if route.owner.is_some()
+            && read::<KimiWebWake>(&path)?.is_some_and(|old| old.owner.is_none())
+        {
+            return Ok(());
+        }
         safe_io::atomic_replace_json(&path, &serde_json::to_value(route)?)
+    }
+
+    pub fn clear_auto_kimi_web(&self, address: &str) -> io::Result<()> {
+        let peer = self.own(address, Some("kimi"))?;
+        let directory = self.directory_for(&peer.address)?;
+        let _guard = safe_io::ResourceLock::acquire(directory.join("kimi-web.lock"))
+            .map_err(io::Error::other)?;
+        let path = directory.join("kimi-web.json");
+        if read::<KimiWebWake>(&path)?.is_some_and(|route| route.owner.is_some()) {
+            fs::remove_file(path)?;
+        }
+        Ok(())
     }
 
     pub fn kimi_web_target(
@@ -250,6 +380,22 @@ impl Mailbox {
         };
         let (peer, checkout) = self.wake_target(address, "kimi")?;
         Ok(Some((peer, route, checkout)))
+    }
+
+    pub fn kimi_session_target(&self, address: &str) -> io::Result<Option<(Peer, PathBuf)>> {
+        self.session_target(address, "kimi")
+    }
+
+    pub fn session_target(
+        &self,
+        address: &str,
+        harness: &str,
+    ) -> io::Result<Option<(Peer, PathBuf)>> {
+        let Some(peer) = self.registration(address)?.filter(|p| p.harness == harness) else {
+            return Ok(None);
+        };
+        let checkout = self.checkout(&peer)?;
+        Ok(Some((peer, checkout)))
     }
 
     pub fn bind_codex_socket(&self, address: &str, socket: &Path) -> io::Result<bool> {
@@ -271,17 +417,138 @@ impl Mailbox {
     }
 
     fn wake_target(&self, address: &str, harness: &str) -> io::Result<(Peer, PathBuf)> {
-        let peer = self
-            .registration(address)?
-            .filter(|peer| peer.harness == harness)
-            .ok_or_else(|| io::Error::other("wake binding has no matching peer"))?;
+        self.session_target(address, harness)?
+            .ok_or_else(|| io::Error::other("wake binding has no matching peer"))
+    }
+
+    fn checkout(&self, peer: &Peer) -> io::Result<PathBuf> {
         let owner = roots::retained_storage_owner(&self.project).map_err(io::Error::other)?;
-        let checkout = match &peer.fork {
+        match &peer.fork {
             Some(fork) => roots::registered_worktree_path(&owner, fork)
-                .ok_or_else(|| io::Error::other("The receiving worktree is unavailable"))?,
-            None => owner,
-        };
-        Ok((peer, checkout))
+                .ok_or_else(|| io::Error::other("The receiving worktree is unavailable")),
+            None => Ok(owner),
+        }
+    }
+
+    pub fn resolve_recipient(&self, selector: &str) -> io::Result<Peer> {
+        if valid_address(selector) {
+            return self
+                .registration(selector)?
+                .ok_or_else(|| io::Error::other("unknown recipient in this project"));
+        }
+        let (kind, value) = selector
+            .split_once(':')
+            .filter(|(kind, value)| matches!(*kind, "fork" | "plan" | "trunk") && !value.is_empty())
+            .ok_or_else(|| {
+                io::Error::other("use a peer address, fork:<name>, trunk:<harness>, or plan:<id>")
+            })?;
+        let mut found = None;
+        for peer in self.peers()? {
+            let matches = match kind {
+                "fork" => peer.fork.as_deref() == Some(value),
+                "trunk" => {
+                    peer.fork.is_none() && peer.harness == harness_identity::normalize(value)
+                }
+                _ => {
+                    let id = crate::harness_install::registry::quirk_any(&peer.harness)
+                        .map_or(peer.harness.as_str(), |q| q.id);
+                    self.checkout(&peer)
+                        .ok()
+                        .and_then(|dir| todo_federation::bound_plan_id(&dir, id, &peer.session))
+                        .as_deref()
+                        == Some(value)
+                }
+            };
+            if matches && found.replace(peer).is_some() {
+                return Err(io::Error::other(
+                    "multiple registered sessions match; use the exact address from peer list",
+                ));
+            }
+        }
+        found.ok_or_else(|| io::Error::other("no registered session matches; inspect peer list"))
+    }
+
+    /// Pin a symbolic recipient before enqueue so retrying the same operation
+    /// after a reassignment cannot silently reroute the original message.
+    pub fn resolve_request(
+        &self,
+        sender: &Peer,
+        request: Uuid,
+        selector: &str,
+    ) -> io::Result<String> {
+        if valid_address(selector) {
+            return Ok(selector.to_owned());
+        }
+        let dir = self.directory_for(&sender.address)?.join("outgoing");
+        let path = dir.join(format!(
+            "{}-{}.json",
+            request.simple(),
+            digest(selector.as_bytes())
+        ));
+        let _guard = safe_io::ResourceLock::acquire(path.with_extension("lock"))
+            .map_err(io::Error::other)?;
+        if let Some(address) = read::<String>(&path)? {
+            return Ok(address);
+        }
+        let address = self.resolve_recipient(selector)?.address;
+        safe_io::atomic_replace_json(&path, &serde_json::to_value(&address)?)?;
+        Ok(address)
+    }
+
+    pub fn record_native(
+        &self,
+        msg: &Message,
+        route: &str,
+        mode: DeliveryMode,
+        native_id: Option<&str>,
+    ) -> io::Result<()> {
+        question_recipient(&msg.thread)?;
+        let path = self
+            .directory_for(&msg.to)?
+            .join(format!("native-{}.json", msg.thread));
+        safe_io::atomic_replace_json(
+            &path,
+            &serde_json::to_value(NativeReceipt {
+                route: route.to_owned(),
+                effective_mode: Some(mode),
+                native_id: native_id.map(str::to_owned),
+            })?,
+        )
+    }
+
+    pub fn record_wake_detail(&self, msg: &Message, detail: &str) -> io::Result<()> {
+        question_recipient(&msg.thread)?;
+        let path = self
+            .directory_for(&msg.to)?
+            .join(format!("wake-detail-{}.json", msg.thread));
+        if read::<String>(&path)?.as_deref() != Some(detail) {
+            safe_io::atomic_replace_json(&path, &serde_json::Value::from(detail))?;
+        }
+        Ok(())
+    }
+
+    /// Called under the offer's kernel lock before a receiver invokes a
+    /// non-idempotent native API. Only host readback settles this attempt.
+    pub fn record_receiver_attempt(&self, msg: &Message) -> io::Result<()> {
+        question_recipient(&msg.thread)?;
+        let path = self
+            .directory_for(&msg.to)?
+            .join(format!("receiver-issued-{}.json", msg.thread));
+        if !path.try_exists()? {
+            safe_io::atomic_replace_json(&path, &serde_json::Value::from(true))?;
+        }
+        Ok(())
+    }
+
+    pub fn try_dispatch(
+        &self,
+        msg: &Message,
+    ) -> io::Result<Option<safe_io::ResourceMutationGuard>> {
+        question_recipient(&msg.thread)?;
+        safe_io::ResourceMutationGuard::acquire(
+            self.directory_for(&msg.to)?
+                .join(format!("presentation-{}", msg.thread)),
+        )
     }
 
     /// Serialize turn starts independently of the receiving hook. Retain an
@@ -317,12 +584,60 @@ impl Mailbox {
                 {
                     return Err(io::Error::other("peer message identity mismatch"));
                 }
-                return Ok(Some(Delivery { message, presented }));
+                let mut native: Option<NativeReceipt> =
+                    read(&dir.join(format!("native-{thread}.json")))?;
+                let mut state = if native.is_some() {
+                    "accepted"
+                } else {
+                    "queued"
+                };
+                // Older Codex adapters kept their write-ahead record and
+                // native receipt together. Preserve both confirmed and
+                // indeterminate outcomes when inspecting an old exchange.
+                if native.is_none() {
+                    if let Some(prior) =
+                        read::<serde_json::Value>(&dir.join(format!("codex-wake-{thread}.json")))?
+                    {
+                        state = "uncertain";
+                        if let Some(id) = prior["submission"].as_str().or(prior["turn"].as_str()) {
+                            native = Some(NativeReceipt {
+                                route: "codex".into(),
+                                effective_mode: prior["submission"]
+                                    .as_str()
+                                    .map(|_| DeliveryMode::Followup),
+                                native_id: Some(id.into()),
+                            });
+                            state = "accepted";
+                        }
+                    }
+                }
+                if presented {
+                    state = "presented";
+                } else if state == "queued"
+                    && dir
+                        .join(format!("receiver-issued-{thread}.json"))
+                        .try_exists()?
+                {
+                    state = "uncertain";
+                }
+                let wake_detail = if matches!(state, "queued" | "uncertain") {
+                    read(&dir.join(format!("wake-detail-{thread}.json")))?
+                } else {
+                    None
+                };
+                return Ok(Some(Delivery {
+                    message,
+                    presented,
+                    state,
+                    wake_detail,
+                    native,
+                }));
             }
         }
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send(
         &self,
         from: &Peer,
@@ -330,6 +645,8 @@ impl Mailbox {
         thread: &str,
         kind: Kind,
         text: &str,
+        mode: DeliveryMode,
+        one_way: bool,
     ) -> io::Result<Message> {
         let from = self.own(&from.address, Some(&from.harness))?;
         if text.trim().is_empty() || from.address == to {
@@ -342,7 +659,11 @@ impl Mailbox {
             safe_io::ResourceLock::acquire(dir.join("mail.lock")).map_err(io::Error::other)?;
         if let Some(existing) = self.lookup(to, thread)? {
             let message = existing.message;
-            if message.from.address == from.address && message.text == text && message.kind == kind
+            if message.from.address == from.address
+                && message.text == text
+                && message.kind == kind
+                && message.mode == mode
+                && message.one_way == one_way
             {
                 return Ok(message);
             }
@@ -356,11 +677,13 @@ impl Mailbox {
             thread: thread.into(),
             kind,
             to: to.into(),
-            sent_at: local_store::now_rfc3339(),
+            sent_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
             root: roots::latest_root(&self.project).map_err(io::Error::other)?,
             plan: todo_federation::bound_plan_id(&self.project, hook_harness, &from.session),
             from,
             text: text.into(),
+            mode,
+            one_way,
         };
         safe_io::atomic_replace_json(
             &dir.join("pending").join(format!("{thread}.json")),
@@ -370,6 +693,18 @@ impl Mailbox {
     }
 
     pub fn ask(&self, from: &Peer, to: &str, text: &str, request_id: Uuid) -> io::Result<Message> {
+        self.start(from, to, text, request_id, DeliveryMode::Followup, false)
+    }
+
+    pub fn start(
+        &self,
+        from: &Peer,
+        to: &str,
+        text: &str,
+        request_id: Uuid,
+        mode: DeliveryMode,
+        one_way: bool,
+    ) -> io::Result<Message> {
         if self.registration(to)?.is_none() {
             return Err(io::Error::other("unknown recipient in this project"));
         }
@@ -379,22 +714,41 @@ impl Mailbox {
             &format!("{}@{to}", request_id.simple()),
             Kind::Question,
             text,
+            mode,
+            one_way,
         )
     }
 
     pub fn reply(&self, from: &Peer, thread: &str, text: &str) -> io::Result<Message> {
+        self.reply_with_mode(from, thread, text, DeliveryMode::Followup)
+    }
+
+    pub fn reply_with_mode(
+        &self,
+        from: &Peer,
+        thread: &str,
+        text: &str,
+        mode: DeliveryMode,
+    ) -> io::Result<Message> {
         if question_recipient(thread)? != from.address {
             return Err(io::Error::other("only the addressed peer can reply"));
         }
         let question = self
             .lookup(&from.address, thread)?
             .ok_or_else(|| io::Error::other("peer question not found"))?;
+        if question.message.one_way {
+            return Err(io::Error::other(
+                "this is a one-way notice; acknowledge it instead",
+            ));
+        }
         let reply = self.send(
             from,
             &question.message.from.address,
             thread,
             Kind::Reply,
             text,
+            mode,
+            false,
         )?;
         self.acknowledge(from, thread)?;
         Ok(reply)
@@ -406,6 +760,12 @@ impl Mailbox {
             .ok_or_else(|| io::Error::other("peer question not found in this project"))?;
         let reply = self.lookup(&question.message.from.address, thread)?;
         Ok(Thread { question, reply })
+    }
+
+    pub fn delivery(&self, msg: &Message) -> io::Result<Delivery> {
+        self.lookup(&msg.to, &msg.thread)?
+            .filter(|leg| leg.message.kind == msg.kind)
+            .ok_or_else(|| io::Error::other("recorded peer delivery unavailable"))
     }
 
     pub fn inbox(&self, peer: &Peer, limit: usize) -> io::Result<Vec<Message>> {
@@ -420,13 +780,15 @@ impl Mailbox {
         }
         ids.sort_unstable();
         let mut messages = Vec::new();
-        for id in ids.into_iter().take(limit) {
+        for id in ids {
             if let Some(delivery) = self.lookup(&peer.address, &id)? {
                 if !delivery.presented {
                     messages.push(delivery.message);
                 }
             }
         }
+        messages.sort_by_cached_key(|msg| chrono::DateTime::parse_from_rfc3339(&msg.sent_at).ok());
+        messages.truncate(limit);
         Ok(messages)
     }
 

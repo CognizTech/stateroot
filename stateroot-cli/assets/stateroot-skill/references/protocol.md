@@ -392,12 +392,19 @@ Full bar, examples, and anti-examples: `references/learnings.md`. Short version:
 
 ## Codex peer wake
 
+On Linux and WSL, the adapter finds the live stock Codex editor process
+that owns the registered session, verifies the exact thread and checkout,
+and submits through the bundled app server’s native follow-up queue. A peer
+registered before an upgrade can be rediscovered during send or service
+recovery. Ambiguous ownership leaves the message pending. This route uses
+follow-up delivery even when the sender requests steering.
+
 With an already-running Codex app server listening on a Unix control socket,
 bind the receiving address from its checkout with
 `stateroot peer bind-codex --as <self> --socket <absolute-path>`.
 The server must already own the loaded thread in that worktree.
 
-For an editor-hosted thread on a Unix host, run `stateroot peer codex-launcher
+For an explicitly launcher-managed editor on a Unix host, run `stateroot peer codex-launcher
 --codex <path-to-native-codex>` and point the Codex extension's
 `chatgpt.cliExecutable` development setting at the printed path. Reload the
 editor and reopen the existing conversation. The launcher uses the chosen
@@ -405,10 +412,11 @@ native executable, connects the editor to its local socket, and registers the
 loaded conversation. Future peer sends can request a turn there. The launcher
 can also pick up retained mail as the editor reopens the thread.
 
-Use `peer show` for presentation and reply evidence. A started or accepted
-native turn and a presented message are separate observations. If the thread
-is active, its hook can present queued mail. If the socket or exact thread is
-unavailable, the message stays in the same inbox.
+Use `peer show` for presentation and reply evidence. Codex native queue
+acceptance and inbox presentation are separate observations. The native
+follow-up queue starts an idle thread or waits behind an active turn without
+steering it. If the socket, loaded thread, or native queue is unavailable,
+the message stays in the same inbox for a later eligible hook.
 
 ## Claude Code native sessions
 

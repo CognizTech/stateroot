@@ -144,6 +144,111 @@ fn peers_route_one_exchange_across_forks_and_keep_pending_mail_on_eof() {
     assert_eq!(show()["status"], "answered");
     assert_eq!(show()["reply"]["presented"], true);
 
+    // Old senders still default to follow-up. Normal and urgent offers can
+    // be held independently, including while the normal native queue is busy.
+    let mailbox = stateroot_core::peers::Mailbox::open(&fork).unwrap();
+    let receiver = mailbox.own(to, None).unwrap();
+    let mut legacy = question.clone();
+    legacy.as_object_mut().unwrap().remove("mode");
+    legacy.as_object_mut().unwrap().remove("one_way");
+    let legacy: stateroot_core::peers::Message = serde_json::from_value(legacy).unwrap();
+    assert_eq!(legacy.mode, stateroot_core::peers::DeliveryMode::Followup);
+    assert!(!legacy.one_way);
+    let plan = stateroot_core::plans::record(
+        &fork,
+        "Backend contract",
+        "codex",
+        None,
+        "# Backend contract",
+    )
+    .unwrap();
+    run(&fork, &["plan", "approve", &plan.id], "");
+    stateroot_core::todo_federation::record_binding(&fork, "codex", "backend", &plan.id, "test")
+        .unwrap();
+    let from_trunk = stateroot_core::peers::Mailbox::open(&trunk).unwrap();
+    assert_eq!(
+        from_trunk
+            .resolve_recipient(&format!("plan:{}", plan.id))
+            .unwrap()
+            .address,
+        to
+    );
+    let notify = |mode, id| {
+        parse(&run(
+            &trunk,
+            &[
+                "peer",
+                "notify",
+                "fork:backend",
+                "Contract updated",
+                "--as",
+                from,
+                "--mode",
+                mode,
+                "--request-id",
+                id,
+                "--json",
+            ],
+            "",
+        ))
+    };
+    let normal_id = "01890b00-0000-7000-8000-000000000001";
+    let normal = notify("followup", normal_id);
+    let urgent = notify("steer", "01890b00-0000-7000-8000-000000000002");
+    let (claim, offered) = mailbox.offer(&receiver, None).unwrap().unwrap();
+    assert_eq!(offered.thread, normal["thread"]);
+    let urgent_id = urgent["thread"].as_str().unwrap();
+    let receipt = json!({"thread":urgent_id,"mode":"steer","native_id":"checked-native-message"});
+    let offered = parse(&run(
+        &fork,
+        &["peer", "receive", "--as", to, "--mode", "steer"],
+        &receipt.to_string(),
+    ));
+    assert_eq!(offered["thread"], urgent_id);
+    let evidence = parse(&run(&trunk, &["peer", "show", urgent_id, "--json"], ""));
+    assert_eq!(evidence["question"]["state"], "presented");
+    assert_eq!(evidence["question"]["native"]["effective_mode"], "steer");
+    assert_eq!(
+        evidence["question"]["native"]["native_id"],
+        "checked-native-message"
+    );
+    stateroot(config.path(), user.path(), &fork)
+        .args(["peer", "reply", urgent_id, "unsolicited reply", "--as", to])
+        .assert()
+        .failure();
+    drop(claim);
+    let normal_thread = normal["thread"].as_str().unwrap();
+    let entering = json!({"thread":normal_thread,"mode":"followup","stage":"attempting"});
+    let reader = ["peer", "receive", "--as", to, "--thread", normal_thread];
+    let lines = run(&fork, &reader, &entering.to_string());
+    assert_eq!(parse(lines.lines().last().unwrap())["stage"], "attempting");
+    let inspect_normal = || parse(&run(&trunk, &["peer", "show", normal_thread, "--json"], ""));
+    assert_eq!(inspect_normal()["question"]["state"], "uncertain");
+    assert!(mailbox.offer(&receiver, None).unwrap().is_none());
+    let settled = json!({"thread":normal_thread,"mode":"followup","native_id":"retained-message"});
+    let prior = parse(&run(&fork, &reader, &settled.to_string()));
+    assert_eq!(prior["uncertain"], true);
+    assert_eq!(inspect_normal()["question"]["state"], "presented");
+    // A previously resolved selector stays pinned even after becoming
+    // ambiguous. New requests must resolve the ambiguity themselves.
+    run(
+        &fork,
+        &[
+            "peer",
+            "join",
+            "--harness",
+            "pi",
+            "--session",
+            "additional-session",
+        ],
+        "",
+    );
+    assert_eq!(notify("followup", normal_id)["to"], to);
+    stateroot(config.path(), user.path(), &trunk)
+        .args(["peer", "ask", "fork:backend", "Ambiguous", "--as", from])
+        .assert()
+        .failure();
+
     let unrelated = temp.path().join("unrelated");
     init_project(config.path(), user.path(), &unrelated);
     assert_eq!(
@@ -178,8 +283,8 @@ async fn codex_wake_targets_the_bound_thread_once_and_leaves_presentation_pendin
     let listener = UnixListener::bind(&socket).unwrap();
     let cwd = project.path().canonicalize().unwrap();
     let other = runtime.path().canonicalize().unwrap();
-    let starts = Arc::new(AtomicUsize::new(0));
-    let total = starts.clone();
+    let submissions = Arc::new(AtomicUsize::new(0));
+    let total = submissions.clone();
     let server = tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let mut socket = accept_async(socket).await.unwrap();
@@ -196,12 +301,24 @@ async fn codex_wake_targets_the_bound_thread_once_and_leaves_presentation_pendin
                         } else {
                             &cwd
                         };
-                        json!({"thread":{"id":thread,"cwd":path,"status":{"type":"idle"}}})
+                        json!({"thread":{"id":thread,"cwd":path,"status":{"type":"active"}}})
                     }
-                    Some("turn/start") => {
+                    Some("thread/queue/add") => {
                         assert_eq!(call["params"]["threadId"], "thread-receiver");
-                        total.fetch_add(1, Ordering::Relaxed);
-                        json!({"turn":{"id":"verified-turn"}})
+                        if total.fetch_add(1, Ordering::Relaxed) == 0 {
+                            socket
+                                .send(Message::text(
+                                    json!({"id":id,"error":{"code":-32601,"message":"unsupported"}})
+                                        .to_string(),
+                                ))
+                                .await
+                                .unwrap();
+                            continue;
+                        }
+                        json!({"queuedSubmission":{
+                            "id":"accepted-submission",
+                            "clientUserMessageId":call["params"]["clientUserMessageId"]
+                        }})
                     }
                     _ => panic!("unexpected method: {}", call["method"]),
                 };
@@ -258,12 +375,15 @@ async fn codex_wake_targets_the_bound_thread_once_and_leaves_presentation_pendin
             .assert()
             .success()
     };
+    send().stdout(predicates::str::contains(
+        "does not expose the native follow-up queue",
+    ));
     let output = send();
     let output = std::str::from_utf8(&output.get_output().stdout).unwrap();
-    assert!(output.contains("Codex accepted a turn request"));
+    assert!(output.contains("Codex accepted a native follow-up"));
     let thread = output.split_whitespace().nth(2).unwrap();
     send();
-    assert_eq!(starts.load(Ordering::Relaxed), 1);
+    assert_eq!(submissions.load(Ordering::Relaxed), 2);
     command()
         .args(["peer", "show", thread, "--json"])
         .assert()
@@ -351,7 +471,7 @@ async fn kimi_web_wake_uses_the_bound_profile_and_keeps_the_delivery_receipt_sep
                 "code":0,"data":{"prompt_id":submitted["prompt_id"],"status":"running"}
             }))
         })
-        .expect(2)
+        .expect(1)
         .mount(&server)
         .await;
     stateroot(config.path(), user.path(), project.path())
@@ -391,8 +511,32 @@ async fn kimi_web_wake_uses_the_bound_profile_and_keeps_the_delivery_receipt_sep
         .filter(|r| r.url.path().ends_with("/prompts"))
         .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(prompts.len(), 2);
-    assert_eq!(prompts[0]["prompt_id"], prompts[1]["prompt_id"]);
+    assert_eq!(state["question"]["state"], "accepted");
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(
+        prompts[0]["prompt_id"],
+        state["question"]["native"]["native_id"]
+    );
+    let submit_hook = |prompt: Value| {
+        stateroot(config.path(), user.path(), project.path())
+            .args(["hook", "user_prompt_submit", "--harness", "kimi"])
+            .write_stdin(
+                json!({"session_id":session,"cwd":project.path(),"prompt":prompt}).to_string(),
+            )
+            .assert()
+            .success();
+    };
+    let part = &prompts[0]["content"][0];
+    submit_hook(json!([part, {"type":"text","text":"another message"}]));
+    assert_eq!(
+        request(&["peer", "show", thread, "--json"])["question"]["presented"],
+        false
+    );
+    submit_hook(json!([part]));
+    assert_eq!(
+        request(&["peer", "show", thread, "--json"])["question"]["presented"],
+        true
+    );
 }
 
 /// A pi session fixture about `cwd`; returns the agent dir to point

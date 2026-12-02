@@ -27,6 +27,8 @@ pub const MANAGED_END: &str = "# <<< stateroot managed";
 
 /// Embedded plugin source (regenerated on every install).
 const PLUGIN_SOURCE: &str = include_str!("dsh/hooks.mjs");
+const PEER_RECEIVER: &str = include_str!("dsh/peer_receiver.mjs");
+const RECEIVER_MARKER: &str = "// StateRoot managed peer receiver.";
 
 /// `$DSH_HOME/stateroot` — the managed plugin directory.
 pub fn plugin_dir(home: &Path) -> PathBuf {
@@ -253,24 +255,34 @@ pub fn install(home: &Path, command: &Path) -> Result<Vec<String>, HarnessError>
     let mut actions = Vec::new();
 
     let plugin = plugin_path(home);
-    let current_plugin = read_optional(&plugin)?;
     let path = patch_path(home);
     let existing = read_optional(&path)?;
     let block = render_block(command)?;
     let next = upsert_block(&existing, &block);
     validate_patch(&path, &next)?;
-    if current_plugin == PLUGIN_SOURCE {
-        actions.push(format!(
-            "hook plugin already up to date ({})",
-            plugin.display()
-        ));
-    } else {
-        if let Some(parent) = plugin.parent() {
-            std::fs::create_dir_all(parent).map_err(io_err(parent))?;
+    let dir = plugin_dir(home);
+    std::fs::create_dir_all(&dir).map_err(io_err(&dir))?;
+    let receiver = dir.join("peer_receiver.mjs");
+    let old_receiver = read_optional(&receiver)?;
+    if receiver.exists() && !old_receiver.starts_with(RECEIVER_MARKER) {
+        return Err(HarnessError::Invalid(format!(
+            "peer receiver path is occupied by an unmanaged file: {}",
+            receiver.display()
+        )));
+    }
+    for (file, source) in [
+        (dir.join("peer_receiver.mjs"), PEER_RECEIVER),
+        (plugin, PLUGIN_SOURCE),
+    ] {
+        if read_optional(&file)? == source {
+            actions.push(format!(
+                "hook plugin already up to date ({})",
+                file.display()
+            ));
+        } else {
+            crate::safe_io::atomic_replace(&file, source.as_bytes()).map_err(io_err(&file))?;
+            actions.push(format!("hook plugin → {}", file.display()));
         }
-        crate::safe_io::atomic_replace(&plugin, PLUGIN_SOURCE.as_bytes())
-            .map_err(io_err(&plugin))?;
-        actions.push(format!("hook plugin → {}", plugin.display()));
     }
 
     if next == existing {
@@ -313,6 +325,11 @@ pub fn uninstall(home: &Path) -> Result<Vec<String>, HarnessError> {
         std::fs::remove_file(&plugin).map_err(io_err(&plugin))?;
         actions.push(format!("hook plugin removed → {}", plugin.display()));
     }
+    let receiver = plugin.with_file_name("peer_receiver.mjs");
+    if receiver.is_file() && read_optional(&receiver)?.starts_with(RECEIVER_MARKER) {
+        std::fs::remove_file(&receiver).map_err(io_err(&receiver))?;
+        actions.push(format!("peer receiver removed → {}", receiver.display()));
+    }
     if let Some(dir) = plugin.parent() {
         if dir.is_dir()
             && std::fs::read_dir(dir)
@@ -337,8 +354,13 @@ fn patch_contains(home: &Path, needle: &str) -> bool {
 
 /// True when the generated hook plugin is present.
 pub fn plugin_installed(home: &Path) -> bool {
-    std::fs::read_to_string(plugin_path(home))
-        .map(|text| text.contains("export const name = 'stateroot'"))
+    let plugin = plugin_path(home);
+    std::fs::read_to_string(&plugin)
+        .map(|text| {
+            text.contains("export const name = 'stateroot'")
+                && (!text.contains("from './peer_receiver.mjs'")
+                    || plugin.with_file_name("peer_receiver.mjs").is_file())
+        })
         .unwrap_or(false)
 }
 

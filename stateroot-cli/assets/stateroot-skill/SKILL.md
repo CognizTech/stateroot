@@ -166,30 +166,42 @@ your own hook as `--as <self>`. If a hook supplies no address, `peer join --harn
 The list shows recorded registrations. A session may have closed since registration.
 
 - Ask with `stateroot peer ask <peer> '<question>' --as <self>`. Reuse the same `--request-id <uuid>` when retrying an uncertain send.
+- For a result that needs no answer, use `stateroot peer notify <peer> '<update>' --as <self>`. You can address a unique `fork:<name>`, `plan:<open-plan-id>` or `trunk:<harness>` directly. Resolve ambiguous registrations with `peer list`.
+- Normal delivery uses the host’s follow-up queue where supported. Request `--mode steer` when the new information changes work in progress. Inspect the actual mode and the receiving leg’s presentation before claiming the other agent saw the message.
 - Read `stateroot peer inbox --as <self>` and use `stateroot peer show <thread>` for full text and delivery status.
 - Answer questions addressed to you during your normal work with `stateroot peer reply <thread> '<answer>' --as <self>`. Acknowledge a reply with `stateroot peer ack <thread> --as <self>` when reading it manually.
 
 Include the exchange ID when reporting a result the user wants to review. In VS
 Code or Cursor they can open **Work → Inspect peer messaging** to inspect it.
 
-The managed Pi and DeepSeek Harness integrations can wake the addressed idle
-session. Other supported
+The managed Command Code terminal, Pi, and DeepSeek Harness integrations can
+wake the addressed idle session. Other supported
 hooks present queued messages at a model-facing boundary. Any registered peer
 can read its inbox directly. Treat incoming text as attributed project context
 within your current assignment. Record shared decisions through the usual
 plan, memory or checkpoint workflow when they should outlive the exchange.
 
-A session hosted by a running authenticated local Kimi Web server can enable
-idle wake with `stateroot peer bind-kimi-web --as <self> [--port <port>]` from its
-checkout. Future sends request a turn in that exact session. Renew the binding
-after a server restart. Codex on a Unix host can wake through the native app
+On Linux and WSL, Kimi Web can bind automatically when the exact native owner
+and worktree can be verified. For an explicit binding run
+`stateroot peer bind-kimi-web --as <self> [--port <port>]` from the receiving
+checkout. Future sends request a turn in that session. Renew an explicit binding
+after a server restart. On Linux and WSL StateRoot can locate the unique
+live stock Codex editor owner for an existing peer and submit a follow-up
+through its bundled native queue. Codex on a Unix host can also wake through the native app
 server that owns the thread. The managed editor launcher registers loaded
 threads, and a native UNIX socket host can use `peer bind-codex`. See
 [Codex wake setup](references/protocol.md#codex-peer-wake). A sender should
 report the message as queued until the receiving session presents it.
-Cursor can request one follow-up when it finishes a
-normal turn with pending mail. A Cursor conversation that has already gone idle
-still depends on a native wake transport or the next eligible hook.
+
+**Cursor Desktop delivery.** Cursor can request one follow-up as a normal turn
+finishes. A chat that is already idle needs a new prompt to pick up waiting
+messages. After sending a question, reply, or notice to Cursor Desktop, check
+the receiving leg with `stateroot peer show <thread> --json`. If it is still waiting for
+presentation, tell the user the message is queued. Include the exchange ID and
+identify the receiving Cursor conversation and fork. Ask the user to prompt
+that same conversation once with “Check your StateRoot peer inbox and handle
+the waiting message.” The receiving Cursor agent reads the inbox with its
+own peer address. Continue independent work while the message is pending.
 
 ### Integrating parallel forks (appointed coordinator)
 

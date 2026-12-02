@@ -2,7 +2,7 @@ use super::{active_harness, Ctx};
 use crate::cli::{PeerAction, PeerArgs};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use stateroot_core::peers::{Kind, Mailbox, Message, Peer};
+use stateroot_core::peers::{DeliveryMode, Kind, Mailbox, Message, Peer};
 use std::io::{BufRead, Write};
 use std::path::Path;
 
@@ -55,11 +55,64 @@ fn location(peer: &Peer) -> String {
     }
 }
 
+pub(super) fn native_input(msg: &Message) -> String {
+    format!(
+        "StateRoot peer delivery {} for {}\n{}",
+        msg.thread,
+        msg.to,
+        notice(msg)
+    )
+}
+
+/// A native submit can itself be the model-visible user message. Correlate
+/// it to the retained exchange before issuing a presentation receipt.
+pub(super) fn received_native_input(mail: &Mailbox, peer: &Peer, payload: &Value) -> Result<bool> {
+    let prompt = &payload["prompt"];
+    let text = prompt
+        .as_str()
+        .or_else(|| match prompt.as_array()?.as_slice() {
+            [part] if peer.harness == "kimi" && part["type"] == "text" => part["text"].as_str(),
+            _ => None,
+        });
+    let Some(prompt) = text else {
+        return Ok(false);
+    };
+    let Some(header) = prompt
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("StateRoot peer delivery "))
+    else {
+        return Ok(false);
+    };
+    let Some((thread, to)) = header.split_once(" for ") else {
+        return Ok(false);
+    };
+    if to != peer.address {
+        return Ok(false);
+    }
+    let exchange = mail.thread(thread)?;
+    let leg = if exchange.question.message.to == to {
+        exchange.question
+    } else if let Some(reply) = exchange.reply.filter(|r| r.message.to == to) {
+        reply
+    } else {
+        return Ok(false);
+    };
+    if native_input(&leg.message) != prompt {
+        return Ok(false);
+    }
+    if !leg.presented {
+        mail.acknowledge(peer, thread)?;
+    }
+    Ok(true)
+}
+
 /// The stored text remains available verbatim through peer show.
 pub(super) fn notice(message: &Message) -> String {
-    let (kind, action) = match message.kind {
-        Kind::Question => ("question", "reply"),
-        Kind::Reply => ("reply", "ack"),
+    let kind = match message.kind {
+        Kind::Question if message.one_way => "notice",
+        Kind::Question => "question",
+        Kind::Reply => "reply",
     };
     let mut end = message.text.len().min(1200);
     while !message.text.is_char_boundary(end) {
@@ -90,35 +143,109 @@ pub(super) fn notice(message: &Message) -> String {
             message.thread
         ));
     }
-    text.push_str(&format!(
-        "\nstateroot peer {action} {}{} --as {}",
-        message.thread,
-        if message.kind == Kind::Question {
-            " '<answer>'"
-        } else {
-            ""
-        },
-        message.to
-    ));
+    if message.kind == Kind::Question && !message.one_way {
+        text.push_str(&format!(
+            "\nstateroot peer reply {} '<answer>' --as {}",
+            message.thread, message.to
+        ));
+    } else {
+        text.push_str(&format!(
+            "\nExchange {}. No answer requested.",
+            message.thread
+        ));
+    }
     text
 }
 
-async fn wake_receipt(mail: &Mailbox, msg: &Message) -> String {
-    async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'static str>> {
-        #[cfg(unix)]
-        if let Some(receipt) = super::peer_codex::wake(mail, msg).await? {
-            return Ok(Some(receipt));
-        }
-        super::peer_kimi_web::wake(mail, msg).await
+pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'static str>> {
+    if !matches!(
+        mail.resolve_recipient(&msg.to)?.harness.as_str(),
+        "codex" | "kimi"
+    ) {
+        return Ok(None);
     }
-    match wake(mail, msg).await {
+    let Some(_guard) = mail.try_dispatch(msg)? else {
+        return Ok(Some(
+            "A receiver is processing this message. Check its presentation receipt.",
+        ));
+    };
+    #[cfg(unix)]
+    if let Some(receipt) = super::peer_codex::wake(mail, msg).await? {
+        return Ok(Some(receipt));
+    }
+    super::peer_kimi_web::wake(mail, msg).await
+}
+
+async fn wake_receipt(mail: &Mailbox, msg: &Message) -> String {
+    let report = match wake(mail, msg).await {
         Ok(Some(receipt)) => format!("\n{receipt}"),
         Ok(None) => "\nQueued for the receiving session. No native wake was confirmed.".into(),
-        Err(error) => {
-            eprintln!("Peer message retained in its inbox. Wake unavailable: {error:#}");
-            String::new()
+        Err(error) => format!("\nPeer message retained in its inbox. Wake unavailable: {error:#}"),
+    };
+    if let Ok(leg) = mail.delivery(msg) {
+        if matches!(leg.state, "queued" | "uncertain") {
+            if let Err(err) = mail.record_wake_detail(msg, report.trim()) {
+                tracing::warn!("peer wake diagnostic could not be recorded: {err}");
+            }
         }
     }
+    report
+}
+
+/// Sender-side crashes can leave mail on disk before the host is contacted.
+/// Plugin receivers observe their own directories. Recover server submissions
+/// from the existing continuity sweep, respecting native admission evidence.
+pub(super) fn schedule_recovery(project: &Path) -> Result<()> {
+    let peers = stateroot_core::local_store::root(project).join("local/peers-v1");
+    if !peers.try_exists()? {
+        return Ok(());
+    }
+    let Some(guard) =
+        stateroot_core::safe_io::ResourceMutationGuard::acquire(peers.join("recovery"))?
+    else {
+        return Ok(());
+    };
+    let project = project.to_owned();
+    tokio::spawn(async move {
+        let _guard = guard;
+        if let Err(err) = recover(&project).await {
+            tracing::debug!("peer delivery reconciliation unavailable: {err:#}");
+        }
+    });
+    Ok(())
+}
+
+async fn recover(project: &Path) -> Result<()> {
+    let mail = Mailbox::open(project)?;
+    for entry in mail.registrations()? {
+        let Ok(peer) =
+            entry.inspect_err(|err| tracing::debug!("peer registration unavailable: {err}"))
+        else {
+            continue;
+        };
+        if !matches!(peer.harness.as_str(), "codex" | "kimi") {
+            continue;
+        }
+        let Ok(messages) = mail.inbox(&peer, usize::MAX).inspect_err(|err| {
+            tracing::debug!("peer inbox {} unavailable: {err}", peer.address);
+        }) else {
+            continue;
+        };
+        for pending in messages {
+            let Ok(delivery) = mail.delivery(&pending) else {
+                continue;
+            };
+            if delivery.state == "queued"
+                || (peer.harness == "kimi" && delivery.state == "uncertain")
+            {
+                // One outstanding admission attempt per recipient per sweep.
+                // Offline routes retain their mail for the next sweep.
+                wake_receipt(&mail, &pending).await;
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
@@ -150,26 +277,67 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
         Ok(())
     };
     match args.action {
-        PeerAction::Receive => {
+        PeerAction::Receive { mode, thread } => {
             let peer = own()?;
-            let Some(_presentation) = mail.try_presentation(&peer)? else {
+            let offer = match thread.as_deref() {
+                Some(id) => mail.offer_thread(&peer, mode, id)?,
+                None => mail.offer(&peer, mode)?,
+            };
+            let Some((_presentation, message)) = offer else {
                 return Ok(());
             };
-            let Some(message) = mail.inbox(&peer, 1)?.pop() else {
-                return Ok(());
-            };
-            let offered =
-                json!({"thread":message.thread,"to":message.to,"notice":notice(&message)});
+            let prior = mail.delivery(&message)?;
+            let offered = json!({"thread":message.thread,"to":message.to,"notice":notice(&message),"mode":message.mode,"one_way":message.one_way,"uncertain":prior.state=="uncertain","accepted":prior.native.is_some()});
             let mut stdout = std::io::stdout().lock();
             writeln!(stdout, "{offered}")?;
             stdout.flush()?;
             let mut confirmed = String::new();
-            if std::io::stdin().lock().read_line(&mut confirmed)? > 0 {
-                ensure!(
-                    confirmed.trim_end() == message.thread,
-                    "peer receipt does not match the offered message"
-                );
+            let mut input = std::io::stdin().lock();
+            while input.read_line(&mut confirmed)? > 0 {
+                let line = confirmed.trim_end();
+                if line.starts_with('{') {
+                    #[derive(serde::Deserialize)]
+                    struct Presentation {
+                        thread: String,
+                        mode: DeliveryMode,
+                        native_id: Option<String>,
+                        stage: Option<String>,
+                    }
+                    let ack: Presentation = serde_json::from_str(line)?;
+                    ensure!(
+                        ack.thread == message.thread,
+                        "peer receipt does not match the offered message"
+                    );
+                    ensure!(
+                        ack.mode == message.mode || ack.mode == DeliveryMode::Followup,
+                        "unexpected escalation of peer delivery"
+                    );
+                    if let Some(stage) = ack.stage {
+                        ensure!(stage == "attempting", "unrecognized native receipt stage");
+                        mail.record_receiver_attempt(&message)?;
+                        writeln!(
+                            stdout,
+                            "{}",
+                            json!({"thread":message.thread,"stage":"attempting"})
+                        )?;
+                        stdout.flush()?;
+                        confirmed.clear();
+                        continue;
+                    }
+                    mail.record_native(
+                        &message,
+                        &peer.harness,
+                        ack.mode,
+                        ack.native_id.as_deref(),
+                    )?;
+                } else {
+                    ensure!(
+                        line == message.thread,
+                        "peer receipt does not match the offered message"
+                    );
+                }
                 mail.acknowledge(&peer, &message.thread)?;
+                break;
             }
             Ok(())
         }
@@ -196,7 +364,7 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
             );
             let peer = mail.join(&harness, &session)?;
             print(
-                json!({"peer":peer,"inbox_directory":mail.pending_dir(&peer)?}),
+                json!({"peer":peer,"inbox_directory":mail.pending_dir(&peer)?,"receive_modes":true,"receive_thread":true,"receive_attempts":true}),
                 format!(
                     "Your StateRoot peer address is {} ({})",
                     peer.address,
@@ -239,35 +407,64 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
         PeerAction::CodexLauncher { .. } | PeerAction::CodexHost { .. } => {
             anyhow::bail!("Codex peer launcher unavailable")
         }
-        PeerAction::Ask {
-            to,
-            question,
-            request_id,
-        } => {
-            let msg = mail.ask(
-                &own()?,
-                &to,
-                &question,
-                request_id.unwrap_or_else(uuid::Uuid::now_v7),
-            )?;
+        action
+        @ (PeerAction::Ask { .. } | PeerAction::Notify { .. } | PeerAction::Reply { .. }) => {
+            let sender = own()?;
+            let one_way = matches!(action, PeerAction::Notify { .. });
+            let (msg, kind) = match action {
+                PeerAction::Ask {
+                    to,
+                    question: text,
+                    mode,
+                    request_id,
+                }
+                | PeerAction::Notify {
+                    to,
+                    text,
+                    mode,
+                    request_id,
+                } => {
+                    let id = request_id.unwrap_or_else(uuid::Uuid::now_v7);
+                    (
+                        mail.start(
+                            &sender,
+                            &mail.resolve_request(&sender, id, &to)?,
+                            &text,
+                            id,
+                            mode,
+                            one_way,
+                        )?,
+                        if one_way { "notice" } else { "question" },
+                    )
+                }
+                PeerAction::Reply {
+                    thread,
+                    answer,
+                    mode,
+                } => (
+                    mail.reply_with_mode(&sender, &thread, &answer, mode)?,
+                    "reply",
+                ),
+                _ => unreachable!(),
+            };
             let wake = wake_receipt(&mail, &msg).await;
+            let delivery = mail.delivery(&msg)?;
+            let mut data = json!(msg);
+            data["native"] = json!(delivery.native);
+            data["delivery_state"] = json!(delivery.state);
+            data["presented"] = json!(delivery.presented);
+            if delivery.native.is_none() && !delivery.presented {
+                data["wake_detail"] = json!(wake.trim());
+            }
             print(
-                json!(msg),
-                format!("Recorded question {} for {}{wake}", msg.thread, msg.to),
-            )
-        }
-        PeerAction::Reply { thread, answer } => {
-            let msg = mail.reply(&own()?, &thread, &answer)?;
-            let wake = wake_receipt(&mail, &msg).await;
-            print(
-                json!(msg),
-                format!("Recorded reply to {} for {}{wake}", msg.thread, msg.to),
+                data,
+                format!("Recorded {kind} {} for {}{wake}", msg.thread, msg.to),
             )
         }
         PeerAction::Inbox { limit } => {
             let messages = mail.inbox(&own()?, limit.unwrap_or(usize::MAX))?;
             let notices = messages.iter().map(notice).collect::<Vec<_>>();
-            let items=messages.iter().zip(&notices).map(|(m,n)| json!({"thread":m.thread,"kind":m.kind,"from":m.from.address,"to":m.to,"notice":n})).collect::<Vec<_>>();
+            let items=messages.iter().zip(&notices).map(|(m,n)| json!({"thread":m.thread,"kind":m.kind,"from":m.from.address,"to":m.to,"notice":n,"mode":m.mode,"one_way":m.one_way})).collect::<Vec<_>>();
             print(json!(items), notices.join("\n\n"))
         }
         PeerAction::Ack { thread } => {
@@ -288,12 +485,14 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
             };
             let q = &exchange.question.message;
             let mut body = format!(
-                "{thread} ({status})\nQuestion from {}\n{}",
+                "{thread} ({status})\n{} from {} ({})\n{}",
+                if q.one_way { "Notice" } else { "Question" },
                 location(&q.from),
+                delivery_label(&exchange.question),
                 q.text
             );
             if let Some(a) = &exchange.reply {
-                let delivery = if a.presented { "presented" } else { "queued" };
+                let delivery = delivery_label(a);
                 body.push_str(&format!(
                     "\n\nReply from {} ({delivery})\n{}",
                     location(&a.message.from),
@@ -306,4 +505,18 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
             )
         }
     }
+}
+
+fn delivery_label(delivery: &stateroot_core::peers::Delivery) -> String {
+    let mut text = format!("{}, requested {}", delivery.state, delivery.message.mode);
+    if let Some(native) = &delivery.native {
+        text.push_str(&format!(", via {}", native.route));
+        if let Some(mode) = native.effective_mode {
+            text.push_str(&format!(", effective {mode}"));
+        }
+    }
+    if let Some(detail) = &delivery.wake_detail {
+        text.push_str(&format!(", {detail}"));
+    }
+    text
 }

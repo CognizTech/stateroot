@@ -116,6 +116,7 @@ pub fn render_ts_plugin(quirk: &HarnessQuirk) -> String {
         "opencode" => out.push_str(OPENCODE_BODY),
         "omp" => out.push_str(&omp_body()),
         "pi" => {
+            out.push_str(include_str!("dsh/peer_receiver.mjs"));
             out.push_str(include_str!("pi_peers.ts"));
             out.push_str(PI_BODY);
         }

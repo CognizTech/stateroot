@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use stateroot_core::{
     local_store::find_project_root,
     path_identity::same_directory,
-    peers::{Kind, Mailbox, Message, Peer},
+    peers::{DeliveryMode, Kind, Mailbox, Message, Peer},
     safe_io::{self, ResourceMutationGuard},
 };
 use std::{
@@ -31,6 +31,13 @@ use tokio_tungstenite::{client_async, tungstenite::Message as Frame, WebSocketSt
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 type Socket = WebSocketStream<UnixStream>;
 
+#[cfg(target_os = "linux")]
+mod stock;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Codex did not expose the requested native method")]
+struct MethodUnavailable;
+
 async fn connect(path: &Path) -> Result<Socket> {
     ensure!(
         path.is_absolute(),
@@ -47,26 +54,81 @@ async fn connect(path: &Path) -> Result<Socket> {
     Ok(client_async("ws://localhost/", stream).await?.0)
 }
 
+enum Connection {
+    Socket(Socket),
+    #[cfg(target_os = "linux")]
+    Stdio {
+        _process: tokio::process::Child,
+        input: tokio::process::ChildStdin,
+        output: io::Lines<io::BufReader<tokio::process::ChildStdout>>,
+    },
+}
+
+impl Connection {
+    async fn send(&mut self, value: Value) -> Result<()> {
+        let text = value.to_string();
+        match self {
+            Self::Socket(socket) => socket.send(Frame::text(text)).await?,
+            #[cfg(target_os = "linux")]
+            Self::Stdio { input, .. } => {
+                input.write_all(text.as_bytes()).await?;
+                input.write_all(b"\n").await?;
+                input.flush().await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn next(&mut self) -> Result<Option<Value>> {
+        match self {
+            Self::Socket(socket) => {
+                while let Some(frame) = socket.next().await {
+                    if let Frame::Text(line) = frame? {
+                        return Ok(Some(serde_json::from_str(&line)?));
+                    }
+                }
+                Ok(None)
+            }
+            #[cfg(target_os = "linux")]
+            Self::Stdio { output, .. } => output
+                .next_line()
+                .await?
+                .map(|line| Ok(serde_json::from_str(&line)?))
+                .transpose(),
+        }
+    }
+}
+
 struct Native {
-    socket: Socket,
+    connection: Connection,
     request: u64,
 }
 
 impl Native {
     async fn open(path: &Path) -> Result<Self> {
+        Self::initialize(Connection::Socket(
+            timeout(RPC_TIMEOUT, connect(path)).await??,
+        ))
+        .await
+    }
+
+    async fn initialize(connection: Connection) -> Result<Self> {
         let mut native = Self {
-            socket: timeout(RPC_TIMEOUT, connect(path)).await??,
+            connection,
             request: 0,
         };
         native
             .call(
                 "initialize",
-                json!({"clientInfo":{"name":"stateroot","version":env!("CARGO_PKG_VERSION")}}),
+                json!({
+                    "clientInfo":{"name":"stateroot","version":env!("CARGO_PKG_VERSION")},
+                    "capabilities":{"experimentalApi":true}
+                }),
             )
             .await?;
         native
-            .socket
-            .send(Frame::text(r#"{"method":"initialized"}"#))
+            .connection
+            .send(json!({"method":"initialized"}))
             .await?;
         Ok(native)
     }
@@ -75,15 +137,14 @@ impl Native {
         self.request += 1;
         let id = self.request;
         timeout(RPC_TIMEOUT, async {
-            self.socket
-                .send(Frame::text(
-                    json!({"id":id,"method":method,"params":params}).to_string(),
-                ))
+            self.connection
+                .send(json!({"id":id,"method":method,"params":params}))
                 .await?;
-            while let Some(frame) = self.socket.next().await {
-                let Frame::Text(line) = frame? else { continue };
-                let value: Value = serde_json::from_str(&line)?;
+            while let Some(value) = self.connection.next().await? {
                 if value["id"] == id && value.get("method").is_none() {
+                    if value["error"]["code"] == -32601 {
+                        return Err(MethodUnavailable.into());
+                    }
                     ensure!(value.get("error").is_none(), "Codex refused {method}");
                     return value.get("result").cloned().context("missing Codex result");
                 }
@@ -113,10 +174,18 @@ impl Native {
             same_directory(checkout, &root)?,
             "Codex thread is in another worktree"
         );
-        ensure!(
-            matches!(thread["status"]["type"].as_str(), Some("idle" | "active")),
-            "Codex thread is not loaded by this native server"
-        );
+        let status = thread["status"]["type"].as_str();
+        match self.connection {
+            Connection::Socket(_) => ensure!(
+                matches!(status, Some("idle" | "active")),
+                "Codex thread is not loaded by this native server"
+            ),
+            #[cfg(target_os = "linux")]
+            Connection::Stdio { .. } => ensure!(
+                status == Some("notLoaded"),
+                "Codex queue client unexpectedly owns the recipient"
+            ),
+        }
         Ok(thread.clone())
     }
 }
@@ -133,9 +202,14 @@ pub(super) async fn bind(
 }
 
 pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'static str>> {
-    let Some((peer, socket, checkout)) = mail.codex_target(&msg.to)? else {
+    let Some((peer, checkout)) = mail.session_target(&msg.to, "codex")? else {
         return Ok(None);
     };
+    let socket = mail.codex_target(&msg.to)?.map(|(_, socket, _)| socket);
+    #[cfg(not(target_os = "linux"))]
+    if socket.is_none() {
+        return Ok(None);
+    }
     let (guard, receipt) = mail.codex_wake_paths(msg)?;
     let Some(_lock) = ResourceMutationGuard::acquire(guard)? else {
         return Ok(Some(
@@ -153,44 +227,72 @@ pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'stati
     match std::fs::read(&receipt) {
         Ok(bytes) => {
             let receipt: Value = serde_json::from_slice(&bytes)?;
-            return Ok(Some(if receipt["turn"].as_str().is_some() {
-                "Codex already accepted a turn request for this message."
-            } else {
-                "A prior Codex wake request has an uncertain outcome. The message is retained."
-            }));
+            return Ok(Some(
+                if receipt["submission"].is_string() || receipt["turn"].is_string() {
+                    "Codex already accepted a wake request for this message."
+                } else {
+                    "A prior Codex wake request has an uncertain outcome. The message is retained."
+                },
+            ));
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
-    let mut native = Native::open(&socket).await?;
-    let thread = native.thread(&peer, &checkout).await?;
-    if thread["status"]["type"] != "idle" {
-        return Ok(Some(
-            "Codex is active. The message is queued for its next hook.",
-        ));
+    let prompt = super::peer::native_input(msg);
+    #[cfg(target_os = "linux")]
+    let queue = stock::resolve(&peer, &checkout)?;
+    #[cfg(target_os = "linux")]
+    let client = queue.as_ref().map(|q| q.connect(&checkout)).transpose()?;
+    #[cfg(not(target_os = "linux"))]
+    let client: Option<Connection> = None;
+    let (mut native, route) = match (client, socket) {
+        (Some(connection), _) => (Native::initialize(connection).await?, "codex-editor-queue"),
+        (None, Some(path)) => (Native::open(&path).await?, "codex-app-server"),
+        (None, None) => return Ok(None),
+    };
+    native.thread(&peer, &checkout).await?;
+    #[cfg(target_os = "linux")]
+    if let Some(queue) = &queue {
+        queue.revalidate(&peer, &checkout)?;
     }
-    let prompt = format!(
-        "StateRoot peer mail for this conversation. Read the attached notice and check for other pending messages with stateroot peer inbox --as {}. Continue in the existing checkout.",
-        peer.address
-    );
     safe_io::atomic_replace_json(&receipt, &json!({"state":"submitting"}))?;
+    let client_id = format!("stateroot-{}-{}", msg.thread, msg.to);
+    // Native enqueue serializes with user prompts: it can start an idle
+    // thread or wait behind an active turn. It does not steer that turn.
     let result = native
         .call(
-            "turn/start",
+            "thread/queue/add",
             json!({
                 "threadId":peer.session,
                 "input":[{"type":"text","text":prompt}],
-                "clientUserMessageId":format!("stateroot-{}-{}",msg.thread,msg.to)
+                "clientUserMessageId":client_id
             }),
         )
-        .await?;
-    let turn = result["turn"]["id"]
+        .await;
+    let result = match result {
+        Err(err) if err.is::<MethodUnavailable>() => {
+            // The native server definitively rejected the method, so a later
+            // attempt after an upgrade is safe. The queued message is intact.
+            std::fs::remove_file(&receipt)?;
+            return Ok(Some(
+                "Queued. This Codex server does not expose the native follow-up queue.",
+            ));
+        }
+        result => result?,
+    };
+    let submission = &result["queuedSubmission"];
+    ensure!(
+        submission["clientUserMessageId"] == client_id,
+        "Codex returned a different wake submission"
+    );
+    let id = submission["id"]
         .as_str()
         .filter(|id| !id.is_empty())
-        .context("Codex returned no turn receipt")?;
-    safe_io::atomic_replace_json(&receipt, &json!({"turn":turn}))?;
+        .context("Codex returned no native wake submission ID")?;
+    safe_io::atomic_replace_json(&receipt, &json!({"submission":id,"route":route}))?;
+    mail.record_native(msg, route, DeliveryMode::Followup, Some(id))?;
     Ok(Some(
-        "Codex accepted a turn request in the addressed session.",
+        "Codex accepted a native follow-up in the addressed session.",
     ))
 }
 
@@ -243,7 +345,7 @@ async fn bind_loaded_thread(thread: Value, socket: PathBuf) -> Result<()> {
         for message in mailbox.inbox(&peer, usize::MAX)? {
             let (_, receipt) = mailbox.codex_wake_paths(&message)?;
             if !receipt.try_exists()? {
-                wake(&mailbox, &message).await?;
+                super::peer::wake(&mailbox, &message).await?;
                 break;
             }
         }

@@ -316,19 +316,43 @@ pub enum PeerAction {
     Ask {
         to: String,
         question: String,
+        /// Requested native delivery while the peer is busy
+        #[arg(long, default_value = "followup")]
+        mode: stateroot_core::peers::DeliveryMode,
         /// Reuse this UUID when retrying the same send to this recipient.
         #[arg(long)]
         request_id: Option<uuid::Uuid>,
     },
     /// Send an answer back to the session that asked
-    Reply { thread: String, answer: String },
+    Reply {
+        thread: String,
+        answer: String,
+        #[arg(long, default_value = "followup")]
+        mode: stateroot_core::peers::DeliveryMode,
+    },
+    /// Send a one-way update without requesting an answer
+    Notify {
+        to: String,
+        text: String,
+        #[arg(long, default_value = "followup")]
+        mode: stateroot_core::peers::DeliveryMode,
+        #[arg(long)]
+        request_id: Option<uuid::Uuid>,
+    },
     /// Read pending messages for this session
     Inbox {
         #[arg(long)]
         limit: Option<usize>,
     },
     /// Native bridge: offer one notice as JSON, then accept its thread ID on stdin
-    Receive,
+    Receive {
+        /// Select an exact pending exchange belonging to this recipient
+        #[arg(long)]
+        thread: Option<String>,
+        /// Offer only messages requesting this mode
+        #[arg(long)]
+        mode: Option<stateroot_core::peers::DeliveryMode>,
+    },
     /// Acknowledge presentation of a question or reply to this session
     Ack { thread: String },
     /// Inspect the full exchange and its delivery receipts

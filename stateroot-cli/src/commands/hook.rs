@@ -462,6 +462,16 @@ pub async fn run(ctx: &Ctx, event: &str, harness: &str) -> anyhow::Result<u8> {
     let Some(kind) = event_kind(canonical) else {
         return Ok(0);
     };
+    #[cfg(target_os = "linux")]
+    if matches!(quirk.id, "kimi" | "kimi-code") && canonical == "session_start" {
+        if let Some(root) = project_dir.as_deref() {
+            if let Err(error) =
+                super::peer_kimi_web::observe_profile(root, quirk.id, &payload).await
+            {
+                tracing::debug!("Kimi Web peer profile unavailable: {error}");
+            }
+        }
+    }
 
     // Antigravity mid-turn PreInvocation: silent only when this conversation
     // already settled (first FULL delivered, identity unchanged, no armed
@@ -1158,23 +1168,27 @@ impl HookContext {
             None
         };
         let presentation = peer.as_ref().and_then(|(mail, p)| {
-            mail.try_presentation(p).unwrap_or_else(|err| {
+            if matches!(quirk.id, "codex" | "kimi" | "kimi-code")
+                && canonical == "user_prompt_submit"
+            {
+                match super::peer::received_native_input(mail, p, payload) {
+                    Ok(true) => return None,
+                    Err(err) => note!("native peer receipt unavailable: {err}"),
+                    Ok(false) => {}
+                }
+            }
+            // During an active turn only explicit steering can enter via a
+            // tool hook. Ordinary mail belongs to the next native turn.
+            let mode = (canonical == "post_tool_use"
+                && matches!(quirk.id, "commandcode" | "dsh" | "pi"))
+            .then_some(stateroot_core::peers::DeliveryMode::Steer);
+            mail.offer(p, mode).unwrap_or_else(|err| {
                 note!("peer inbox unavailable: {err}");
                 None
             })
         });
-        let pending = peer
-            .as_ref()
-            .filter(|_| presentation.is_some())
-            .and_then(|(mail, p)| {
-                mail.inbox(p, 1)
-                    .unwrap_or_else(|err| {
-                        note!("peer message unavailable: {err}");
-                        Vec::new()
-                    })
-                    .pop()
-            });
-        let notice = pending.as_ref().map(super::peer::notice);
+        let pending = presentation.as_ref().map(|(_, message)| message);
+        let notice = pending.map(super::peer::notice);
         let mut block = String::new();
         if ordinary_context {
             if let Some((_, p)) = &peer {
@@ -1213,7 +1227,7 @@ impl HookContext {
         );
         if !delivery.text.is_empty() {
             print_hook_injection(quirk, canonical, &delivery.text);
-            if let (Some((mail, p)), Some(message), Some(notice)) = (&peer, &pending, &notice) {
+            if let (Some((mail, p)), Some(message), Some(notice)) = (&peer, pending, &notice) {
                 if !delivery.retry && delivery.text.contains(notice) {
                     if let Err(err) = mail.acknowledge(p, &message.thread) {
                         note!("peer presentation receipt pending: {err}");
