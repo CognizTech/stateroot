@@ -4,10 +4,10 @@
 //! record with `status: "running"` and a pid, launches a detached worker
 //! (this same binary with hidden `--_worker`), prints the delegation id and
 //! exits 0 immediately. Nothing is ever killed and nothing blocks — the
-//! harness runs to its natural end; observation is pull-based
+//! harness runs to its natural end; status is available on demand
 //! (`delegate list` / `delegate status <id>`) and completions surface in the
-//! digest's `## Recent Delegations` section. The caller stays the face; the
-//! subagent is labor.
+//! digest's `## Recent Delegations` section. A registered Codex parent can
+//! also receive a one-way notice in its original conversation.
 
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
@@ -23,6 +23,8 @@ use stateroot_core::skill_federation::{
 
 use super::{harness, harness_cli, truncate, Ctx};
 use crate::cli::{DelegateAction, DelegateArgs};
+
+pub(super) mod notifications;
 
 /// Anti-recursion cap (the `delegationDepth` lesson): at this depth a
 /// subagent may not spawn further subagents.
@@ -96,7 +98,7 @@ fn save_record(path: &Path, record: &Value) -> Result<()> {
 }
 
 /// Run `stateroot delegate` (spawn by default; `list` / `status` observe).
-pub fn run(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
+pub async fn run(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
     match &args.action {
         Some(DelegateAction::Targets { json }) => {
             targets(*json)?;
@@ -115,7 +117,16 @@ pub fn run(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
             cancel(ctx, id)?;
             Ok(0)
         }
-        None if args._worker => worker(ctx, args),
+        None if args._worker => {
+            let result = worker(ctx, args);
+            if let Some(id) = &args.record_id {
+                let caller = args.record_in.as_deref().map(Path::new).unwrap_or(&ctx.cwd);
+                if let Err(err) = notifications::worker_finished(caller, id).await {
+                    tracing::debug!("delegation notification deferred: {err:#}");
+                }
+            }
+            result
+        }
         None if args.plan.is_some() => spawn_plan(ctx, args),
         None => spawn(ctx, args),
     }
@@ -578,6 +589,7 @@ fn spawn_observed(
                 .unwrap_or_default();
             retries.push(json!({
                 "attempt": attempt - 1,
+                "reserved_at": existing.get("ts"),
                 "harness": existing.get("harness"),
                 "command": existing.get("command"),
                 "readiness_observation": existing.get("readiness_observation"),
@@ -728,6 +740,11 @@ fn spawn_observed(
         );
     }
     write_record(&dir, &record)?;
+    if automatic.is_none() {
+        if let Err(err) = notifications::reserve(&ctx.cwd, &record) {
+            tracing::warn!("delegation parent notification unavailable: {err:#}");
+        }
+    }
 
     // Detached worker = this binary in hidden worker mode; its stdout/stderr
     // redirect into the delegation log (diagnostics + worker header line).
@@ -765,6 +782,7 @@ fn spawn_observed(
         cmd.args(&worker_args)
             .current_dir(&work_dir)
             .env(DEPTH_ENV, (depth + 1).to_string())
+            .env_remove("CODEX_THREAD_ID")
             .stdout(log_file)
             .stderr(log_err);
         let plan = super::detached::DetachPlan {

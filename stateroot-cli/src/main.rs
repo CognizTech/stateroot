@@ -514,7 +514,7 @@ async fn main() -> anyhow::Result<()> {
             msi_cleanup,
         } => commands::uninstall::run(&ctx, purge, yes, msi_cleanup)?,
         Command::Delegate(args) => {
-            let code = commands::delegate::run(&ctx, &args)?;
+            let code = commands::delegate::run(&ctx, &args).await?;
             if code != 0 {
                 std::process::exit(code);
             }

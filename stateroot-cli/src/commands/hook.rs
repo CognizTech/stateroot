@@ -1182,7 +1182,11 @@ impl HookContext {
             let mode = (canonical == "post_tool_use"
                 && matches!(quirk.id, "commandcode" | "dsh" | "pi"))
             .then_some(stateroot_core::peers::DeliveryMode::Steer);
-            mail.offer(p, mode).unwrap_or_else(|err| {
+            let codex_tool_hook = canonical == "post_tool_use" && quirk.id == "codex";
+            mail.offer_where(p, mode, |msg| {
+                !(codex_tool_hook && msg.is_delegation_notice())
+            })
+            .unwrap_or_else(|err| {
                 note!("peer inbox unavailable: {err}");
                 None
             })

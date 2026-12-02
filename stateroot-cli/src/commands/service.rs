@@ -1040,6 +1040,9 @@ async fn scan_all_projects(ctx: &Ctx) -> usize {
             ),
         }
         drop(_project_guard);
+        if let Err(err) = super::delegate::notifications::recover(&dir) {
+            tracing::debug!("delegation notification reconciliation unavailable: {err:#}");
+        }
         if let Err(err) = super::peer::schedule_recovery(&dir) {
             tracing::debug!("peer delivery reconciliation unavailable: {err:#}");
         }

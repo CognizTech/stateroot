@@ -133,10 +133,14 @@ pub(super) fn notice(message: &Message) -> String {
         .as_deref()
         .map(|id| format!(", plan {id}"))
         .unwrap_or_default();
-    let mut text = format!(
-        "StateRoot peer {kind} from {}{source}{plan}\n{body}",
-        location(&message.from)
-    );
+    let mut text = if message.is_delegation_notice() {
+        format!("StateRoot delegation notice\n{body}")
+    } else {
+        format!(
+            "StateRoot peer {kind} from {}{source}{plan}\n{body}",
+            location(&message.from)
+        )
+    };
     if end < message.text.len() {
         text.push_str(&format!(
             "\nFull text: stateroot peer show {}",

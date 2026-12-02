@@ -74,6 +74,12 @@ pub struct Message {
     pub one_way: bool,
 }
 
+impl Message {
+    pub fn is_delegation_notice(&self) -> bool {
+        self.one_way && self.from.harness == "stateroot" && self.from.session == "delegation"
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct NativeReceipt {
     pub route: String,
@@ -202,8 +208,17 @@ impl Mailbox {
         peer: &Peer,
         mode: Option<DeliveryMode>,
     ) -> io::Result<Option<(safe_io::ResourceMutationGuard, Message)>> {
+        self.offer_where(peer, mode, |_| true)
+    }
+
+    pub fn offer_where(
+        &self,
+        peer: &Peer,
+        mode: Option<DeliveryMode>,
+        include: impl Fn(&Message) -> bool,
+    ) -> io::Result<Option<(safe_io::ResourceMutationGuard, Message)>> {
         for message in self.inbox(peer, usize::MAX)? {
-            if mode.is_some_and(|wanted| message.mode != wanted) {
+            if !include(&message) || mode.is_some_and(|wanted| message.mode != wanted) {
                 continue;
             }
             if let Some(offer) = self.claim(peer, mode, &message.thread, false)? {
@@ -343,6 +358,12 @@ impl Mailbox {
             ));
         }
         Ok(peer)
+    }
+
+    /// Resolve an exact native session already observed in this checkout.
+    pub fn session_peer(&self, harness: &str, session: &str) -> io::Result<Option<Peer>> {
+        let harness = harness_identity::normalize(harness);
+        self.registration(&self.address(&harness, session, self.fork.as_deref()))
     }
 
     pub fn bind_kimi_web(&self, address: &str, route: &KimiWebWake) -> io::Result<()> {
@@ -640,7 +661,7 @@ impl Mailbox {
     #[allow(clippy::too_many_arguments)]
     fn send(
         &self,
-        from: &Peer,
+        from: Peer,
         to: &str,
         thread: &str,
         kind: Kind,
@@ -648,7 +669,6 @@ impl Mailbox {
         mode: DeliveryMode,
         one_way: bool,
     ) -> io::Result<Message> {
-        let from = self.own(&from.address, Some(&from.harness))?;
         if text.trim().is_empty() || from.address == to {
             return Err(io::Error::other(
                 "a peer message needs text and a different recipient",
@@ -660,7 +680,7 @@ impl Mailbox {
         if let Some(existing) = self.lookup(to, thread)? {
             let message = existing.message;
             if message.from.address == from.address
-                && message.text == text
+                && (message.text == text || message.is_delegation_notice())
                 && message.kind == kind
                 && message.mode == mode
                 && message.one_way == one_way
@@ -709,13 +729,35 @@ impl Mailbox {
             return Err(io::Error::other("unknown recipient in this project"));
         }
         self.send(
-            from,
+            self.own(&from.address, Some(&from.harness))?,
             to,
             &format!("{}@{to}", request_id.simple()),
             Kind::Question,
             text,
             mode,
             one_way,
+        )
+    }
+
+    /// Internal one-way notice, attributed to StateRoot. This source does
+    /// not register an address that can be selected as an agent recipient.
+    pub fn delegation_notice(&self, to: &str, text: &str, request_id: Uuid) -> io::Result<Message> {
+        self.own(to, Some("codex"))?;
+        let sender = Peer {
+            address: self.address("stateroot", "delegation", self.fork.as_deref()),
+            harness: "stateroot".into(),
+            session: "delegation".into(),
+            fork: self.fork.clone(),
+            registered_at: local_store::now_rfc3339(),
+        };
+        self.send(
+            sender,
+            to,
+            &format!("{}@{to}", request_id.simple()),
+            Kind::Question,
+            text,
+            DeliveryMode::Followup,
+            true,
         )
     }
 
@@ -742,7 +784,7 @@ impl Mailbox {
             ));
         }
         let reply = self.send(
-            from,
+            self.own(&from.address, Some(&from.harness))?,
             &question.message.from.address,
             thread,
             Kind::Reply,

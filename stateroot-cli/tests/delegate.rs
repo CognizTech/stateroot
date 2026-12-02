@@ -17,6 +17,7 @@ use support::{homes, init_project};
 fn stateroot(config_home: &Path, user_home: &Path, cwd: &Path) -> Command {
     let mut cmd = support::stateroot(config_home, user_home, cwd);
     cmd.env_remove("STATEROOT_DELEGATION_DEPTH");
+    cmd.env_remove("CODEX_THREAD_ID");
     cmd
 }
 
@@ -96,6 +97,82 @@ fn wait_for_outcome(project: &Path, secs: u64) -> serde_json::Value {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     panic!("delegation did not complete within {secs}s");
+}
+
+#[cfg(unix)]
+#[test]
+fn finished_delegate_notifies_only_its_registered_parent() {
+    use stateroot_core::peers::Mailbox;
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let mailbox = Mailbox::open(project.path()).unwrap();
+    let session = uuid::Uuid::new_v4().to_string();
+    let parent = mailbox.join("codex", &session).unwrap();
+    let other = mailbox
+        .join("codex", &uuid::Uuid::new_v4().to_string())
+        .unwrap();
+    let (_fixture, path) = fake_claude("#!/bin/sh\ntest -z \"$CODEX_THREAD_ID\" || exit 9\nprintf '%s\\n' 'private worker output'\n");
+    stateroot(config.path(), user.path(), project.path())
+        .env("PATH", &path)
+        .env("CODEX_THREAD_ID", &session)
+        .args([
+            "delegate",
+            "--to",
+            "claude",
+            "--task",
+            "finish the child task",
+            "--key",
+            "parent-notice",
+        ])
+        .assert()
+        .success();
+    let outcome = wait_for_outcome(project.path(), 35);
+    assert_eq!(outcome["outcome"], "completed");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let notices = loop {
+        let pending = mailbox.inbox(&parent, 2).unwrap();
+        if !pending.is_empty() {
+            break pending;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "parent inbox did not receive completion"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].from.harness, "stateroot");
+    assert!(notices[0].one_way);
+    assert!(notices[0]
+        .text
+        .contains("Delegation parent-notice (attempt 1) finished with status completed."));
+    assert!(notices[0]
+        .text
+        .contains(outcome["outcome_root"].as_str().unwrap()));
+    assert!(!notices[0].text.contains("private worker output"));
+    assert!(mailbox.inbox(&other, 2).unwrap().is_empty());
+    assert!(mailbox
+        .peers()
+        .unwrap()
+        .iter()
+        .all(|p| p.harness == "codex"));
+
+    let payload = serde_json::json!({"session_id": session, "cwd": project.path()});
+    let hook = |event: &str| {
+        let output = stateroot(config.path(), user.path(), project.path())
+            .args(["hook", event, "--harness", "codex"])
+            .write_stdin(payload.to_string())
+            .assert()
+            .success();
+        String::from_utf8(output.get_output().stdout.clone()).unwrap()
+    };
+    let thread = &notices[0].thread;
+    assert!(!hook("PostToolUse").contains(thread));
+    assert!(hook("UserPromptSubmit").contains(thread));
+    assert!(!hook("UserPromptSubmit").contains(thread));
+    assert!(mailbox.thread(thread).unwrap().question.presented);
 }
 
 #[cfg(unix)]

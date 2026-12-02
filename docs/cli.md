@@ -355,9 +355,11 @@ stateroot delegate status <id>             # the record + a bounded log tail
   establish worker failure, absence of an executor, or plan completion.
   Malformed, unreadable and unsupported records remain intact and appear as
   degraded entries rather than disappearing from the status view.
-- **Completions surface asynchronously** — the digest gains a
-  `## Recent Delegations` section (last few with status + task), so a parent
-  harness learns on its next session or prompt that labor finished.
+- **Completions surface asynchronously** — the digest shows recent delegation
+  status. When the launch comes from a registered Codex thread in the calling
+  checkout, StateRoot also queues an addressed outcome notice for that thread.
+  The existing continuity service recovers pending notifications. Native wake
+  follows the peer delivery capabilities of the receiving host.
 - **Resolution** — the target must be a registry cli-mode harness whose
   binary probes on PATH. Unknown harnesses, handoff-only harnesses (e.g.
   `cursor`), and missing binaries are loud errors listing the available
