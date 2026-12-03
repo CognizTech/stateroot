@@ -2,7 +2,7 @@
 
 use std::io::Read as _;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use serde::Deserialize;
@@ -15,6 +15,21 @@ use stateroot_core::transcripts::TranscriptSession;
 
 use super::resume::{fetch_handoff, render_handoff_digest_full};
 use super::{note, truncate, Ctx};
+
+fn write_lock_path(project: &Path) -> PathBuf {
+    local_store::root(project).join("local/locks/handoff-write.lock")
+}
+
+fn acquire_write_lock(project: &Path) -> anyhow::Result<stateroot_core::safe_io::ResourceLock> {
+    use stateroot_core::safe_io::{LockError, ResourceLock};
+
+    ResourceLock::acquire(write_lock_path(project)).map_err(|err| match err {
+        LockError::Timeout { .. } => anyhow::Error::new(err).context(
+            "Inspect the handoff write lock with `stateroot handoff inspect --write-lock`",
+        ),
+        err => err.into(),
+    })
+}
 
 /// Origin of a handoff write request.
 ///
@@ -946,9 +961,7 @@ pub(crate) fn write_project_only(project_dir: &Path, input_path: &Path) -> anyho
     if input.next_actions.is_none() {
         anyhow::bail!("handoff requires next_actions as an array of strings");
     }
-    let _lock = stateroot_core::safe_io::ResourceLock::acquire(
-        local_store::root(project_dir).join("local/locks/handoff-write.lock"),
-    )?;
+    let _lock = acquire_write_lock(project_dir)?;
     let manifest = local_store::read_manifest(project_dir)?.context("missing manifest")?;
     let project_id = manifest["project_id"]
         .as_str()
@@ -1023,9 +1036,7 @@ pub async fn write_with_origin(
     }
 
     let project = ctx.require_project()?;
-    let _handoff_lock = stateroot_core::safe_io::ResourceLock::acquire(
-        local_store::root(&ctx.cwd).join("local/locks/handoff-write.lock"),
-    )?;
+    let _handoff_lock = acquire_write_lock(&ctx.cwd)?;
     let source = match from {
         Some(explicit) => super::active_harness::canonical_id(explicit)
             .map_err(|_| anyhow::anyhow!("unknown handoff source '{explicit}'; pass --from <harness> with a known harness id"))?,
@@ -1158,9 +1169,7 @@ pub fn finalize_bound_job(
     ctx: &Ctx,
     job: &stateroot_core::finalize_journal::BoundaryJob,
 ) -> anyhow::Result<i64> {
-    let _lock = stateroot_core::safe_io::ResourceLock::acquire(
-        local_store::root(&ctx.cwd).join("local/locks/handoff-write.lock"),
-    )?;
+    let _lock = acquire_write_lock(&ctx.cwd)?;
     let history = local_store::list_handoffs_local(&ctx.cwd)?;
     if let Some(packet) = history
         .iter()
@@ -1296,8 +1305,20 @@ pub fn inspect(
     id: Option<&str>,
     summary_only: bool,
     owner: Option<&str>,
+    write_lock: bool,
 ) -> anyhow::Result<()> {
     ctx.require_project()?;
+    if write_lock {
+        let mut lock = stateroot_core::safe_io::inspect_resource_owner(&write_lock_path(&ctx.cwd))?;
+        if let Some(fingerprint) = lock["fingerprint"]
+            .as_str()
+            .filter(|_| lock["state"] == "malformed")
+        {
+            lock["recovery_hint"] = json!(format!("After stopping all writers sharing this checkout, run `stateroot handoff repair --write-lock {fingerprint} --writers-stopped`."));
+        }
+        println!("{}", serde_json::to_string_pretty(&lock)?);
+        return Ok(());
+    }
     if let Some(owner) = owner {
         let recovery = stateroot_core::safe_io::journal_worker::recovery(&ctx.cwd, owner)?;
         let worker = stateroot_core::safe_io::journal_worker::inspect(&ctx.cwd);
@@ -1419,9 +1440,7 @@ fn finalize_current(
     current: Option<&Value>,
     boundary_root: Option<&str>,
 ) -> anyhow::Result<i64> {
-    let _lock = stateroot_core::safe_io::ResourceLock::acquire(
-        local_store::root(&ctx.cwd).join("local/locks/handoff-write.lock"),
-    )?;
+    let _lock = acquire_write_lock(&ctx.cwd)?;
     let fresh = local_store::read_handoff_local(&ctx.cwd)?;
     let current = fresh.as_ref().or(current);
     if let Some(packet) = current {
@@ -1477,10 +1496,26 @@ pub async fn finalize(ctx: &Ctx, from: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `stateroot handoff repair` — recover a malformed current packet without
-/// hand-editing `.stateroot/`.
-pub async fn repair(ctx: &Ctx) -> anyhow::Result<()> {
+/// Repair the current packet or an explicitly identified malformed owner record.
+pub async fn repair(
+    ctx: &Ctx,
+    write_lock: Option<&str>,
+    writers_stopped: bool,
+) -> anyhow::Result<()> {
     ctx.require_project()?;
+    if let Some(expected) = write_lock {
+        anyhow::ensure!(
+            writers_stopped,
+            "all writers must be stopped before repairing a malformed handoff lock"
+        );
+        let archive =
+            stateroot_core::safe_io::recover_malformed_owner(&write_lock_path(&ctx.cwd), expected)?;
+        println!(
+            "Archived the malformed handoff write lock at {}",
+            archive.display()
+        );
+        return Ok(());
+    }
     let outcome = local_store::repair_handoff_current(&ctx.cwd)?;
     match (outcome.quarantined, outcome.restored_from) {
         (None, None) => println!("current handoff is valid (or absent); nothing to repair"),

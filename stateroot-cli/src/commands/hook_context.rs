@@ -175,12 +175,18 @@ fn read_command(id: &str, page: usize) -> String {
     format!("stateroot resume --continuation {id} --page {page}")
 }
 
-fn instruction(id: &str, required: usize, total: usize) -> String {
+fn page_link(checkout: &str, id: &str, page: usize) -> String {
+    // Keep the path out of shell syntax. Agents can set their tool's working
+    // directory directly, including paths with spaces or shell metacharacters.
+    format!(
+        "`{}` with working directory {checkout}",
+        read_command(id, page)
+    )
+}
+
+fn instruction(link: &str, required: usize, total: usize) -> String {
     if required == 0 {
-        format!(
-            "\n## Supporting context\nRead pages 1–{total} as needed. Start with `{}`.\n",
-            read_command(id, 1)
-        )
+        format!("\n## Supporting context\nRead pages 1–{total} as needed. Start with {link}.\n")
     } else {
         let optional = if required < total {
             format!(" Pages {}–{total} are supporting context.", required + 1)
@@ -188,8 +194,7 @@ fn instruction(id: &str, required: usize, total: usize) -> String {
             String::new()
         };
         format!(
-            "\n## Working context continues\nBefore acting, read required pages 1–{required} for this delivery. Start with `{}` and follow the required page links.{optional}\n",
-            read_command(id, 1)
+            "\n## Working context continues\nBefore acting, read required pages 1–{required} for this delivery. Start with {link} and follow the required page links.{optional}\n"
         )
     }
 }
@@ -272,7 +277,8 @@ fn capture(
 ) -> Result<Delivery> {
     // Reserve space for the exact command and page counts. Very small custom
     // Codex limits can leave too little room for even a continuation link.
-    let room = limit.max().saturating_sub(380);
+    let checkout = Value::from(ctx.cwd.to_string_lossy().as_ref()).to_string();
+    let room = limit.max().saturating_sub(380 + limit.size(&checkout));
     let page_room = 8_000;
     let mut inline = String::new();
     let mut required_tail = String::new();
@@ -340,17 +346,18 @@ fn capture(
             .context("continuation directory unavailable")?,
     )?;
     safe_io::atomic_replace(&path, &bytes)?;
-    let notice = instruction(&id, required, record.pages.len());
+    let link = page_link(&checkout, &id, 1);
+    let notice = instruction(&link, required, record.pages.len());
     let mut text = format!("{notice}\n{inline}");
     let retry = !limit.fits(&text);
     if retry {
-        let command = read_command(&id, 1);
-        super::note!("hook limit too small for the context notice. Read {command}");
-        text = if limit.fits(&command) {
-            command
-        } else {
-            String::new()
-        };
+        super::note!("hook limit too small for the context notice. Read {link}");
+        // Keep the original command usable for receivers too small to fit
+        // the path. If the checkout is wrong, read_page reports when to stop.
+        text = [link, read_command(&id, 1)]
+            .into_iter()
+            .find(|candidate| limit.fits(candidate))
+            .unwrap_or_default();
     }
     Ok(Delivery {
         text,
@@ -364,8 +371,13 @@ pub(crate) fn read_page(ctx: &Ctx, id: &str, page: usize) -> Result<()> {
         id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid context continuation ID"
     );
-    let bytes = std::fs::read(capture_path(&ctx.cwd, id))
-        .context("context continuation unavailable in this checkout")?;
+    let checkout = Value::from(ctx.cwd.to_string_lossy().as_ref()).to_string();
+    let bytes = match std::fs::read(capture_path(&ctx.cwd, id)) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
+            "context continuation unavailable in checkout {checkout}. Use a different working directory only if the original delivery names it. Otherwise, stop paging this delivery."
+        ),
+        result => result.with_context(|| format!("cannot read context continuation in checkout {checkout}"))?,
+    };
     ensure!(
         format!("{:x}", Sha256::digest(&bytes)) == id,
         "context continuation changed on disk"
@@ -400,9 +412,9 @@ pub(crate) fn read_page(ctx: &Ctx, id: &str, page: usize) -> Result<()> {
             "Optional next page"
         };
         println!(
-            "\n{label} ({next}/{}). Run `{}`.",
+            "\n{label} ({next}/{}). Run {}.",
             record.pages.len(),
-            read_command(id, next)
+            page_link(&checkout, id, next)
         );
     }
     Ok(())

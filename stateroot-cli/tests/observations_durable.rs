@@ -93,6 +93,61 @@ fn replay_sightings(project: &Path) -> usize {
 }
 
 #[test]
+fn cursor_imported_claude_hooks_share_capture_identity_with_native_cursor() {
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let run = |event: &str, harness: &str, payload: &Value| {
+        stateroot(config.path(), user.path(), project.path())
+            .args(["hook", event, "--harness", harness])
+            .write_stdin(payload.to_string())
+            .assert()
+            .success();
+    };
+    let session = uuid::Uuid::new_v4().to_string();
+    let mut payload = json!({
+        "cursor_version":"3.32.25", "conversation_id":session, "session_id":session,
+        "workspace_roots":[project.path()], "tool_name":"Shell", "tool_use_id":"call-1"
+    });
+    for (native, canonical) in [
+        ("preToolUse", "pre_tool_use"),
+        ("postToolUse", "post_tool_use"),
+    ] {
+        payload["hook_event_name"] = json!(native);
+        run(canonical, "claude-code", &payload);
+        run(canonical, "cursor", &payload);
+    }
+    let cursor_id = payload.clone();
+    payload["hook_event_name"] = json!("sessionStart");
+    run("claude_peer", "claude-code", &payload);
+    let mailbox = stateroot_core::peers::Mailbox::open(project.path()).unwrap();
+    assert!(mailbox.session_peer("claude", &session).unwrap().is_none());
+
+    // Cursor metadata inside a Claude tool result is content, not its emitter.
+    run(
+        "post_tool_use",
+        "claude-code",
+        &json!({
+            "session_id":session, "cwd":project.path(), "hook_event_name":"PostToolUse",
+            "tool_name":"Read", "tool_use_id":"call-1", "tool_response":cursor_id
+        }),
+    );
+    let records = segment_records(project.path());
+    assert_eq!(
+        records.iter().filter(|r| r["harness"] == "cursor").count(),
+        2
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["harness"] == "claude-code")
+            .count(),
+        1
+    );
+    assert_eq!(replay_sightings(project.path()), 2);
+}
+
+#[test]
 fn long_utf8_and_structured_payloads_survive_uncapped() {
     let (config_home, user_home) = homes();
     let project = tempfile::tempdir().expect("project");

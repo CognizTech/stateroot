@@ -65,8 +65,10 @@ pub struct Observation {
     pub ts: String,
     /// Canonical hook event name.
     pub event: String,
-    /// Harness id.
+    /// Emitting harness when established by the retained native envelope.
     pub harness: String,
+    /// Original record label when the retained source establishes another emitter.
+    pub recorded_harness: Option<String>,
     /// Captured text body (uncapped for v2 rows).
     pub text: String,
     /// Optional kind hint from the hook.
@@ -1215,6 +1217,7 @@ fn parse_legacy_line(project_dir: &Path, line_no: usize, line: &str) -> Option<O
         ts: str_field(&value, "ts"),
         event: str_field(&value, "event"),
         harness: str_field(&value, "harness"),
+        recorded_harness: None,
         text,
         kind_hint: opt_str(&value, "kind_hint"),
         tool: opt_str(&value, "tool"),
@@ -1228,6 +1231,20 @@ fn parse_legacy_line(project_dir: &Path, line_no: usize, line: &str) -> Option<O
         session_identity: None,
         text_digest: None,
     })
+}
+
+// Correct the read view using only the structured native source already in
+// the record. A quoted hook payload in tool output is not emitter evidence.
+fn observation_harness(recorded: String, payload: Option<&Value>) -> (String, Option<String>) {
+    if matches!(recorded.as_str(), "claude-code" | "claude")
+        && payload
+            .and_then(crate::harness_install::registry::cursor_hook_event)
+            .is_some()
+    {
+        ("cursor".into(), Some(recorded))
+    } else {
+        (recorded, None)
+    }
 }
 
 fn parse_segment_line(project_dir: &Path, line_no: usize, line: &str) -> Option<Observation> {
@@ -1244,6 +1261,10 @@ fn parse_segment_line(project_dir: &Path, line_no: usize, line: &str) -> Option<
     let text = str_field(&value, "text");
     let scope_status = foreign_scope_status(project_dir, &text);
     let capture_id = opt_str(&value, "capture_id");
+    let (harness, recorded_harness) = observation_harness(
+        str_field(&value, "harness"),
+        value.pointer("/source/payload"),
+    );
     Some(Observation {
         id: capture_id
             .clone()
@@ -1251,7 +1272,8 @@ fn parse_segment_line(project_dir: &Path, line_no: usize, line: &str) -> Option<
         line_no,
         ts: str_field(&value, "ts"),
         event: str_field(&value, "event"),
-        harness: str_field(&value, "harness"),
+        harness,
+        recorded_harness,
         text,
         kind_hint: opt_str(&value, "kind_hint"),
         tool: opt_str(&value, "tool"),
@@ -1737,12 +1759,17 @@ pub fn resolve(project_dir: &Path, id: &str) -> ObservationLookup {
 
 fn observation_from_record(project_dir: &Path, record: &ObservationRecord) -> Observation {
     let scope_status = foreign_scope_status(project_dir, &record.text);
+    let (harness, recorded_harness) = observation_harness(
+        record.harness.clone(),
+        record.source.as_ref().map(|source| &source.payload),
+    );
     Observation {
         id: record.capture_id.clone(),
         line_no: 0,
         ts: record.ts.clone(),
         event: record.event.clone(),
-        harness: record.harness.clone(),
+        harness,
+        recorded_harness,
         text: record.text.clone(),
         kind_hint: record.kind_hint.clone(),
         tool: record.tool.clone(),
@@ -3375,6 +3402,59 @@ mod tests {
             std::fs::read_dir(&segments).unwrap().count(),
             TRAIL_DIRECTORY_ENTRY_MAX + 1
         );
+    }
+
+    #[test]
+    fn historical_cursor_envelopes_correct_list_show_and_recall_without_rewriting_evidence() {
+        let dir = project();
+        let payload = json!({
+            "hook_event_name": "postToolUse",
+            "cursor_version": "3.32.25",
+            "conversation_id": "s-1",
+            "generation_id": "g-1",
+            "workspace_roots": [dir.path()]
+        });
+        let mut req = request("historical tool use");
+        req.source = Some(payload.clone());
+        let native = capture(dir.path(), req.clone()).unwrap();
+        req.harness = "claude-code".into();
+        let compat = capture(dir.path(), req.clone()).unwrap();
+        req.source = Some(json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "s-1",
+            "tool_response": payload
+        }));
+        let claude = capture(dir.path(), req).unwrap();
+        let bytes = std::fs::read(&compat.segment).unwrap();
+        let list = |harness: &str| {
+            filter_spool(
+                dir.path(),
+                &ObservationFilter {
+                    harness: Some(harness.into()),
+                    ..Default::default()
+                },
+            )
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+        };
+        let cursor = list("cursor");
+        assert_eq!(cursor.len(), 2);
+        assert!(cursor.contains(&native.record.capture_id));
+        assert!(cursor.contains(&compat.record.capture_id));
+        assert_eq!(list("claude-code"), [claude.record.capture_id]);
+        let shown = get_observation(dir.path(), &compat.record.capture_id).unwrap();
+        assert_eq!(shown.harness, "cursor");
+        assert_eq!(shown.recorded_harness.as_deref(), Some("claude-code"));
+        let hits = fresh_evidence(dir.path(), "historical tool use", 10);
+        assert!(hits
+            .iter()
+            .any(|row| row.id == shown.id && row.harness == "cursor"));
+        assert_eq!(
+            archive_lookup(dir.path(), &shown.id).unwrap().harness,
+            "claude-code"
+        );
+        assert_eq!(std::fs::read(compat.segment).unwrap(), bytes);
     }
 
     #[test]

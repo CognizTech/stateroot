@@ -243,6 +243,7 @@ stateroot peer list
 stateroot peer ask "$recipient" 'What should the API return for an empty result?' --as "$self"
 stateroot peer notify fork:backend 'The binding changed; use the updated contract.' --mode steer --as "$self"
 stateroot peer inbox --as "$self"
+stateroot peer inbox --session "$native_session" --actor cursor
 stateroot peer reply "$thread" 'Return an empty array.' --as "$self"
 stateroot peer show "$thread" --json
 ```
@@ -257,6 +258,13 @@ For asks and notices, `fork:<name>`, `plan:<open-plan-id>`, or
 require an exact address. A retry with the same selector and request ID stays
 bound to the original recipient. A one-way `peer notify` carries no request for a reply.
 
+If you have an exchange ID, `peer show` reads that exchange from any checkout
+of its project. Without an ID, `peer inbox --session` checks the exact harness
+and native conversation across the project's forks in one call. It identifies
+the checkout for each result. Reply or acknowledge from that checkout with the
+receiving address. An empty inbox prints a message in text mode or `[]` with
+`--json`. Reading the inbox leaves presentation receipts untouched.
+
 The managed Command Code terminal mod, Pi extension, and DeepSeek Harness
 integration can wake an idle, already-open session after normal setup.
 Ordinary messages request a follow-up. Use `--mode steer` on an ask, reply,
@@ -266,8 +274,8 @@ Cursor can present messages after a tool call. Codex and Claude Code can also us
 their post-tool context hooks. Other sessions can use a supported model-facing
 prompt hook or read their inbox explicitly. Notices show the source harness,
 fork and available root and plan. Open long messages in full with `peer show`.
-For an idle Cursor Desktop chat, prompt the addressed conversation to check
-its StateRoot inbox. Claude Code supports unattended wake through its managed
+For an idle Cursor Desktop chat, give the addressed conversation the exchange
+ID and receiving fork in a single prompt. Claude Code supports unattended wake through its managed
 `FileChanged` and `asyncRewake` hooks. The receiver submits peer mail as a
 native task notification. StateRoot records presentation after finding the
 matching notification in the exact session's native transcript. Match the
@@ -1338,6 +1346,14 @@ The CLI preserves the exact prior owner bytes and the reason in local recovery
 evidence before releasing the marker. Read that receipt with
 `stateroot handoff inspect --worker-recovery <sha256>`. Live native ownership or a changed
 digest refuses the operation. Ordinary proven crash recovery is automatic.
+
+For errors naming `handoff-write.lock`, run `stateroot handoff inspect --write-lock`
+in the affected checkout. New writers publish the complete owner record atomically.
+If inspection finds a malformed record left by an older writer, stop handoff writers
+in every runtime sharing the checkout. Then run
+`stateroot handoff repair --write-lock <fingerprint> --writers-stopped` with
+the fingerprint from inspection. The command prints the archive path for the
+original bytes. Retry each affected parked job with `stateroot handoff recover --job <full-id>`.
 
 A conflicting native transcript is retained for attention before it can
 produce a snapshot or handoff. The check uses native path, session identity

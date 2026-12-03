@@ -312,13 +312,22 @@ impl Mailbox {
     }
 
     pub fn registrations(&self) -> io::Result<Vec<io::Result<Peer>>> {
+        self.registrations_up_to(usize::MAX).map(|(peers, _)| peers)
+    }
+
+    /// Read at most `limit` project-local registry entries. The flag reports
+    /// that more entries remain, including when the bound fell on a non-peer.
+    pub fn registrations_up_to(&self, limit: usize) -> io::Result<(Vec<io::Result<Peer>>, bool)> {
         let dirs = match fs::read_dir(&self.directory) {
             Ok(dirs) => dirs,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
             Err(e) => return Err(e),
         };
         let mut peers = Vec::new();
-        for dir in dirs {
+        for (index, dir) in dirs.enumerate() {
+            if index == limit {
+                return Ok((peers, true));
+            }
             let name = match dir {
                 Ok(dir) => dir.file_name(),
                 Err(err) => {
@@ -332,7 +341,7 @@ impl Mailbox {
                 }
             }
         }
-        Ok(peers)
+        Ok((peers, false))
     }
 
     pub fn peers(&self) -> io::Result<Vec<Peer>> {
@@ -350,12 +359,23 @@ impl Mailbox {
         let peer = self
             .registration(address)?
             .ok_or_else(|| io::Error::other("unknown peer in this project"))?;
-        if self.fork != peer.fork
-            || actor.is_some_and(|actor| harness_identity::normalize(actor) != peer.harness)
+        if let Some(actor) =
+            actor.filter(|actor| harness_identity::normalize(actor) != peer.harness)
         {
-            return Err(io::Error::other(
-                "the peer belongs to another checkout or harness",
-            ));
+            return Err(io::Error::other(format!(
+                "Peer {address} belongs to {}, but the caller is {actor}. Use your own {actor} session identity.",
+                peer.harness
+            )));
+        }
+        if self.fork != peer.fork {
+            let checkout = self.checkout(&peer).map_or_else(
+                |_| "the receiving worktree is unavailable".into(),
+                |path| format!("use working directory {}", path.display()),
+            );
+            return Err(io::Error::other(format!(
+                "Peer {address} belongs to {} on {}, but this checkout is {}. For this address, {checkout}.",
+                peer.harness, peer.fork.as_deref().unwrap_or("trunk"), self.fork.as_deref().unwrap_or("trunk")
+            )));
         }
         Ok(peer)
     }
@@ -442,7 +462,7 @@ impl Mailbox {
             .ok_or_else(|| io::Error::other("wake binding has no matching peer"))
     }
 
-    fn checkout(&self, peer: &Peer) -> io::Result<PathBuf> {
+    pub fn checkout(&self, peer: &Peer) -> io::Result<PathBuf> {
         let owner = roots::retained_storage_owner(&self.project).map_err(io::Error::other)?;
         match &peer.fork {
             Some(fork) => roots::registered_worktree_path(&owner, fork)

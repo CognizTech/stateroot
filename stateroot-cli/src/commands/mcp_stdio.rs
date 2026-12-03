@@ -786,7 +786,7 @@ fn observations_list(ctx: &Ctx, args: &Value) -> String {
     let payload: Vec<Value> = rows
         .iter()
         .map(|row| {
-            json!({
+            let mut item = json!({
                 "id": row.id,
                 "ts": row.ts,
                 "event": row.event,
@@ -795,7 +795,11 @@ fn observations_list(ctx: &Ctx, args: &Value) -> String {
                 "tool": row.tool,
                 "excerpt": row.excerpt,
                 "scope_status": row.scope_status,
-            })
+            });
+            if let Some(recorded) = &row.recorded_harness {
+                item["recorded_harness"] = json!(recorded);
+            }
+            item
         })
         .collect();
     json!({"observations": payload, "read_only": true}).to_string()

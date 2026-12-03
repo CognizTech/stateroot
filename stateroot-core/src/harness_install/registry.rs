@@ -1129,6 +1129,18 @@ pub fn quirk_detected(home: &Path, quirk: &HarnessQuirk) -> bool {
     super::paths::quirk_detected(home, quirk)
 }
 
+/// Cursor can also invoke commands imported from Claude settings. Identify
+/// the emitter from its native envelope before interpreting that command.
+pub fn cursor_hook_event(payload: &serde_json::Value) -> Option<&str> {
+    let version = payload.get("cursor_version")?.as_str()?.trim();
+    let event = payload.get("hook_event_name")?.as_str()?.trim();
+    let conversation = payload
+        .get("conversation_id")
+        .is_some_and(|v| v.is_string());
+    let workspace = payload.get("workspace_roots").is_some_and(|v| v.is_array());
+    (!version.is_empty() && !event.is_empty() && (conversation || workspace)).then_some(event)
+}
+
 /// Normalize a harness-native event name to the canonical vocabulary.
 /// Returns `None` for unknown events (callers treat them as no-ops).
 pub fn normalize_event(quirk: &HarnessQuirk, event: &str) -> Option<&'static str> {

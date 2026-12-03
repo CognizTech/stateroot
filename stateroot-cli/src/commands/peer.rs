@@ -490,10 +490,76 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                 format!("Recorded {kind} {} for {}{wake}", msg.thread, msg.to),
             )
         }
-        PeerAction::Inbox { limit } => {
-            let messages = mail.inbox(&own()?, limit.unwrap_or(usize::MAX))?;
-            let notices = messages.iter().map(notice).collect::<Vec<_>>();
-            let items=messages.iter().zip(&notices).map(|(m,n)| json!({"thread":m.thread,"kind":m.kind,"from":m.from.address,"to":m.to,"notice":n,"mode":m.mode,"one_way":m.one_way})).collect::<Vec<_>>();
+        PeerAction::Inbox { session, limit } => {
+            let across_forks = session.is_some();
+            let (peers, scope) = if let Some(session) = &session {
+                let harness = actor.context("supply the session's harness with --actor")?;
+                ensure!(
+                    !session.trim().is_empty() && session != "unknown",
+                    "supply an exact native session ID"
+                );
+                let peers = mail
+                    .peers()?
+                    .into_iter()
+                    .filter(|p| p.harness == harness && p.session == *session)
+                    .collect();
+                (
+                    peers,
+                    format!("{harness} session {session} across this project and its forks"),
+                )
+            } else {
+                let peer = own()?;
+                let scope = format!("{} (session {})", location(&peer), peer.session);
+                (vec![peer], scope)
+            };
+            let limit = limit.unwrap_or(usize::MAX);
+            if limit == 0 {
+                return print(json!([]), "No messages requested (--limit 0).".into());
+            }
+            let mut messages = Vec::new();
+            for peer in &peers {
+                let pending = mail.inbox(peer, limit)?;
+                if pending.is_empty() {
+                    continue;
+                }
+                let checkout = if across_forks {
+                    mail.checkout(peer).ok()
+                } else {
+                    None
+                };
+                messages.extend(pending.into_iter().map(|m| (peer, checkout.clone(), m)));
+            }
+            if peers.len() > 1 {
+                messages.sort_by_cached_key(|(_, _, m)| {
+                    chrono::DateTime::parse_from_rfc3339(&m.sent_at).ok()
+                });
+                messages.truncate(limit);
+            }
+            if messages.is_empty() {
+                return print(json!([]), format!("No pending messages for {scope}."));
+            }
+            let mut items = Vec::new();
+            let mut notices = Vec::new();
+            for (peer, checkout, m) in messages {
+                let notice = notice(&m);
+                let mut item = json!({"thread":m.thread,"kind":m.kind,"from":m.from.address,"to":m.to,"notice":notice,"mode":m.mode,"one_way":m.one_way});
+                if across_forks {
+                    item["fork"] = json!(peer.fork);
+                    item["checkout"] = json!(checkout);
+                    let directory = checkout.map_or_else(
+                        || "checkout unavailable".into(),
+                        |p| p.display().to_string(),
+                    );
+                    notices.push(format!(
+                        "For {} ({}) in {directory}\n{notice}",
+                        location(peer),
+                        peer.address
+                    ));
+                } else {
+                    notices.push(notice);
+                }
+                items.push(item);
+            }
             print(json!(items), notices.join("\n\n"))
         }
         PeerAction::Ack { thread } => {

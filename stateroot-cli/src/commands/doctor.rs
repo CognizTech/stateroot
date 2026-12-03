@@ -67,6 +67,11 @@ pub async fn run(ctx: &Ctx, json_out: bool) -> anyhow::Result<i32> {
     if local_store::is_stateroot_dir(&ctx.cwd) {
         let root = local_store::root(&ctx.cwd);
         let manifest = root.join(local_store::MANIFEST_PATH).is_file();
+        if manifest && ctx.cwd.join(".git").exists() {
+            if let Some(warning) = peer_identity_check(&ctx.cwd) {
+                checks.push(warning);
+            }
+        }
         checks.push(Check {
             label: "project manifest".into(),
             ok: manifest,
@@ -491,6 +496,59 @@ pub async fn run(ctx: &Ctx, json_out: bool) -> anyhow::Result<i32> {
         println!("doctor: all local checks pass");
         Ok(0)
     }
+}
+
+fn peer_identity_check(project: &Path) -> Option<Check> {
+    use stateroot_core::peers::Mailbox;
+    use std::collections::BTreeMap;
+
+    const LIMIT: usize = 512;
+    let mut details = Vec::new();
+    match Mailbox::open(project).and_then(|mail| mail.registrations_up_to(LIMIT)) {
+        Ok((entries, capped)) => {
+            let mut sessions = BTreeMap::new();
+            let mut unreadable = 0;
+            for entry in entries {
+                let Ok(peer) = entry else {
+                    unreadable += 1;
+                    continue;
+                };
+                if matches!(peer.harness.as_str(), "cursor" | "claude") {
+                    *sessions.entry((peer.fork, peer.session)).or_insert(0) += 1;
+                }
+            }
+            // Each validated registration is unique by harness, fork and ID.
+            let mut overlaps = sessions.into_iter().filter(|(_, count)| *count > 1);
+            for ((fork, session), _) in overlaps.by_ref().take(4) {
+                let fork = fork.as_deref().unwrap_or("trunk");
+                let session = super::truncate(&session, 96);
+                details.push(format!(
+                    "Claude and Cursor registrations share native session ID {session} on {fork}"
+                ));
+            }
+            let remaining = overlaps.count();
+            if remaining > 0 {
+                details.push(format!("{remaining} more shared session IDs"));
+            }
+            if unreadable > 0 {
+                details.push(format!("{unreadable} unreadable peer registration(s)"));
+            }
+            if capped {
+                details.push(format!("partial scan at {LIMIT} registry entries"));
+            }
+        }
+        Err(err) => details.push(format!("could not inspect the peer registry: {err}")),
+    }
+    (!details.is_empty()).then(|| Check {
+        label: "peer session attribution".into(),
+        ok: false,
+        detail: format!(
+            "{}. Inspect addresses with `stateroot peer list`.",
+            details.join(" · ")
+        ),
+        hard: false,
+        repair: None,
+    })
 }
 
 /// Compact and read-only. This reports direct retained objects and metadata,
@@ -1188,6 +1246,33 @@ fn continuity_chain_checks(home: &Path, project_dir: &Path) -> Vec<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_attribution_warns_only_for_the_same_session_and_checkout() {
+        use stateroot_core::{peers::Mailbox, roots};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let trunk = tmp.path().join("trunk");
+        let fork = tmp.path().join("fork");
+        local_store::init_skeleton(&trunk, "peer-diagnostic", "fixture", "owner").unwrap();
+        let (base, _) = roots::create_root(&trunk, "cli", "base", None).unwrap();
+        roots::fork_root(&trunk, &base.id, Some("sibling"), "cli").unwrap();
+        roots::fork_materialize(&trunk, "sibling", &fork, None).unwrap();
+        let trunk_mail = Mailbox::open(&trunk).unwrap();
+        let fork_mail = Mailbox::open(&fork).unwrap();
+        let id = "shared-native-session";
+        trunk_mail.join("claude-code", id).unwrap();
+        let cursor = fork_mail.join("cursor", id).unwrap();
+        assert!(peer_identity_check(&trunk).is_none());
+
+        let claude = fork_mail.join("claude-code", id).unwrap();
+        let warning = peer_identity_check(&trunk).unwrap();
+        assert!(!warning.ok && !warning.hard);
+        assert!(warning.detail.contains("shared-native-session on sibling"));
+        assert_eq!(fork_mail.own(&claude.address, None).unwrap().session, id);
+        assert_eq!(fork_mail.own(&cursor.address, None).unwrap().session, id);
+        assert!(trunk_mail.registrations_up_to(1).unwrap().1);
+    }
 
     #[test]
     fn authoritative_summary_reports_future_and_legacy_metadata_without_mutation() {

@@ -348,7 +348,7 @@ fn read_payload() -> Value {
 /// /tmp/stateroot-hook-debug.on, because IDE/ACP-spawned hook processes
 /// inherit no shell env — appends every hook payload to
 /// /tmp/stateroot-hook-payloads.jsonl (payload-shape forensics).
-fn debug_dump_payload(event: &str, harness: &str, cwd: &Path, payload: &Value) {
+fn debug_dump_payload(event: &str, harness: &str, emitter: &str, cwd: &Path, payload: &Value) {
     let armed = std::env::var_os("STATEROOT_HOOK_DEBUG").is_some()
         || Path::new("/tmp/stateroot-hook-debug.on").exists();
     if !armed {
@@ -357,6 +357,7 @@ fn debug_dump_payload(event: &str, harness: &str, cwd: &Path, payload: &Value) {
     let line = serde_json::json!({
         "event": event,
         "harness": harness,
+        "emitter": emitter,
         "cwd": cwd.display().to_string(),
         "env": {
             "HOME": std::env::var_os("HOME").is_some(),
@@ -378,17 +379,30 @@ fn debug_dump_payload(event: &str, harness: &str, cwd: &Path, payload: &Value) {
 
 /// Run the hook. Always exits 0 on harness-facing paths.
 pub async fn run(ctx: &Ctx, event: &str, harness: &str) -> anyhow::Result<u8> {
-    let Some(quirk) = quirk_any(harness) else {
+    let Some(configured) = quirk_any(harness) else {
         return Ok(0);
     };
 
     let mut payload = read_payload();
-    if quirk.id == "claude-code" && matches!(event, "claude_peer" | "claude_peer_wait") {
+    let imported_event = (configured.id == "claude-code")
+        .then(|| registry::cursor_hook_event(&payload))
+        .flatten();
+    if configured.id == "claude-code" && matches!(event, "claude_peer" | "claude_peer_wait") {
+        if imported_event.is_some() {
+            return Ok(0);
+        }
         return super::peer_claude::hook(&payload, event == "claude_peer_wait").await;
     }
-    debug_dump_payload(event, harness, &ctx.cwd, &payload);
-
-    let Some(canonical) = normalize_event(quirk, event) else {
+    let quirk = if imported_event.is_some() {
+        quirk_any("cursor").expect("built-in Cursor adapter")
+    } else {
+        configured
+    };
+    debug_dump_payload(event, harness, quirk.id, &ctx.cwd, &payload);
+    let actual_event = imported_event.unwrap_or(event);
+    let Some(canonical) =
+        normalize_event(quirk, actual_event).or_else(|| normalize_event(configured, actual_event))
+    else {
         return Ok(0);
     };
 
@@ -576,7 +590,8 @@ pub async fn run(ctx: &Ctx, event: &str, harness: &str) -> anyhow::Result<u8> {
                 // the checkpoint. Other harnesses are deliberately excluded:
                 // full payload capture on every failure is a volume decision,
                 // not a default.
-                if canonical == "tool_failure" && matches!(quirk.id, "antigravity" | "claude-code")
+                if canonical == "tool_failure"
+                    && matches!(configured.id, "antigravity" | "claude-code")
                 {
                     capture_observation(quirk, canonical, project_dir, &payload)?;
                 }
@@ -971,12 +986,12 @@ fn cursor_peer_followup(quirk: &registry::HarnessQuirk, project_dir: &Path, payl
         let Some((mail, peer)) = super::peer::observed(project_dir, quirk.id, payload)? else {
             return Ok(());
         };
-        if !mail.inbox(&peer, 1)?.is_empty() {
+        if let Some(message) = mail.inbox(&peer, 1)?.first() {
             println!(
                 "{}",
                 json!({ "followup_message": format!(
-                "StateRoot has a peer message for this session. Run stateroot peer inbox --as {} to read it and continue the existing work.",
-                peer.address
+                "StateRoot peer exchange {} for your address {}. Inspect it once with `stateroot peer show {}` in this project. If you already handled it, continue your existing work.",
+                message.thread, peer.address, message.thread
             ) })
             );
         }
@@ -1223,7 +1238,10 @@ impl HookContext {
         let mut block = String::new();
         if ordinary_context {
             if let Some((_, p)) = &peer {
-                block = format!("Your StateRoot peer address is {}.", p.address);
+                block = format!(
+                    "Your StateRoot peer address is {}. Harness {}, native session {}.",
+                    p.address, p.harness, p.session
+                );
             }
         }
         if let Some(text) = &notice {

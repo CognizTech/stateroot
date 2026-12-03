@@ -129,10 +129,8 @@ fn peers_route_one_exchange_across_forks_and_keep_pending_mail_on_eof() {
         .is_empty());
     stop["status"] = json!("completed");
     let followup = parse(&hook(&trunk, "cursor", "stop", stop.clone()));
-    assert!(followup["followup_message"]
-        .as_str()
-        .unwrap()
-        .contains(from));
+    let prompt = followup["followup_message"].as_str().unwrap();
+    assert!(prompt.contains(from) && prompt.contains(&format!("stateroot peer show {thread}")));
     assert_eq!(show()["reply"]["presented"], false);
     stop["loop_count"] = json!(1);
     assert!(hook(&trunk, "cursor", "stop", stop).trim().is_empty());
@@ -143,6 +141,7 @@ fn peers_route_one_exchange_across_forks_and_keep_pending_mail_on_eof() {
         .contains("Use the established default."));
     assert_eq!(show()["status"], "answered");
     assert_eq!(show()["reply"]["presented"], true);
+    assert!(run(&trunk, &["peer", "receive", "--as", from], "").is_empty());
 
     // Old senders still default to follow-up. Normal and urgent offers can
     // be held independently, including while the normal native queue is busy.
@@ -261,6 +260,118 @@ fn peers_route_one_exchange_across_forks_and_keep_pending_mail_on_eof() {
             .as_deref(),
         Some(base.as_str())
     );
+}
+
+#[test]
+fn peer_inbox_finds_only_the_exact_native_session_across_forks() {
+    use serde_json::{json, Value};
+    use stateroot_core::peers::Mailbox;
+
+    let (config, user) = homes();
+    let temp = tempfile::tempdir().unwrap();
+    let trunk = temp.path().join("trunk");
+    let fork = temp.path().join("embed");
+    init_project(config.path(), user.path(), &trunk);
+    let cli = || stateroot(config.path(), user.path(), &trunk);
+    cli().args(["snap", "--reason", "base"]).assert().success();
+    let root = stateroot_core::roots::latest_root(&trunk).unwrap().unwrap();
+    cli()
+        .args(["fork", &root, "--name", "embed", "--worktree"])
+        .arg(&fork)
+        .assert()
+        .success();
+
+    let mail = Mailbox::open(&trunk).unwrap();
+    let fork_mail = Mailbox::open(&fork).unwrap();
+    let cursor = mail.join("cursor", "chat").unwrap();
+    let fork_cursor = fork_mail.join("cursor", "chat").unwrap();
+    let reviewer = mail.join("codex", "reviewer").unwrap();
+    let other_cursor = mail.join("cursor", "other-chat").unwrap();
+    let claude = mail.join("claude", "chat").unwrap();
+    let inbox = |args: &[&str]| {
+        let output = cli().args(["peer", "inbox"]).args(args).assert().success();
+        String::from_utf8(output.get_output().stdout.clone()).unwrap()
+    };
+    let session = |extra: &[&str]| -> Value {
+        let mut args = vec!["--actor", "cursor", "--session", "chat", "--json"];
+        args.extend_from_slice(extra);
+        serde_json::from_str(&inbox(&args)).unwrap()
+    };
+    for recipient in [&other_cursor, &claude] {
+        mail.ask(
+            &reviewer,
+            &recipient.address,
+            "Other chat's question",
+            uuid::Uuid::new_v4(),
+        )
+        .unwrap();
+    }
+    assert_eq!(session(&[]), json!([]));
+    assert!(inbox(&["--session", "chat", "--actor", "cursor"]).starts_with("No pending messages"));
+    assert!(inbox(&["--as", &cursor.address]).starts_with("No pending messages"));
+    assert_eq!(inbox(&["--as", &cursor.address, "--json"]).trim(), "[]");
+    cli()
+        .args(["peer", "inbox", "--session", "chat"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--actor"));
+    cli()
+        .args([
+            "peer",
+            "inbox",
+            "--session",
+            "chat",
+            "--actor",
+            "cursor",
+            "--as",
+            &cursor.address,
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--as"));
+
+    // The reply returns to the original sending checkout. Trunk has a newer question.
+    let review = fork_mail
+        .ask(
+            &fork_cursor,
+            &reviewer.address,
+            "Please review",
+            uuid::Uuid::new_v4(),
+        )
+        .unwrap();
+    let reply = mail
+        .reply(&reviewer, &review.thread, "Review complete")
+        .unwrap();
+    let question = mail
+        .ask(
+            &reviewer,
+            &cursor.address,
+            "Next milestone?",
+            uuid::Uuid::new_v4(),
+        )
+        .unwrap();
+    let pending = session(&[]);
+    assert_eq!(pending.as_array().unwrap().len(), 2);
+    assert_eq!(pending[0]["thread"], reply.thread);
+    assert_eq!(pending[0]["kind"], "reply");
+    assert_eq!(pending[0]["to"], fork_cursor.address);
+    assert_eq!(pending[0]["fork"], "embed");
+    assert_eq!(pending[1]["thread"], question.thread);
+    assert_eq!(pending[1].get("fork"), Some(&Value::Null));
+    assert_eq!(session(&["--limit", "1"]), json!([pending[0]]));
+    assert_eq!(session(&["--limit", "0"]), json!([]));
+    assert!(!mail.delivery(&reply).unwrap().presented);
+    assert!(!mail.delivery(&question).unwrap().presented);
+    for (address, reason) in [
+        (&claude.address, "belongs to claude"),
+        (&fork_cursor.address, "this checkout is trunk"),
+    ] {
+        cli()
+            .args(["peer", "inbox", "--as", address, "--actor", "cursor"])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains(reason));
+    }
 }
 
 #[test]

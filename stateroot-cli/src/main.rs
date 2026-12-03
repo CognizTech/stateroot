@@ -93,7 +93,19 @@ async fn main() -> anyhow::Result<()> {
         .as_deref()
         .map(commands::active_harness::canonical_id)
         .transpose()?;
-    if let Some(actor) = &actor {
+    // A conversation lookup may run from another checkout of the project.
+    // Reading its inbox is not evidence that the target harness is active here.
+    let lookup = matches!(
+        &cli.command,
+        Command::Peer(cli::PeerArgs {
+            action: cli::PeerAction::Inbox {
+                session: Some(_),
+                ..
+            },
+            ..
+        })
+    );
+    if let Some(actor) = actor.as_ref().filter(|_| !lookup) {
         if stateroot_core::local_store::is_stateroot_dir(&ctx.cwd) {
             commands::active_harness::record(&ctx.cwd, actor)?;
         }
@@ -274,12 +286,14 @@ async fn main() -> anyhow::Result<()> {
                 job,
                 summary,
                 worker_recovery,
+                write_lock,
             } => {
                 commands::handoff::inspect(
                     &ctx,
                     job.as_deref(),
                     summary,
                     worker_recovery.as_deref(),
+                    write_lock,
                 )?;
             }
             HandoffAction::Write(args) => {
@@ -318,7 +332,10 @@ async fn main() -> anyhow::Result<()> {
             HandoffAction::Finalize { from } => {
                 commands::handoff::finalize(&ctx, from.as_deref().or(actor.as_deref())).await?
             }
-            HandoffAction::Repair => commands::handoff::repair(&ctx).await?,
+            HandoffAction::Repair {
+                write_lock,
+                writers_stopped,
+            } => commands::handoff::repair(&ctx, write_lock.as_deref(), writers_stopped).await?,
             HandoffAction::RecoverWorker {
                 expected_owner,
                 writers_stopped,

@@ -341,6 +341,14 @@ pub enum PeerAction {
     },
     /// Read pending messages for this session
     Inbox {
+        /// Check the exact native conversation across this project's forks.
+        #[arg(
+            long,
+            requires = "actor",
+            conflicts_with = "address",
+            value_name = "NATIVE_ID"
+        )]
+        session: Option<String>,
         #[arg(long)]
         limit: Option<usize>,
     },
@@ -860,8 +868,7 @@ pub struct HandoffWriteArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum HandoffAction {
-    /// Inspect durable boundary job IDs/status as JSON without retrying,
-    /// changing journal bytes or running providers.
+    /// Inspect boundary jobs or the checkout's handoff write lock as JSON.
     Inspect {
         #[arg(long)]
         job: Option<String>,
@@ -871,6 +878,9 @@ pub enum HandoffAction {
         /// Inspect the archived evidence for an exact worker owner SHA256.
         #[arg(long, conflicts_with = "job")]
         worker_recovery: Option<String>,
+        /// Inspect the handoff write lock and obtain its recovery fingerprint.
+        #[arg(long, conflicts_with_all = ["job", "summary", "worker_recovery"])]
+        write_lock: bool,
     },
     /// Write a new handoff packet (local store).
     Write(Box<HandoffWriteArgs>),
@@ -904,9 +914,15 @@ pub enum HandoffAction {
         #[arg(long)]
         from: Option<String>,
     },
-    /// Recover a malformed current handoff from the newest valid history
-    /// packet, preserving the invalid bytes in local quarantine.
-    Repair,
+    /// Recover the current handoff packet, or archive a malformed write-lock record.
+    Repair {
+        /// Fingerprint from `handoff inspect --write-lock` for this checkout.
+        #[arg(long, value_name = "FINGERPRINT", requires = "writers_stopped")]
+        write_lock: Option<String>,
+        /// Confirm writers in every runtime sharing the checkout have stopped.
+        #[arg(long, requires = "write_lock")]
+        writers_stopped: bool,
+    },
     /// Archive and release an exact unverifiable worker record after all writers are stopped.
     RecoverWorker {
         /// SHA256 from handoff inspect for this checkout.

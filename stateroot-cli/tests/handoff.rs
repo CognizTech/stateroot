@@ -72,6 +72,88 @@ fn meta(id: &str, cwd: &Path, ts: &str) -> Value {
 }
 
 #[test]
+fn malformed_write_lock_can_be_inspected_and_repaired_before_another_handoff() {
+    let (config, home, project) = project();
+    let cli = || stateroot(config.path(), home.path(), project.path());
+    let lock = project
+        .path()
+        .join(".stateroot/local/locks/handoff-write.lock");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::write(&lock, b"").unwrap();
+    let write = || {
+        let mut command = cli();
+        command.args([
+            "handoff",
+            "write",
+            "--from",
+            "codex",
+            "--task",
+            "After lock recovery",
+            "--no-plan",
+        ]);
+        command
+    };
+    write().assert().failure().stderr(predicates::str::contains(
+        "stateroot handoff inspect --write-lock",
+    ));
+
+    let inspect = || {
+        let output = cli()
+            .args(["handoff", "inspect", "--write-lock"])
+            .assert()
+            .success();
+        serde_json::from_slice::<Value>(&output.get_output().stdout).unwrap()
+    };
+    let observed = inspect();
+    let fingerprint = observed["fingerprint"]
+        .as_str()
+        .expect("observed lock fingerprint");
+    assert_eq!(observed["state"], "malformed");
+    cli().args(["handoff", "repair"]).assert().success();
+    cli()
+        .args(["handoff", "repair", "--write-lock", fingerprint])
+        .assert()
+        .failure();
+    cli()
+        .args(["handoff", "repair", "--writers-stopped"])
+        .assert()
+        .failure();
+    cli()
+        .args(["handoff", "inspect", "--write-lock", "--summary"])
+        .assert()
+        .failure();
+    assert!(std::fs::read(&lock).unwrap().is_empty());
+
+    // A different malformed record cannot be archived with the earlier fingerprint.
+    std::fs::write(&lock, b"{broken").unwrap();
+    cli()
+        .args([
+            "handoff",
+            "repair",
+            "--write-lock",
+            fingerprint,
+            "--writers-stopped",
+        ])
+        .assert()
+        .failure();
+    assert_eq!(std::fs::read(&lock).unwrap(), b"{broken");
+    let observed = inspect();
+    cli()
+        .args([
+            "handoff",
+            "repair",
+            "--write-lock",
+            observed["fingerprint"].as_str().unwrap(),
+            "--writers-stopped",
+        ])
+        .assert()
+        .success();
+    assert!(!lock.exists());
+    write().assert().success();
+    assert_eq!(current(project.path())["task"], "After lock recovery");
+}
+
+#[test]
 fn handoff_numbers_are_shared_across_forks_and_routed_delivery() {
     let (config, home, project) = project();
     stateroot(config.path(), home.path(), project.path())

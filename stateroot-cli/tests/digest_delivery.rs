@@ -930,7 +930,11 @@ fn antigravity_identity_change_redelivers_mid_conversation() {
 #[test]
 fn constrained_handoffs_keep_work_inline_and_continue_the_exact_capture() {
     let (config, home) = support::homes();
-    let project = tempfile::tempdir().expect("project");
+    let project = tempfile::Builder::new()
+        .prefix("project with spaces ")
+        .tempdir()
+        .expect("project");
+    let other = tempfile::tempdir().expect("unrelated directory");
     seed_marid(config.path(), home.path());
     init_project(config.path(), home.path(), project.path());
     let cli = || stateroot(config.path(), home.path(), project.path());
@@ -960,7 +964,8 @@ fn constrained_handoffs_keep_work_inline_and_continue_the_exact_capture() {
         .success();
 
     let hook = |harness: &str, event: &str, session: &str| {
-        let mut cmd = cli();
+        // An IDE can run the hook outside the checkout named in its payload.
+        let mut cmd = stateroot(config.path(), home.path(), other.path());
         if harness == "codex" {
             cmd.env("CODEX_HOME", home.path().join(".codex"));
         }
@@ -979,6 +984,18 @@ fn constrained_handoffs_keep_work_inline_and_continue_the_exact_capture() {
             .to_string()
     };
     let claude = context(&hook("claude-code", "SessionStart", "claude-session"));
+    let checkout = |notice: &str| {
+        let (_, tail) = notice.rsplit_once(" with working directory ").unwrap();
+        serde_json::Deserializer::from_str(tail)
+            .into_iter::<std::path::PathBuf>()
+            .next()
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        checkout(&claude).canonicalize().unwrap(),
+        project.path().canonicalize().unwrap()
+    );
     assert!(claude.encode_utf16().count() <= 10_000);
     assert!(claude.contains("Check the merge direction"));
     assert!(contains_marid(&claude));
@@ -1006,6 +1023,10 @@ fn constrained_handoffs_keep_work_inline_and_continue_the_exact_capture() {
     let codex = context(&hook("codex", "SessionStart", "codex-session"));
     assert!(codex.len() <= 2_048);
     assert!(codex.contains("Before acting, read required pages"));
+    write_limit(30);
+    let compact = context(&hook("codex", "SessionStart", "codex-tiny"));
+    assert!(compact.len() <= 120);
+    assert!(compact.starts_with("stateroot resume --continuation "));
     let path = codex_home.join("rollout-test.jsonl");
     std::fs::write(&path, serde_json::json!({"type":"session_meta",
         "payload":{"id":"legacy-session","originator":"codex_exec","cli_version":"0.149.1","cwd":project.path()}}).to_string()).unwrap();
@@ -1057,10 +1078,17 @@ fn constrained_handoffs_keep_work_inline_and_continue_the_exact_capture() {
         ])
         .assert()
         .success();
-    for id in ids {
+    for (id, notice) in ids.into_iter().zip([&claude, &codex]) {
         let mut delivered = String::new();
+        let mut cwd = checkout(notice);
+        let missing = stateroot(config.path(), home.path(), other.path())
+            .args(["resume", "--continuation", id, "--page", "1"])
+            .assert()
+            .failure();
+        let error = String::from_utf8_lossy(&missing.get_output().stderr);
+        assert!(error.contains("stop paging this delivery"), "{error}");
         for page in 1..10 {
-            let output = cli()
+            let output = stateroot(config.path(), home.path(), &cwd)
                 .args(["resume", "--continuation", id, "--page", &page.to_string()])
                 .assert()
                 .success();
@@ -1071,6 +1099,7 @@ fn constrained_handoffs_keep_work_inline_and_continue_the_exact_capture() {
             if !text.contains("Required next page") {
                 break;
             }
+            cwd = checkout(&text);
         }
         assert!(delivered.contains(older_constraint));
         cli()

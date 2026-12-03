@@ -235,6 +235,13 @@ Native OpenClaw trajectory companions are excluded only from canonical
 session enumeration and retained on disk. Do not generalize that format rule
 into suppression of other evidence.
 
+Cursor's third-party import setting can run both native and Claude-configured
+hooks for one tool call. StateRoot uses the top-level Cursor envelope for
+attribution. Matching native tool IDs, event phases, lineage and payload
+digests allow repeat delivery to be recorded as a replay. Historical capture
+IDs remain inspectable. A corrected read includes the originally recorded
+harness when the retained source establishes the emitter.
+
 ## Verification and publication
 
 Run `stateroot plan verify <id> -- <project-check-command> [args...]` on the actual source to retain command evidence. The observation binds eligible source bytes and the plan body; its source-root pointer may predate unsnapped edits, so compare the observed product tree, not just the root pointer. Exit zero is command evidence, not semantic acceptance.

@@ -167,7 +167,7 @@ Include the relevant plan, fork, file, or root and the question or action needed
 Continue independent work while you wait. Bring decisions that require the
 user's judgment to the user.
 
-Use `stateroot peer list` to find the exact session and fork. Use the address from
+When choosing a recipient, use `stateroot peer list` to find its session and fork. Use the address from
 your own hook as `--as <self>`. If a hook supplies no address, `peer join --harness
 <harness> --session <native-session-id>` registers your verified native session ID.
 The list shows recorded registrations. A session may have closed since registration.
@@ -175,7 +175,8 @@ The list shows recorded registrations. A session may have closed since registrat
 - Ask with `stateroot peer ask <peer> '<question>' --as <self>`. Reuse the same `--request-id <uuid>` when retrying an uncertain send.
 - For a result that needs no answer, use `stateroot peer notify <peer> '<update>' --as <self>`. You can address a unique `fork:<name>`, `plan:<open-plan-id>` or `trunk:<harness>` directly. Resolve ambiguous registrations with `peer list`.
 - Normal delivery uses the host’s follow-up queue where supported. Request `--mode steer` when the new information changes work in progress. Inspect the actual mode and the receiving leg’s presentation before claiming the other agent saw the message.
-- Read `stateroot peer inbox --as <self>` and use `stateroot peer show <thread>` for full text and delivery status.
+- When given an exchange ID, read it once with `stateroot peer show <thread>` from any checkout of that project. Check the question or reply addressed to you.
+- When asked to check for messages without an exchange ID, run `stateroot peer inbox --session <your-native-id> --actor <your-harness>` once in the project. It checks this conversation across forks and identifies the receiving checkout. An empty result completes the request. Use `peer inbox --as <self>` for a checkout-specific lookup. If the identity mismatches, report it. Do not switch actors, enumerate peers or page through resume to find mail.
 - Answer questions addressed to you during your normal work with `stateroot peer reply <thread> '<answer>' --as <self>`. Acknowledge a reply with `stateroot peer ack <thread> --as <self>` when reading it manually.
 
 Include the exchange ID when reporting a result the user wants to review. In VS
@@ -206,9 +207,9 @@ messages. After sending a question, reply, or notice to Cursor Desktop, check
 the receiving leg with `stateroot peer show <thread> --json`. If it is still waiting for
 presentation, tell the user the message is queued. Include the exchange ID and
 identify the receiving Cursor conversation and fork. Ask the user to prompt
-that same conversation once with “Check your StateRoot peer inbox and handle
-the waiting message.” The receiving Cursor agent reads the inbox with its
-own peer address. Continue independent work while the message is pending.
+that same conversation once with “Read StateRoot exchange <thread> for <fork>.”
+Substitute the actual exchange ID and fork. Continue independent work while the
+message is pending.
 
 **Claude Code delivery.** A compatible Claude Code session with the managed
 receiver can wake on peer mail while idle. When choosing among registered
@@ -240,6 +241,8 @@ Lineage does not depend on you remembering: `stateroot checkpoint` and the turn-
 5. handoff carries session continuity — it does **not** replace snap/revert/fork lineage
 
 `stateroot doctor` reports the current root, direct-parent availability, metadata compatibility, capture evidence, and restoration limits in an authoritative-state summary separate from setup health. Unknown or future metadata stays visible; incompatible operational mutations refuse without rewriting later history. A package downgrade does not restore an older project state. Historical restoration honors today's `.gitignore` and `.staterootignore` exclusions.
+
+Cursor can run hooks imported from Claude Code settings. `observations list --harness cursor` includes captures identified by their retained Cursor hook envelope. Corrected historical rows show the original label. Doctor flags a native session registered under both harnesses in the same checkout.
 
 Root ignore declarations exclude files, not text copied into tool results. For an explicit known file-tool path whose full result must stay local, use a project-root `.staterootcaptureignore` with gitignore-style patterns. Matching hook payloads retain full evidence under `.stateroot/local/captured-tool-output/`; shared observations keep labeled metadata and a local locator. This does not trace arbitrary shell output, native transcript imports, or text an agent authors into a handoff. `memory recall` indexes a bounded opening and recent window of long sessions; use `observations search` or the original native source for omitted middle history. Unspaced-script query terms (Han/Kana/Hangul) additionally get a bounded substring pass over the derived index — query punctuation is normalized away and the substring stream is rank-fused with the FTS stream, so mixed-language queries keep each stream's own relevance order. Recall scores are retrieval ranking within one result set, not confidence, and the pass is a limited derived-index scan, not an unbounded-completeness guarantee.
 
@@ -288,6 +291,7 @@ without refreshing it. See the protocol reference for tool names and evidence li
 | `stateroot handoff finalize [--from H]` | hook missed / quota exit | observed continuity from verified transcript; no routing |
 | `stateroot handoff list` / `stateroot handoff show` | inspect prior handoffs | read-only; new handoffs share numbering across project worktrees using the updated CLI, with harmless gaps after failed publication. Old writers/disconnected clones can still share numbers; use the exact `handoff show --id <body-sha256>` selector shown by list for duplicates. Numeric lookup refuses ambiguity; current packet is pinned at top |
 | `stateroot handoff repair` | corrupt `current.json` | quarantines corrupt bytes (hash-stamped), restores the newest valid history packet, or says none exists — never fabricates |
+| `stateroot handoff inspect --write-lock` | handoff writes blocked by an owner record | Read the lock state and fingerprint. After stopping writers across the checkout's runtimes, `handoff repair --write-lock <fingerprint> --writers-stopped` archives and releases the exact malformed record. |
 | `stateroot delegate --to H --task "…" [--plan ID] [--worktree PATH] [--key KEY] [--as ADDRESS]` | detached subagent in another harness (async-only) | cli-mode harnesses only; spawn returns immediately; observe via `delegate list` / `status <id>` and the digest. Unknown or degraded evidence is not failure. Stable keys preserve attempt identity; plan delegation can provision an isolated fork. Depth-capped. `--to dsh` runs `dsh --profile headless`, which needs a provider credential DSH can resolve; StateRoot's optional synthesis key is a separate consumer |
 | `stateroot delegate cancel <id>` | explicitly stop a qualified worker | two-phase cancellation preserves partial work and records its result; no automatic task timeout |
 | `stateroot delegate targets --json` / `delegate reassign <id> --to <harness>` | discover runnable harnesses or restart a failed delegation with another harness | targets uses the launcher’s current PATH. Reassignment reuses the delegation record, plan and execution checkout, and retains the earlier attempt |

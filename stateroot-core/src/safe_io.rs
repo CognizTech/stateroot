@@ -13,6 +13,8 @@
 //!   never serialize against each other.
 
 pub mod journal_worker;
+mod owner_recovery;
+pub use owner_recovery::{inspect_resource_owner, recover_malformed_owner};
 
 use std::fs;
 use std::io::Write as _;
@@ -123,6 +125,31 @@ pub fn atomic_replace_json(path: &Path, value: &serde_json::Value) -> std::io::R
     let text = serde_json::to_string_pretty(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     atomic_replace(path, format!("{text}\n").as_bytes())
+}
+
+#[cfg(test)]
+type PublicationProbe = std::cell::Cell<Option<fn(&Path)>>;
+#[cfg(test)]
+thread_local! { static BEFORE_PUBLISH: PublicationProbe = const { std::cell::Cell::new(None) }; }
+
+/// Publish a complete, synced sibling file only if the final name is vacant.
+fn publish_new(path: &Path, bytes: &[u8], temp: &tempfile::Builder<'_, '_>) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = temp.tempfile_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    #[cfg(test)]
+    if let Some(probe) = BEFORE_PUBLISH.with(|slot| slot.take()) {
+        probe(path);
+    }
+    tmp.persist_noclobber(path).map_err(|error| error.error)?;
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 /// A held resource lock; the lock file is removed on drop only while the
@@ -404,6 +431,9 @@ fn mint_lock_token() -> String {
 
 /// Read and parse the owner record of an existing lock file.
 fn read_lock_owner(path: &Path) -> Option<LockOwner> {
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
     let text = fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
 }
@@ -607,73 +637,58 @@ impl ResourceLock {
         // Platform identity initialization may invoke a native registry query;
         // never perform it while serializing resource mutations.
         let owner = LockOwner::current();
+        let body = serde_json::to_vec(&owner).map_err(std::io::Error::other)?;
+        let temp = tempfile::Builder::new();
+        #[cfg(unix)]
+        let temp = {
+            use std::os::unix::fs::PermissionsExt;
+            let mut temp = temp;
+            // Match create_new's original mode, subject to the process umask.
+            temp.permissions(fs::Permissions::from_mode(0o666));
+            temp
+        };
         for attempt in 0..tries.max(1) {
             let Some(guard) = MutationGuard::acquire(&path, false)? else {
                 std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
                 continue;
             };
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    // Checked owner persistence: the record must be complete
-                    // on disk before the lock is considered held — a crash
-                    // mid-write leaves a file no one can reclaim, so a failed
-                    // owner write removes the lock and propagates.
-                    let body = serde_json::to_string(&owner).map_err(std::io::Error::other)?;
-                    let written = file
-                        .write_all(body.as_bytes())
-                        .and_then(|()| file.sync_all());
-                    if let Err(err) = written {
-                        drop(file);
-                        let _ = fs::remove_file(&path);
-                        return Err(LockError::Io(err));
-                    }
-                    return Ok(Self {
-                        path,
-                        token: owner.token,
-                        _lifetime_guard: None,
-                    });
-                }
-                Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
-                    return Err(LockError::Io(error))
-                }
-                Err(_) => {
-                    if attempt % 8 == 0 {
-                        // Periodic stale-owner check (cheap: one read+probe).
-                        if let Some(owner) = read_lock_owner(&path) {
-                            last_owner = Some(owner.clone());
-                            // A birth probe is only safe inside OUR pid
-                            // namespace. A proven previous boot of this same
-                            // native host needs no foreign PID probe. Other
-                            // foreign-namespace pids (a native
-                            // Windows writer seen from WSL, or vice versa)
-                            // cannot be probed here, and a legacy record
-                            // without a namespace is ambiguous. Both are
-                            // treated as held and diagnosed on timeout —
-                            // never silently reclaimed on a cross-runtime
-                            // pid assumption.
-                            if owner.provably_stale() {
-                                // Stale owner: the process is gone — reclaim,
-                                // but only the exact record we read (a fresh
-                                // owner appearing between the probe and the
-                                // removal is serialized by the kernel guard).
-                                let still_same = read_lock_owner(&path)
-                                    .map(|current| current == owner)
-                                    .unwrap_or(false);
-                                if still_same {
-                                    let _ = fs::remove_file(&path);
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    drop(guard);
-                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+            let exists = match fs::symlink_metadata(&path) {
+                Ok(_) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => return Err(err.into()),
+            };
+            let reclaim = if exists && attempt % 8 == 0 {
+                last_owner = read_lock_owner(&path);
+                last_owner.as_ref().is_some_and(|prior| {
+                    prior.provably_stale() && read_lock_owner(&path).as_ref() == Some(prior)
+                })
+            } else {
+                false
+            };
+            if reclaim {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
                 }
             }
+            if !exists || reclaim {
+                match publish_new(&path, &body, &temp) {
+                    Ok(()) => {
+                        return Ok(Self {
+                            path,
+                            token: owner.token,
+                            _lifetime_guard: None,
+                        })
+                    }
+                    // A competing writer may use an older binary or a different
+                    // runtime's kernel guard. Exclusive publication decides ownership.
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            drop(guard);
+            std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
         }
         let (owner_pid, owner) = match last_owner {
             Some(owner) => {
@@ -1031,6 +1046,28 @@ mod tests {
     }
 
     #[test]
+    fn staged_lock_is_invisible_and_cannot_replace_a_competing_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.lock");
+        const OTHER: &[u8] = br#"{"pid":23,"namespace":"foreign","token":"competitor"}"#;
+        BEFORE_PUBLISH.with(|slot| {
+            slot.set(Some(|path| {
+                assert!(!path.try_exists().unwrap());
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .unwrap()
+                    .write_all(OTHER)
+                    .unwrap();
+            }))
+        });
+        let err = ResourceLock::acquire_with_budget(&path, 1, 0).unwrap_err();
+        assert!(matches!(err, LockError::Timeout { .. }));
+        assert_eq!(fs::read(path).unwrap(), OTHER);
+    }
+
+    #[test]
     fn kernel_mutation_guard_is_exclusive_without_releasing_resource_ownership() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("resource.lock");
@@ -1059,7 +1096,7 @@ mod tests {
             serde_json::json!({"pid": 4_000_000, "namespace": host_namespace().unwrap_or("unavailable")}).to_string(),
         )
         .expect("plant");
-        let lock = ResourceLock::acquire_with_budget(&path, 4, 5).expect("stale reclaimed");
+        let lock = ResourceLock::acquire_with_budget(&path, 1, 0).expect("stale reclaimed");
         drop(lock);
         let again = ResourceLock::acquire(&path).expect("reacquire after drop");
         drop(again);
@@ -1259,6 +1296,26 @@ mod tests {
             }
             other => panic!("expected timeout, got {other}"),
         }
+    }
+
+    #[test]
+    fn malformed_repair_respects_mutation_guard_and_preserves_owner_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("handoff-write.lock");
+        assert_eq!(inspect_resource_owner(&path).unwrap()["state"], "available");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        fs::write(&path, b"{partial").unwrap();
+        let inspected = inspect_resource_owner(&path).unwrap();
+        let expected = inspected["fingerprint"].as_str().unwrap();
+        let guard = ResourceMutationGuard::acquire(&path).unwrap().unwrap();
+        assert_eq!(inspect_resource_owner(&path).unwrap()["state"], "busy");
+        assert!(recover_malformed_owner(&path, expected).is_err());
+        drop(guard);
+        let archive = recover_malformed_owner(&path, expected).unwrap();
+        assert_eq!(fs::read(archive).unwrap(), b"{partial");
+        let owner = ResourceLock::acquire(&path).unwrap();
+        assert!(recover_malformed_owner(&path, expected).is_err());
+        assert_eq!(read_lock_owner(&path).unwrap().token, owner.token);
     }
 
     #[test]

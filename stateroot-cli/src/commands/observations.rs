@@ -190,6 +190,9 @@ fn print_row(row: &stateroot_core::observations::Observation) {
         "{}  {}  {}  {}{}{}",
         row.id, row.ts, row.harness, row.event, scope, status
     );
+    if let Some(recorded) = &row.recorded_harness {
+        println!("  recorded harness: {recorded} (emitter identified from native hook payload)");
+    }
     if let Some(kind) = row.kind_hint.as_deref() {
         println!("  kind: {kind}");
     }
