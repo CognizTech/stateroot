@@ -753,6 +753,9 @@ pub struct DelegateArgs {
     /// delegation or resubmits a lost one — never a blind double-spawn.
     #[arg(long)]
     pub key: Option<String>,
+    /// Exact calling peer address, for sessions without a tool-result hook.
+    #[arg(long = "as", global = true, value_name = "ADDRESS")]
+    pub parent: Option<String>,
     /// Hidden: run the delegation to completion (internal worker mode).
     #[arg(long = "_worker", hide = true)]
     pub _worker: bool,

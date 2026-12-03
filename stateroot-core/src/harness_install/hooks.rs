@@ -83,6 +83,38 @@ fn nested_entries(quirk: &HarnessQuirk) -> Map<String, Value> {
             }]),
         );
     }
+    if quirk.id == "claude-code" {
+        let command = command_for(quirk, "claude_peer");
+        for event in [
+            "SessionStart",
+            "SessionEnd",
+            "Stop",
+            "FileChanged",
+            "ConfigChange",
+            "CwdChanged",
+        ] {
+            let hook = if matches!(event, "SessionStart" | "SessionEnd" | "CwdChanged") {
+                json!({"type":"command", "command":command})
+            } else {
+                // Claude owns this background process and a code-2 result
+                // queues a native system reminder in the same conversation.
+                json!({"type":"command", "command":command, "asyncRewake":true, "timeout":604800})
+            };
+            if let Some(group) = out.get_mut(event) {
+                group[0]["hooks"]
+                    .as_array_mut()
+                    .expect("nested hooks")
+                    .push(hook);
+            } else {
+                // No matcher: FileChanged must accept the session-specific
+                // absolute watchPaths returned by the SessionStart handler.
+                out.insert(event.into(), json!([{"hooks":[hook]}]));
+            }
+        }
+        out["CwdChanged"][0]["hooks"].as_array_mut().unwrap().push(json!({
+            "type":"command", "command":command_for(quirk,"claude_peer_wait"), "asyncRewake":true, "timeout":604800
+        }));
+    }
     out
 }
 
@@ -1142,6 +1174,16 @@ const plugin = {
         );
         const params = event?.params ?? event?.toolInput;
         if (params !== undefined) payload.params = clip(params);
+        const result = event?.result;
+        const content = Array.isArray(result?.content) ? result.content : [];
+        const receipts = [result, result?.stdout, result?.output, ...content.map((part: any) => part?.text)]
+          .filter((text: unknown): text is string => typeof text === "string")
+          .flatMap((text: string) => text.split("\n"))
+          .filter((line: string) => {
+            const text = line.trimStart();
+            return text.startsWith("StateRoot delegation receipt: ") || text.startsWith('"launch_receipt":');
+          });
+        if (receipts.length) payload.tool_response = receipts;
         fire(api, kind, payload);
       },
       { timeoutMs: 30000 },
@@ -2400,7 +2442,15 @@ mod tests {
             );
             assert_eq!(entries[0]["matcher"], "", "{native}: nested matcher shape");
         }
-        assert_eq!(hooks.len(), q.event_map.len(), "no unexpected hook keys");
+        assert_eq!(hooks.len(), q.event_map.len() + 3);
+        for event in ["Stop", "FileChanged", "ConfigChange"] {
+            let handler = hooks[event][0]["hooks"].as_array().unwrap().last().unwrap();
+            assert_eq!(handler["asyncRewake"], true);
+            assert!(handler["command"]
+                .as_str()
+                .unwrap()
+                .contains("hook claude_peer "));
+        }
         // Reinstall is byte-identical (idempotent).
         install_hooks(home.path(), q).expect("second install");
         let after: serde_json::Value =

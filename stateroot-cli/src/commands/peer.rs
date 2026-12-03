@@ -6,6 +6,20 @@ use stateroot_core::peers::{DeliveryMode, Kind, Mailbox, Message, Peer};
 use std::io::{BufRead, Write};
 use std::path::Path;
 
+const WAKE_NOT_CONFIRMED: &str = "Queued for the receiving session. No native wake was confirmed.";
+
+fn hook_delivery_detail(harness: &str) -> Option<&'static str> {
+    match harness {
+        "cursor" => Some(
+            "Queued for the addressed Cursor Desktop chat. It can receive at a completed turn or on its next prompt.",
+        ),
+        "claude" => Some(
+            "Queued for the addressed Claude Code chat. Check the native delivery receipt or the receiving session's next hook.",
+        ),
+        _ => None,
+    }
+}
+
 /// Digest scheduling can fall back to a message ID or a minted cwd-based
 /// identity. Those values cannot distinguish independently open conversations.
 pub(super) fn observed(
@@ -13,6 +27,15 @@ pub(super) fn observed(
     harness: &str,
     payload: &Value,
 ) -> Result<Option<(Mailbox, Peer)>> {
+    let Some(id) = observed_session(harness, payload) else {
+        return Ok(None);
+    };
+    let mail = Mailbox::open(project)?;
+    let peer = mail.join(harness, id)?;
+    Ok(Some((mail, peer)))
+}
+
+pub(super) fn observed_session<'a>(harness: &str, payload: &'a Value) -> Option<&'a str> {
     // Native child callbacks can carry their parent's session ID.
     if payload["parent_session_id"]
         .as_str()
@@ -22,7 +45,7 @@ pub(super) fn observed(
                 .as_str()
                 .is_some_and(|id| !id.is_empty()))
     {
-        return Ok(None);
+        return None;
     }
     let id = match harness {
         "openclaw" | "opencode" => payload["native_session_id"].as_str(),
@@ -37,15 +60,8 @@ pub(super) fn observed(
         .find_map(|key| payload[key].as_str().filter(|id| !id.trim().is_empty()))
         .or_else(|| payload.pointer("/session/id").and_then(Value::as_str)),
     };
-    let Some(id) = id
-        .map(str::trim)
+    id.map(str::trim)
         .filter(|id| !id.is_empty() && *id != "unknown" && !id.starts_with("anon-"))
-    else {
-        return Ok(None);
-    };
-    let mail = Mailbox::open(project)?;
-    let peer = mail.join(harness, id)?;
-    Ok(Some((mail, peer)))
 }
 
 fn location(peer: &Peer) -> String {
@@ -162,11 +178,14 @@ pub(super) fn notice(message: &Message) -> String {
 }
 
 pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'static str>> {
-    if !matches!(
-        mail.resolve_recipient(&msg.to)?.harness.as_str(),
-        "codex" | "kimi"
-    ) {
-        return Ok(None);
+    let recipient = mail.resolve_recipient(&msg.to)?;
+    if recipient.harness == "claude" {
+        return Ok(
+            super::peer_claude::signal(mail, msg)?.or_else(|| hook_delivery_detail("claude"))
+        );
+    }
+    if !matches!(recipient.harness.as_str(), "codex" | "kimi") {
+        return Ok(hook_delivery_detail(&recipient.harness));
     }
     let Some(_guard) = mail.try_dispatch(msg)? else {
         return Ok(Some(
@@ -183,7 +202,7 @@ pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'stati
 async fn wake_receipt(mail: &Mailbox, msg: &Message) -> String {
     let report = match wake(mail, msg).await {
         Ok(Some(receipt)) => format!("\n{receipt}"),
-        Ok(None) => "\nQueued for the receiving session. No native wake was confirmed.".into(),
+        Ok(None) => format!("\n{WAKE_NOT_CONFIRMED}"),
         Err(error) => format!("\nPeer message retained in its inbox. Wake unavailable: {error:#}"),
     };
     if let Ok(leg) = mail.delivery(msg) {
@@ -227,7 +246,7 @@ async fn recover(project: &Path) -> Result<()> {
         else {
             continue;
         };
-        if !matches!(peer.harness.as_str(), "codex" | "kimi") {
+        if !matches!(peer.harness.as_str(), "codex" | "kimi" | "claude") {
             continue;
         }
         let Ok(messages) = mail.inbox(&peer, usize::MAX).inspect_err(|err| {
@@ -240,12 +259,18 @@ async fn recover(project: &Path) -> Result<()> {
                 continue;
             };
             if delivery.state == "queued"
-                || (peer.harness == "kimi" && delivery.state == "uncertain")
+                || (matches!(peer.harness.as_str(), "kimi" | "claude")
+                    && delivery.state == "uncertain")
             {
                 // One outstanding admission attempt per recipient per sweep.
                 // Offline routes retain their mail for the next sweep.
                 wake_receipt(&mail, &pending).await;
-                break;
+                // Claude only reads back an already-issued notification in
+                // this state. An older unconfirmed receipt must not starve
+                // the next queued message for this conversation.
+                if peer.harness != "claude" || delivery.state != "uncertain" {
+                    break;
+                }
             }
         }
     }
@@ -479,7 +504,11 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
             )
         }
         PeerAction::Show { thread } => {
-            let exchange = mail.thread(&thread)?;
+            let mut exchange = mail.thread(&thread)?;
+            describe_hook_delivery(&mail, &mut exchange.question);
+            if let Some(reply) = &mut exchange.reply {
+                describe_hook_delivery(&mail, reply);
+            }
             let status = if exchange.reply.is_some() {
                 "answered"
             } else if exchange.question.presented {
@@ -507,6 +536,21 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                 json!({"status":status,"question":exchange.question,"reply":exchange.reply}),
                 body,
             )
+        }
+    }
+}
+
+fn describe_hook_delivery(mail: &Mailbox, delivery: &mut stateroot_core::peers::Delivery) {
+    if delivery.state == "queued"
+        && matches!(
+            delivery.wake_detail.as_deref(),
+            None | Some(WAKE_NOT_CONFIRMED)
+        )
+    {
+        if let Ok(peer) = mail.resolve_recipient(&delivery.message.to) {
+            if let Some(detail) = hook_delivery_detail(&peer.harness) {
+                delivery.wake_detail = Some(detail.into());
+            }
         }
     }
 }

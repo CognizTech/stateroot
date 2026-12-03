@@ -742,7 +742,7 @@ impl Mailbox {
     /// Internal one-way notice, attributed to StateRoot. This source does
     /// not register an address that can be selected as an agent recipient.
     pub fn delegation_notice(&self, to: &str, text: &str, request_id: Uuid) -> io::Result<Message> {
-        self.own(to, Some("codex"))?;
+        self.own(to, None)?;
         let sender = Peer {
             address: self.address("stateroot", "delegation", self.fork.as_deref()),
             harness: "stateroot".into(),

@@ -42,6 +42,7 @@ pub mod memory;
 pub mod obligation;
 pub mod observations;
 pub mod peer;
+pub(super) mod peer_claude;
 #[cfg(unix)]
 pub mod peer_codex;
 mod peer_kimi_web;

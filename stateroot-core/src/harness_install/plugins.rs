@@ -155,6 +155,7 @@ const OPENCODE_BODY: &str = r#"export const StaterootHooks = async ({ directory 
   "tool.execute.after": async (input: any, output: any) => {
     hook("post_tool_use", {
       cwd: directory,
+      native_session_id: input?.sessionID ?? input?.session_id,
       tool: input?.tool,
       callID: input?.callID,
       args: input?.args,

@@ -150,6 +150,13 @@ Retirement retains the evidence and carries no completion claim.
 
 Unknown delegation status is not worker failure, a missing executor or plan completion: inspect it from its original runtime. Degraded records stay preserved and visible; process completion alone never replaces a plan's evidence-bearing completion receipt.
 
+StateRoot can send a manual delegation's outcome back to the calling session.
+Use the normal `delegate` command in a session with native tool-result hooks.
+When your host cannot provide the exact session in those hooks, pass your own
+registered peer address with `--as <address>`. The notice uses normal peer
+delivery, including the Cursor Desktop prompt fallback. Continue independent
+work while the worker runs. Inspect the retained outcome when it returns.
+
 ### Ask an existing agent session
 
 Initiate peer exchanges as part of normal project work. Ask the agent doing
@@ -202,6 +209,12 @@ identify the receiving Cursor conversation and fork. Ask the user to prompt
 that same conversation once with “Check your StateRoot peer inbox and handle
 the waiting message.” The receiving Cursor agent reads the inbox with its
 own peer address. Continue independent work while the message is pending.
+
+**Claude Code delivery.** A compatible Claude Code session with the managed
+receiver can wake on peer mail while idle. When choosing among registered
+addresses for an open chat, match the native UUID from `claude agents --json`
+and its checkout to the peer registration. An older registration can belong
+to a closed conversation. Inspect `peer show` for the native receipt.
 
 ### Integrating parallel forks (appointed coordinator)
 
@@ -275,7 +288,7 @@ without refreshing it. See the protocol reference for tool names and evidence li
 | `stateroot handoff finalize [--from H]` | hook missed / quota exit | observed continuity from verified transcript; no routing |
 | `stateroot handoff list` / `stateroot handoff show` | inspect prior handoffs | read-only; new handoffs share numbering across project worktrees using the updated CLI, with harmless gaps after failed publication. Old writers/disconnected clones can still share numbers; use the exact `handoff show --id <body-sha256>` selector shown by list for duplicates. Numeric lookup refuses ambiguity; current packet is pinned at top |
 | `stateroot handoff repair` | corrupt `current.json` | quarantines corrupt bytes (hash-stamped), restores the newest valid history packet, or says none exists — never fabricates |
-| `stateroot delegate --to H --task "…" [--plan ID] [--worktree PATH] [--key KEY]` | detached subagent in another harness (async-only) | cli-mode harnesses only; spawn returns immediately; observe via `delegate list` / `status <id>` and the digest. Unknown or degraded evidence is not failure. Stable keys preserve attempt identity; plan delegation can provision an isolated fork. Depth-capped. `--to dsh` runs `dsh --profile headless`, which needs a provider credential DSH can resolve; StateRoot's optional synthesis key is a separate consumer |
+| `stateroot delegate --to H --task "…" [--plan ID] [--worktree PATH] [--key KEY] [--as ADDRESS]` | detached subagent in another harness (async-only) | cli-mode harnesses only; spawn returns immediately; observe via `delegate list` / `status <id>` and the digest. Unknown or degraded evidence is not failure. Stable keys preserve attempt identity; plan delegation can provision an isolated fork. Depth-capped. `--to dsh` runs `dsh --profile headless`, which needs a provider credential DSH can resolve; StateRoot's optional synthesis key is a separate consumer |
 | `stateroot delegate cancel <id>` | explicitly stop a qualified worker | two-phase cancellation preserves partial work and records its result; no automatic task timeout |
 | `stateroot delegate targets --json` / `delegate reassign <id> --to <harness>` | discover runnable harnesses or restart a failed delegation with another harness | targets uses the launcher’s current PATH. Reassignment reuses the delegation record, plan and execution checkout, and retains the earlier attempt |
 | `stateroot ext list` | extensions discovered on PATH | any `stateroot-<name>` executable on PATH runs as `stateroot <name>` — you can add commands yourself by writing one |

@@ -266,6 +266,13 @@ Cursor can present messages after a tool call. Codex and Claude Code can also us
 their post-tool context hooks. Other sessions can use a supported model-facing
 prompt hook or read their inbox explicitly. Notices show the source harness,
 fork and available root and plan. Open long messages in full with `peer show`.
+For an idle Cursor Desktop chat, prompt the addressed conversation to check
+its StateRoot inbox. Claude Code supports unattended wake through its managed
+`FileChanged` and `asyncRewake` hooks. The receiver submits peer mail as a
+native task notification. StateRoot records presentation after finding the
+matching notification in the exact session's native transcript. Match the
+UUID and checkout in `claude agents --json` when addressing an open Claude
+chat. A closed session retains its own queued messages.
 
 On Linux and WSL, StateRoot can automatically bind Kimi Web when the native
 session and its authenticated local server provide matching ownership evidence.
@@ -355,11 +362,14 @@ stateroot delegate status <id>             # the record + a bounded log tail
   establish worker failure, absence of an executor, or plan completion.
   Malformed, unreadable and unsupported records remain intact and appear as
   degraded entries rather than disappearing from the status view.
-- **Completions surface asynchronously** — the digest shows recent delegation
-  status. When the launch comes from a registered Codex thread in the calling
-  checkout, StateRoot also queues an addressed outcome notice for that thread.
-  The existing continuity service recovers pending notifications. Native wake
-  follows the peer delivery capabilities of the receiving host.
+- **Completions surface asynchronously** — StateRoot binds a manual launch to
+  the caller's registered session using its native tool-result hook or a known
+  Codex thread. It sends a peer notice for that attempt with the retained root
+  when available. If the host supplies no usable hook, pass the calling
+  session's registered address with `--as <address>`. The continuity service
+  recovers pending notices, and each host uses its usual peer delivery path.
+  An idle Cursor Desktop chat needs its next prompt. Launches without an exact
+  caller still appear in the normal status and digest.
 - **Resolution** — the target must be a registry cli-mode harness whose
   binary probes on PATH. Unknown harnesses, handoff-only harnesses (e.g.
   `cursor`), and missing binaries are loud errors listing the available

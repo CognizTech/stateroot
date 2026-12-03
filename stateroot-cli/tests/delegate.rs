@@ -177,6 +177,149 @@ fn finished_delegate_notifies_only_its_registered_parent() {
 
 #[cfg(unix)]
 #[test]
+fn tool_result_receipts_bind_each_delegate_to_its_own_native_parent() {
+    use serde_json::{json, Value};
+    use stateroot_core::peers::Mailbox;
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let mailbox = Mailbox::open(project.path()).unwrap();
+    let pi = mailbox.join("pi", "pi-parent").unwrap();
+    let cursor = mailbox.join("cursor", "cursor-parent").unwrap();
+    let (_fixture, path) = fake_claude("#!/bin/sh\nprintf 'worker done\\n'\n");
+    let command = || stateroot(config.path(), user.path(), project.path());
+    let spawn = |key: &str, json: bool| {
+        let mut cmd = command();
+        cmd.env("PATH", &path).args([
+            "delegate", "--to", "claude", "--task", "finish", "--key", key,
+        ]);
+        if json {
+            cmd.arg("--json");
+        }
+        String::from_utf8(cmd.assert().success().get_output().stdout.clone()).unwrap()
+    };
+    let hook = |event: &str, harness: &str, payload: &Value| {
+        command()
+            .args(["hook", event, "--harness", harness])
+            .write_stdin(payload.to_string())
+            .assert()
+            .success();
+    };
+    let first = spawn("pi-delegation", true);
+    let json: Value = serde_json::from_str(&first).unwrap();
+    let pi_receipt = uuid::Uuid::parse_str(json["launch_receipt"].as_str().unwrap()).unwrap();
+    let second = spawn("cursor-delegation", false);
+    let cursor_receipt = second
+        .lines()
+        .find_map(|line| line.strip_prefix("StateRoot delegation receipt: "))
+        .and_then(|value| uuid::Uuid::parse_str(value).ok())
+        .unwrap();
+    let outcome = wait_for_outcome(project.path(), 35);
+    assert_eq!(outcome["outcome"], "completed");
+
+    let output = json!([{"type": "text", "text": first}]);
+    hook(
+        "tool_result",
+        "pi",
+        &json!({"cwd": project.path(), "output": output}),
+    );
+    hook(
+        "beforeSubmitPrompt",
+        "cursor",
+        &json!({"workspace_roots": [project.path()], "conversation_id": cursor.session, "output": output}),
+    );
+    assert!(mailbox.inbox(&pi, 1).unwrap().is_empty());
+    assert!(mailbox.inbox(&cursor, 1).unwrap().is_empty());
+
+    hook(
+        "tool_result",
+        "pi",
+        &json!({"cwd": project.path(), "session_id": pi.session, "output": output}),
+    );
+    hook(
+        "postToolUse",
+        "cursor",
+        &json!({"workspace_roots": [project.path()], "conversation_id": cursor.session,
+                "tool_output": json!({"stdout": second, "exitCode": 0}).to_string()}),
+    );
+    // A replay addressed to another conversation cannot redirect the binding.
+    hook(
+        "postToolUse",
+        "cursor",
+        &json!({"workspace_roots": [project.path()], "conversation_id": cursor.session, "output": output}),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    for (parent, key, receipt) in [
+        (&pi, "pi-delegation", pi_receipt),
+        (&cursor, "cursor-delegation", cursor_receipt),
+    ] {
+        let thread = format!("{}@{}", receipt.simple(), parent.address);
+        let message = loop {
+            if let Ok(exchange) = mailbox.thread(&thread) {
+                break exchange.question.message;
+            }
+            assert!(std::time::Instant::now() < deadline, "no notice for {key}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert_eq!(message.to, parent.address);
+        assert!(message.text.contains(&format!("Delegation {key} ")));
+        assert!(message.text.contains("Retained outcome root "));
+        assert!(message.one_way);
+    }
+    let replay = format!("{}@{}", pi_receipt.simple(), cursor.address);
+    assert!(mailbox.thread(&replay).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn delegate_accepts_the_exact_parent_address_without_a_native_hook() {
+    use stateroot_core::peers::Mailbox;
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let mailbox = Mailbox::open(project.path()).unwrap();
+    let parent = mailbox.join("claude-code", "claude-parent").unwrap();
+    let (_fixture, path) = fake_claude("#!/bin/sh\nexit 7\n");
+    let launch = |address: &str| {
+        let mut cmd = stateroot(config.path(), user.path(), project.path());
+        cmd.env("PATH", &path).args([
+            "delegate",
+            "--to",
+            "claude",
+            "--task",
+            "fail",
+            "--key",
+            "explicit-parent",
+            "--as",
+            address,
+        ]);
+        cmd
+    };
+    launch("0123456789abcdef0123456789abcdef")
+        .assert()
+        .failure();
+    assert!(read_records(project.path()).is_empty());
+    launch(&parent.address).assert().success();
+    let record = wait_for_outcome(project.path(), 35);
+    assert_eq!(record["outcome"], "failed");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if let Some(notice) = mailbox.inbox(&parent, 1).unwrap().first() {
+            assert!(notice
+                .text
+                .contains("explicit-parent (attempt 1) finished with status failed"));
+            assert!(notice.text.contains("Exit code 7."));
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no failure notice");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn spawn_returns_immediately_and_worker_completes() {
     let (config_home, user_home) = homes();
     let project = tempfile::tempdir().expect("project");

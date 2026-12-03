@@ -498,6 +498,7 @@ pub(crate) fn advance_authorized(ctx: &Ctx) -> Vec<serde_json::Value> {
             json: false,
             worktree,
             key: Some(key.clone()),
+            parent: None,
             _worker: false,
             record_id: None,
             record_in: None,

@@ -263,6 +263,59 @@ fn peers_route_one_exchange_across_forks_and_keep_pending_mail_on_eof() {
     );
 }
 
+#[test]
+fn queued_peer_receipts_describe_hook_delivery_for_cursor_and_claude() {
+    use serde_json::Value;
+    use stateroot_core::peers::Mailbox;
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let mail = Mailbox::open(project.path()).unwrap();
+    let sender = mail.join("codex", "sender").unwrap();
+    let cli = || stateroot(config.path(), user.path(), project.path());
+    for (harness, label) in [("cursor", "Cursor Desktop"), ("claude", "Claude Code")] {
+        let receiver = mail.join(harness, "receiver").unwrap();
+        let output = cli()
+            .args([
+                "peer",
+                "notify",
+                &receiver.address,
+                "Use the existing plan.",
+                "--as",
+                &sender.address,
+                "--json",
+            ])
+            .assert()
+            .success();
+        let sent: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(sent["delivery_state"], "queued");
+        assert_eq!(sent["presented"], false);
+        assert!(sent["native"].is_null());
+        assert!(sent["wake_detail"].as_str().unwrap().contains(label));
+
+        let thread = sent["thread"].as_str().unwrap();
+        let message = mail.thread(thread).unwrap().question.message;
+        let previous = "Queued for the receiving session. No native wake was confirmed.";
+        mail.record_wake_detail(&message, previous).unwrap();
+        let output = cli()
+            .args(["peer", "show", thread, "--json"])
+            .assert()
+            .success();
+        let shown: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(shown["status"], "queued");
+        assert_eq!(shown["question"]["message"]["to"], receiver.address);
+        assert!(shown["question"]["wake_detail"]
+            .as_str()
+            .unwrap()
+            .contains(label));
+        assert_eq!(
+            mail.thread(thread).unwrap().question.wake_detail.as_deref(),
+            Some(previous)
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_wake_targets_the_bound_thread_once_and_leaves_presentation_pending() {
@@ -1445,4 +1498,208 @@ fn session_sync_fail_closed_on_corrupt_tombstones() {
         stderr.contains("tombstones unreadable"),
         "fail-closed: {stderr}"
     );
+}
+
+#[test]
+fn claude_rewake_requires_exact_native_transcript_evidence() {
+    use serde_json::{json, Value};
+    use stateroot_core::peers::{DeliveryMode, Mailbox};
+    use std::io::Write;
+    use uuid::Uuid;
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let session = Uuid::new_v4().to_string();
+    let claude = user.path().join(".claude");
+    let transcripts = claude.join("projects").join("fixture");
+    std::fs::create_dir_all(&transcripts).unwrap();
+    let transcript = transcripts.join(format!("{session}.jsonl"));
+    let mut stream = std::fs::File::create(&transcript).unwrap();
+    let hook = |event: &str, file: Option<&Path>| {
+        let mut command = stateroot(config.path(), user.path(), project.path());
+        command
+            .env("CLAUDE_CONFIG_DIR", &claude)
+            .args(["hook", "claude_peer", "--harness", "claude-code"])
+            .write_stdin(
+                json!({"hook_event_name":event,"session_id":session,"cwd":project.path(),
+                "transcript_path":transcript,"file_path":file})
+                .to_string(),
+            );
+        command
+    };
+    let output = hook("SessionStart", None).assert().success();
+    let response: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    let signal = Path::new(
+        response
+            .pointer("/hookSpecificOutput/watchPaths/1")
+            .unwrap()
+            .as_str()
+            .unwrap(),
+    );
+    let mail = Mailbox::open(project.path()).unwrap();
+    let receiver = mail.session_peer("claude", &session).unwrap().unwrap();
+    let sender = mail.join("cursor", "other").unwrap();
+    let msg = mail
+        .start(
+            &sender,
+            &receiver.address,
+            "Review the current handoff.",
+            Uuid::now_v7(),
+            DeliveryMode::Followup,
+            true,
+        )
+        .unwrap();
+    // No wake from a sibling's signal. The exact receiver submits only once.
+    hook("FileChanged", Some(&transcript)).assert().success();
+    let issued = hook("FileChanged", Some(signal)).assert().code(2);
+    let notice = std::str::from_utf8(&issued.get_output().stderr)
+        .unwrap()
+        .trim();
+    assert!(notice.contains(&msg.thread));
+    hook("FileChanged", Some(signal)).assert().success();
+    assert_eq!(
+        mail.thread(&msg.thread).unwrap().question.state,
+        "uncertain"
+    );
+
+    let native = Uuid::new_v4().to_string();
+    let row = json!({"sessionId":session, "type":"user", "isSidechain":false,"promptSource":"system",
+        "origin":{"kind":"task-notification","producer":"session-task"},"uuid":native,"cwd":project.path(),
+        "message":{"role":"user","content":format!("<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command \"FileChanged\": {notice}\n\n</system-reminder>")}});
+    for (key, value) in [
+        ("type", json!("queue-operation")),
+        ("sessionId", json!(Uuid::new_v4().to_string())),
+        ("cwd", json!(user.path())),
+        ("origin", Value::Null),
+    ] {
+        let mut foreign = row.clone();
+        foreign[key] = value;
+        writeln!(stream, "{foreign}").unwrap();
+    }
+    stream.flush().unwrap();
+    hook("FileChanged", Some(signal)).assert().success();
+    assert_eq!(
+        mail.thread(&msg.thread).unwrap().question.state,
+        "uncertain"
+    );
+    writeln!(stream, "{row}").unwrap();
+    stream.flush().unwrap();
+    hook("FileChanged", Some(signal)).assert().success();
+    let delivery = mail.thread(&msg.thread).unwrap().question;
+    assert!(delivery.presented);
+    assert_eq!(
+        delivery.native.unwrap().native_id.as_deref(),
+        Some(native.as_str())
+    );
+    hook("FileChanged", Some(signal)).assert().success();
+    let scope = |command: &str, old: &Path, new: &Path| {
+        let mut cmd = stateroot(config.path(), user.path(), project.path());
+        cmd.env("CLAUDE_CONFIG_DIR", &claude)
+            .args(["hook", command, "--harness", "claude-code"])
+            .write_stdin(
+                json!({"hook_event_name":"CwdChanged","session_id":session,"old_cwd":old,
+            "new_cwd":new,"cwd":new,"transcript_path":transcript})
+                .to_string(),
+            );
+        cmd
+    };
+    let state_dir = signal.parent().unwrap();
+    let generation = std::fs::read(state_dir.join("claude-watch.json")).unwrap();
+    let subdir = project.path().join("src");
+    std::fs::create_dir(&subdir).unwrap();
+    scope("claude_peer", project.path(), &subdir)
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read(state_dir.join("claude-watch.json")).unwrap(),
+        generation
+    );
+    let other = tempfile::tempdir().unwrap();
+    let fork = other.path().join("peer-fork");
+    let mut cli = stateroot(config.path(), user.path(), project.path());
+    cli.args(["snap", "--reason", "scope fixture"])
+        .assert()
+        .success();
+    let base = stateroot_core::roots::latest_root(project.path())
+        .unwrap()
+        .unwrap();
+    stateroot(config.path(), user.path(), project.path())
+        .args(["fork", &base, "--name", "scope", "--worktree"])
+        .arg(&fork)
+        .assert()
+        .success();
+    std::thread::scope(|threads| {
+        let waiter = threads.spawn(|| {
+            hook("Stop", None)
+                .timeout(std::time::Duration::from_secs(15))
+                .assert()
+                .success();
+        });
+        let lock = state_dir.join("claude-stop-waiter");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while stateroot_core::safe_io::ResourceMutationGuard::acquire(&lock)
+            .unwrap()
+            .is_some()
+        {
+            assert!(
+                std::time::Instant::now() < until,
+                "original Stop waiter failed to arm"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        scope("claude_peer", &subdir, &fork).assert().success();
+        let stale = mail
+            .start(
+                &sender,
+                &receiver.address,
+                "Old checkout only",
+                Uuid::now_v7(),
+                DeliveryMode::Followup,
+                true,
+            )
+            .unwrap();
+        waiter.join().unwrap();
+        assert_eq!(mail.thread(&stale.thread).unwrap().question.state, "queued");
+        let destination = Mailbox::open(&fork).unwrap();
+        let new_peer = destination
+            .session_peer("claude", &session)
+            .unwrap()
+            .unwrap();
+        assert_ne!(new_peer.address, receiver.address);
+        let new_sender = destination.join("cursor", "scope-source").unwrap();
+        let own = destination
+            .start(
+                &new_sender,
+                &new_peer.address,
+                "New checkout only",
+                Uuid::now_v7(),
+                DeliveryMode::Followup,
+                true,
+            )
+            .unwrap();
+        let delivered = scope("claude_peer_wait", &subdir, &fork).assert().code(2);
+        assert!(String::from_utf8_lossy(&delivered.get_output().stderr).contains(&own.thread));
+    });
+    scope("claude_peer", &fork, project.path())
+        .assert()
+        .success();
+    // Consume the still-queued original-checkout notice now that the same
+    // native session actually returned to its original binding.
+    hook("FileChanged", Some(signal)).assert().code(2);
+    hook("SessionEnd", None).assert().success();
+    let later = mail
+        .start(
+            &sender,
+            &receiver.address,
+            "After the session closes.",
+            Uuid::now_v7(),
+            DeliveryMode::Followup,
+            true,
+        )
+        .unwrap();
+    hook("FileChanged", Some(signal)).assert().success();
+    assert_eq!(mail.thread(&later.thread).unwrap().question.state, "queued");
+    hook("SessionStart", None).assert().success();
+    hook("FileChanged", Some(signal)).assert().code(2);
 }

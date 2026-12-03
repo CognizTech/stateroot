@@ -6,8 +6,8 @@
 //! exits 0 immediately. Nothing is ever killed and nothing blocks — the
 //! harness runs to its natural end; status is available on demand
 //! (`delegate list` / `delegate status <id>`) and completions surface in the
-//! digest's `## Recent Delegations` section. A registered Codex parent can
-//! also receive a one-way notice in its original conversation.
+//! digest's `## Recent Delegations` section. The originating peer can also
+//! receive a one-way notice in its original conversation.
 
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
@@ -99,6 +99,11 @@ fn save_record(path: &Path, record: &Value) -> Result<()> {
 
 /// Run `stateroot delegate` (spawn by default; `list` / `status` observe).
 pub async fn run(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
+    if !args._worker && matches!(args.action, None | Some(DelegateAction::Reassign { .. })) {
+        if let Some(address) = &args.parent {
+            stateroot_core::peers::Mailbox::open(&ctx.cwd)?.own(address, None)?;
+        }
+    }
     match &args.action {
         Some(DelegateAction::Targets { json }) => {
             targets(*json)?;
@@ -740,11 +745,14 @@ fn spawn_observed(
         );
     }
     write_record(&dir, &record)?;
-    if automatic.is_none() {
-        if let Err(err) = notifications::reserve(&ctx.cwd, &record) {
+    let launch_receipt = if automatic.is_none() {
+        notifications::reserve(&ctx.cwd, &record, args.parent.as_deref()).unwrap_or_else(|err| {
             tracing::warn!("delegation parent notification unavailable: {err:#}");
-        }
-    }
+            None
+        })
+    } else {
+        None
+    };
 
     // Detached worker = this binary in hidden worker mode; its stdout/stderr
     // redirect into the delegation log (diagnostics + worker header line).
@@ -808,6 +816,9 @@ fn spawn_observed(
     append_event(&mut record, "spawn", &format!("pid {pid}"));
     write_record(&dir, &record)?;
     if !args._quiet && args.json {
+        if let Some(receipt) = launch_receipt {
+            record["launch_receipt"] = json!(receipt);
+        }
         println!("{}", serde_json::to_string_pretty(&record)?);
     } else if !args._quiet {
         println!(
@@ -818,6 +829,9 @@ fn spawn_observed(
             "  log: {log_rel} · observe: `stateroot delegate status {}`",
             record["id"].as_str().unwrap_or("")
         );
+        if let Some(receipt) = launch_receipt {
+            println!("{}{receipt}", notifications::RECEIPT_LABEL);
+        }
     }
     Ok(0)
 }

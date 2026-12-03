@@ -383,6 +383,9 @@ pub async fn run(ctx: &Ctx, event: &str, harness: &str) -> anyhow::Result<u8> {
     };
 
     let mut payload = read_payload();
+    if quirk.id == "claude-code" && matches!(event, "claude_peer" | "claude_peer_wait") {
+        return super::peer_claude::hook(&payload, event == "claude_peer_wait").await;
+    }
     debug_dump_payload(event, harness, &ctx.cwd, &payload);
 
     let Some(canonical) = normalize_event(quirk, event) else {
@@ -425,6 +428,19 @@ pub async fn run(ctx: &Ctx, event: &str, harness: &str) -> anyhow::Result<u8> {
         canonical
     };
 
+    // Bind delegation receipts only from an actual native tool-result
+    // session. The context re-anchor below can derive IDs for anonymous
+    // events, which cannot address a specific conversation.
+    let launch_origin = if !delegated_child && matches!(canonical, "post_tool_use" | "tool_failure")
+    {
+        super::peer::observed_session(quirk.id, &payload).and_then(|session| {
+            let receipts = super::delegate::notifications::launch_receipts(&payload);
+            (!receipts.is_empty()).then(|| (session.to_owned(), receipts))
+        })
+    } else {
+        None
+    };
+
     // Harnesses whose hook payloads carry no conversation id (IDE/ACP
     // adapters) get a StateRoot-managed session id, rotated per real
     // conversation — every downstream consumer sees a true per-session id.
@@ -462,6 +478,17 @@ pub async fn run(ctx: &Ctx, event: &str, harness: &str) -> anyhow::Result<u8> {
     let Some(kind) = event_kind(canonical) else {
         return Ok(0);
     };
+    if let (Some(root), Some((session, receipts))) = (&project_dir, launch_origin) {
+        if peer_project_matches(quirk, root, &payload) {
+            for receipt in receipts {
+                if let Err(error) =
+                    super::delegate::notifications::bind_launch(root, quirk.id, &session, receipt)
+                {
+                    tracing::debug!("delegation parent could not be bound: {error:#}");
+                }
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     if matches!(quirk.id, "kimi" | "kimi-code") && canonical == "session_start" {
         if let Some(root) = project_dir.as_deref() {
