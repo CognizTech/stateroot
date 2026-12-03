@@ -653,6 +653,16 @@ impl ResourceLock {
                 continue;
             };
             let exists = match fs::symlink_metadata(&path) {
+                // On Windows, opening a directory for an exclusive file
+                // creation was a permission error, not lock contention.
+                #[cfg(windows)]
+                Ok(metadata) if metadata.is_dir() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "lock path is a directory",
+                    )
+                    .into());
+                }
                 Ok(_) => true,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
                 Err(err) => return Err(err.into()),

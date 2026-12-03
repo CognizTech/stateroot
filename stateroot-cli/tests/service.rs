@@ -440,10 +440,8 @@ fn run_distinguishes_live_lock_from_io_failure() {
     drop(_guard);
 
     // (b) Unverifiable owner, cross-platform: a regular FILE with a
-    // malformed owner record occupies the lock path. `create_new` fails with
-    // AlreadyExists on every OS, the owner record can never be parsed, and
-    // the service stays fail-closed (does not start) yet must NOT claim
-    // already-running.
+    // malformed owner record occupies the lock path. The service stays
+    // fail-closed and reports an unverifiable owner.
     std::fs::remove_file(&lock).ok();
     std::fs::write(&lock, "not a lock owner record").expect("malformed owner file");
     let out = stateroot(config_home.path(), user_home.path(), project.path())
@@ -461,12 +459,9 @@ fn run_distinguishes_live_lock_from_io_failure() {
     );
     std::fs::remove_file(&lock).expect("cleanup malformed owner");
 
-    // (c) A DIRECTORY at the lock path — the taxonomy differs per OS and
-    // each is asserted as itself, never as already-running:
-    // - unix: `create_new` reports AlreadyExists → contention with an owner
-    //   record that can never be read → held-unverifiable (exit 0).
-    // - Windows: `create_new` reports AccessDenied → an outright lock I/O
-    //   failure → the run FAILS (never a silent skip).
+    // (c) A directory at the lock path retains each platform's lock
+    // behavior. Unix reports unverifiable contention and Windows reports
+    // a lock I/O failure, as with exclusive file creation.
     std::fs::create_dir_all(&lock).expect("lock as dir");
     let out = stateroot(config_home.path(), user_home.path(), project.path())
         .args(["service", "run"])
