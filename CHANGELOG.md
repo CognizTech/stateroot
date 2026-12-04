@@ -5,6 +5,24 @@ StateRoot is pre-1.0 and milestones land as minor versions.
 
 ## Unreleased
 
+## v0.2.18 — 2026-12-04
+
+- Peer messages support one-way notices, normal follow-ups, and explicit
+  steering requests where the receiving harness supports them. Delivery
+  receipts distinguish queued mail, native acceptance, and presentation.
+- Compatible Claude Code, Command Code, DeepSeek Harness, Kimi Web, Pi, and
+  Codex sessions can receive addressed peer messages through their native
+  integrations. Stock Codex editor wake is supported on Linux and WSL.
+- Delegation outcomes are delivered to the exact parent session through
+  peer messaging. The retained outcome remains available for inspection.
+- A single inbox lookup can find pending mail for the same native
+  conversation across a project's forks. An empty inbox reports that
+  explicitly. Cursor follow-ups identify the waiting exchange, and Cursor
+  events routed through imported Claude hooks retain their Cursor identity.
+- Context continuation links identify the checkout that captured the pages.
+- Handoff write locks publish a complete owner record atomically. Inspect and
+  recover a malformed handoff lock using its fingerprint after stopping the
+  writers that share the checkout.
 - Routine turn stops retain snapshots and captured evidence without creating a handoff. The bundled guidance reserves deliberate handoffs for transfers, requests, and unfinished work that needs continuation.
 - The bundled skill prompts agents to initiate peer communication about dependencies, contract changes, and review findings during normal work.
 - A bound Kimi Web session can start a new turn automatically when it receives a peer question or reply.
