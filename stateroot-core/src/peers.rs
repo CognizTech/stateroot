@@ -58,6 +58,13 @@ impl std::str::FromStr for DeliveryMode {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PeerProject {
+    pub id: String,
+    pub name: String,
+    pub sender: Peer,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
     pub thread: String,
     pub kind: Kind,
@@ -72,6 +79,8 @@ pub struct Message {
     // The existing question envelope stays readable by earlier clients.
     #[serde(default)]
     pub one_way: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_project: Option<PeerProject>,
 }
 
 impl Message {
@@ -153,6 +162,7 @@ pub struct Mailbox {
     project: PathBuf,
     directory: PathBuf,
     project_id: String,
+    project_name: String,
     fork: Option<String>,
 }
 
@@ -180,12 +190,21 @@ impl Mailbox {
             project: project.to_owned(),
             directory,
             project_id,
+            project_name: manifest["name"].as_str().unwrap_or_default().to_owned(),
             fork,
         })
     }
 
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
     fn address(&self, harness: &str, session: &str, fork: Option<&str>) -> String {
-        let identity = serde_json::to_vec(&(&self.project_id, fork, harness, session))
+        Self::project_address(&self.project_id, harness, session, fork)
+    }
+
+    fn project_address(project: &str, harness: &str, session: &str, fork: Option<&str>) -> String {
+        let identity = serde_json::to_vec(&(project, fork, harness, session))
             .expect("string tuple serializes");
         digest(&identity)
     }
@@ -610,9 +629,25 @@ impl Mailbox {
             if let Some(message) =
                 read::<Message>(&dir.join(folder).join(format!("{thread}.json")))?
             {
+                let origin = message.from_project.as_ref();
                 if message.thread != thread
                     || message.to != recipient
                     || message.from.address == recipient
+                    || origin.is_some_and(|project| {
+                        project.id.is_empty()
+                            || project.id == self.project_id
+                            || !message.one_way
+                            || message.kind != Kind::Question
+                            || message.from.harness != "stateroot"
+                            || message.from.session
+                                != format!("project-notice-{}", project.sender.address)
+                            || Self::project_address(
+                                &project.id,
+                                &project.sender.harness,
+                                &project.sender.session,
+                                project.sender.fork.as_deref(),
+                            ) != project.sender.address
+                    })
                     || self.address(
                         &message.from.harness,
                         &message.from.session,
@@ -688,6 +723,7 @@ impl Mailbox {
         text: &str,
         mode: DeliveryMode,
         one_way: bool,
+        from_project: Option<PeerProject>,
     ) -> io::Result<Message> {
         if text.trim().is_empty() || from.address == to {
             return Err(io::Error::other(
@@ -704,6 +740,8 @@ impl Mailbox {
                 && message.kind == kind
                 && message.mode == mode
                 && message.one_way == one_way
+                && message.from_project.as_ref().map(|p| &p.id)
+                    == from_project.as_ref().map(|p| &p.id)
             {
                 return Ok(message);
             }
@@ -711,19 +749,28 @@ impl Mailbox {
                 "this question ID already has a different message",
             ));
         }
-        let hook_harness = crate::harness_install::registry::quirk_any(&from.harness)
-            .map_or(from.harness.as_str(), |q| q.id);
+        let (root, plan) = if from_project.is_none() {
+            let hook_harness = crate::harness_install::registry::quirk_any(&from.harness)
+                .map_or(from.harness.as_str(), |q| q.id);
+            (
+                roots::latest_root(&self.project).map_err(io::Error::other)?,
+                todo_federation::bound_plan_id(&self.project, hook_harness, &from.session),
+            )
+        } else {
+            (None, None)
+        };
         let message = Message {
             thread: thread.into(),
             kind,
             to: to.into(),
             sent_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-            root: roots::latest_root(&self.project).map_err(io::Error::other)?,
-            plan: todo_federation::bound_plan_id(&self.project, hook_harness, &from.session),
+            root,
+            plan,
             from,
             text: text.into(),
             mode,
             one_way,
+            from_project,
         };
         safe_io::atomic_replace_json(
             &dir.join("pending").join(format!("{thread}.json")),
@@ -756,6 +803,60 @@ impl Mailbox {
             text,
             mode,
             one_way,
+            None,
+        )
+    }
+
+    /// Copy only the supplied notice and sender identity into the destination.
+    /// Each participant keeps their existing session and project registration.
+    pub fn notify_from_project(
+        &self,
+        source: &Self,
+        sender: &Peer,
+        to: &str,
+        text: &str,
+        request_id: Uuid,
+        mode: DeliveryMode,
+    ) -> io::Result<Message> {
+        if self.project_id == source.project_id {
+            return Err(io::Error::other(
+                "use peer notify without --to-project within the same project",
+            ));
+        }
+        let sender = source.own(&sender.address, Some(&sender.harness))?;
+        if !valid_address(to) {
+            return Err(io::Error::other(
+                "cross-project notices require an exact peer address from the destination project",
+            ));
+        }
+        if self.registration(to)?.is_none() {
+            return Err(io::Error::other(
+                "unknown peer address in the destination project",
+            ));
+        }
+        // Keep a valid local one-way envelope so older hook readers can still
+        // present it. The origin carries the verified remote session identity.
+        let session = format!("project-notice-{}", sender.address);
+        let relay = Peer {
+            address: self.address("stateroot", &session, None),
+            harness: "stateroot".into(),
+            session,
+            fork: None,
+            registered_at: sender.registered_at.clone(),
+        };
+        self.send(
+            relay,
+            to,
+            &format!("{}@{to}", request_id.simple()),
+            Kind::Question,
+            text,
+            mode,
+            true,
+            Some(PeerProject {
+                id: source.project_id.clone(),
+                name: source.project_name.clone(),
+                sender,
+            }),
         )
     }
 
@@ -778,6 +879,7 @@ impl Mailbox {
             text,
             DeliveryMode::Followup,
             true,
+            None,
         )
     }
 
@@ -811,6 +913,7 @@ impl Mailbox {
             text,
             mode,
             false,
+            None,
         )?;
         self.acknowledge(from, thread)?;
         Ok(reply)
@@ -820,7 +923,11 @@ impl Mailbox {
         let question = self
             .lookup(question_recipient(thread)?, thread)?
             .ok_or_else(|| io::Error::other("peer question not found in this project"))?;
-        let reply = self.lookup(&question.message.from.address, thread)?;
+        let reply = if question.message.one_way {
+            None
+        } else {
+            self.lookup(&question.message.from.address, thread)?
+        };
         Ok(Thread { question, reply })
     }
 

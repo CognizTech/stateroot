@@ -263,6 +263,112 @@ fn peers_route_one_exchange_across_forks_and_keep_pending_mail_on_eof() {
 }
 
 #[test]
+fn peer_notify_crosses_only_the_explicit_project_to_an_exact_session() {
+    use serde_json::Value;
+    use stateroot_core::peers::Mailbox;
+
+    let (config, user) = homes();
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("requesting project");
+    let target = temp.path().join("owning project");
+    init_project(config.path(), user.path(), &source);
+    init_project(config.path(), user.path(), &target);
+    let source_mail = Mailbox::open(&source).unwrap();
+    let target_mail = Mailbox::open(&target).unwrap();
+    let sender = source_mail.join("codex", "requester").unwrap();
+    let lead = target_mail.join("cursor", "project-lead").unwrap();
+    let other = target_mail.join("cursor", "other-session").unwrap();
+    let cli = |cwd: &Path| stateroot(config.path(), user.path(), cwd);
+    let send = [
+        "peer",
+        "notify",
+        &lead.address,
+        "Please assess this request.",
+        "--as",
+        &sender.address,
+    ];
+    cli(&source).args(send).assert().failure();
+    cli(&source)
+        .args(send)
+        .arg("--to-project")
+        .arg(temp.path())
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("destination is not registered"));
+    cli(&source)
+        .args([
+            "peer",
+            "notify",
+            "trunk:cursor",
+            "Ambiguous",
+            "--as",
+            &sender.address,
+            "--to-project",
+        ])
+        .arg(&target)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("exact peer address"));
+    cli(&source)
+        .args(send)
+        .arg("--to-project")
+        .arg(&source)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("within the same project"));
+    assert!(target_mail.inbox(&lead, 10).unwrap().is_empty());
+
+    let notify = |text: &str| {
+        let mut command = cli(&source);
+        command
+            .args([
+                "peer",
+                "notify",
+                &lead.address,
+                text,
+                "--as",
+                &sender.address,
+                "--to-project",
+            ])
+            .arg(&target)
+            .args([
+                "--request-id",
+                "01890b00-0000-7000-8000-000000000009",
+                "--json",
+            ]);
+        command
+    };
+    let observe = || {
+        let result = notify("Please assess this request.").assert().success();
+        serde_json::from_slice::<Value>(&result.get_output().stdout).unwrap()
+    };
+    let sent = observe();
+    assert_eq!(sent["delivery_state"], "queued");
+    assert_eq!(sent["from_project"]["id"], source_mail.project_id());
+    assert_eq!(sent["from_project"]["sender"]["address"], sender.address);
+    let thread = sent["thread"].as_str().unwrap();
+    assert_eq!(observe()["thread"], thread);
+    notify("Different text").assert().failure();
+    assert!(source_mail.inbox(&sender, 10).unwrap().is_empty());
+    assert!(target_mail.inbox(&other, 10).unwrap().is_empty());
+    let pending = target_mail.inbox(&lead, 10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].text, "Please assess this request.");
+    assert!(pending[0].root.is_none() && pending[0].plan.is_none());
+
+    let hook = serde_json::json!({"conversation_id":lead.session, "workspace_roots":[target]});
+    cli(&target)
+        .args(["hook", "postToolUse", "--harness", "cursor"])
+        .write_stdin(hook.to_string())
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("requesting project"))
+        .stdout(predicates::str::contains(thread));
+    assert!(target_mail.delivery(&pending[0]).unwrap().presented);
+    assert!(target_mail.thread(thread).unwrap().reply.is_none());
+}
+
+#[test]
 fn peer_inbox_finds_only_the_exact_native_session_across_forks() {
     use serde_json::{json, Value};
     use stateroot_core::peers::Mailbox;

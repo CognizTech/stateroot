@@ -71,6 +71,19 @@ fn location(peer: &Peer) -> String {
     }
 }
 
+fn message_source(message: &Message) -> String {
+    match &message.from_project {
+        Some(project) => format!(
+            "{} in project {:?} (ID {}, peer {})",
+            location(&project.sender),
+            project.name,
+            project.id,
+            project.sender.address
+        ),
+        None => location(&message.from),
+    }
+}
+
 pub(super) fn native_input(msg: &Message) -> String {
     format!(
         "StateRoot peer delivery {} for {}\n{}",
@@ -154,7 +167,7 @@ pub(super) fn notice(message: &Message) -> String {
     } else {
         format!(
             "StateRoot peer {kind} from {}{source}{plan}\n{body}",
-            location(&message.from)
+            message_source(message)
         )
     };
     if end < message.text.len() {
@@ -439,6 +452,24 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
         action
         @ (PeerAction::Ask { .. } | PeerAction::Notify { .. } | PeerAction::Reply { .. }) => {
             let sender = own()?;
+            let destination = if let PeerAction::Notify {
+                to_project: Some(dir),
+                ..
+            } = &action
+            {
+                let entry = stateroot_core::config::lookup_project(&ctx.config_dir, dir)?.context(
+                    "destination is not registered; select its directory from stateroot projects",
+                )?;
+                let recipient_mail = Mailbox::open(dir)?;
+                ensure!(
+                    recipient_mail.project_id() == entry.project_id,
+                    "destination project identity differs from its registration"
+                );
+                Some((dir.clone(), recipient_mail))
+            } else {
+                None
+            };
+            let delivery_mail = destination.as_ref().map_or(&mail, |(_, target)| target);
             let one_way = matches!(action, PeerAction::Notify { .. });
             let (msg, kind) = match action {
                 PeerAction::Ask {
@@ -452,9 +483,12 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                     text,
                     mode,
                     request_id,
+                    ..
                 } => {
                     let id = request_id.unwrap_or_else(uuid::Uuid::now_v7);
-                    (
+                    let message = if destination.is_some() {
+                        delivery_mail.notify_from_project(&mail, &sender, &to, &text, id, mode)?
+                    } else {
                         mail.start(
                             &sender,
                             &mail.resolve_request(&sender, id, &to)?,
@@ -462,9 +496,9 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                             id,
                             mode,
                             one_way,
-                        )?,
-                        if one_way { "notice" } else { "question" },
-                    )
+                        )?
+                    };
+                    (message, if one_way { "notice" } else { "question" })
                 }
                 PeerAction::Reply {
                     thread,
@@ -476,8 +510,8 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                 ),
                 _ => unreachable!(),
             };
-            let wake = wake_receipt(&mail, &msg).await;
-            let delivery = mail.delivery(&msg)?;
+            let wake = wake_receipt(delivery_mail, &msg).await;
+            let delivery = delivery_mail.delivery(&msg)?;
             let mut data = json!(msg);
             data["native"] = json!(delivery.native);
             data["delivery_state"] = json!(delivery.state);
@@ -485,10 +519,15 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
             if delivery.native.is_none() && !delivery.presented {
                 data["wake_detail"] = json!(wake.trim());
             }
-            print(
-                data,
-                format!("Recorded {kind} {} for {}{wake}", msg.thread, msg.to),
-            )
+            let mut summary = format!("Recorded {kind} {} for {}{wake}", msg.thread, msg.to);
+            if let Some((dir, _)) = destination {
+                summary.push_str(&format!(
+                    "\nInspect this exchange with peer show in {}.",
+                    dir.display()
+                ));
+                data["destination_checkout"] = json!(dir);
+            }
+            print(data, summary)
         }
         PeerAction::Inbox { session, limit } => {
             let across_forks = session.is_some();
@@ -543,6 +582,10 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
             for (peer, checkout, m) in messages {
                 let notice = notice(&m);
                 let mut item = json!({"thread":m.thread,"kind":m.kind,"from":m.from.address,"to":m.to,"notice":notice,"mode":m.mode,"one_way":m.one_way});
+                if let Some(project) = &m.from_project {
+                    item["from_project"] = json!(project);
+                    item["from"] = json!(project.sender.address);
+                }
                 if across_forks {
                     item["fork"] = json!(peer.fork);
                     item["checkout"] = json!(checkout);
@@ -586,7 +629,7 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
             let mut body = format!(
                 "{thread} ({status})\n{} from {} ({})\n{}",
                 if q.one_way { "Notice" } else { "Question" },
-                location(&q.from),
+                message_source(q),
                 delivery_label(&exchange.question),
                 q.text
             );

@@ -334,6 +334,9 @@ pub enum PeerAction {
     Notify {
         to: String,
         text: String,
+        /// Registered destination project directory. Use an exact peer address for this route.
+        #[arg(long, value_name = "DIR")]
+        to_project: Option<PathBuf>,
         #[arg(long, default_value = "followup")]
         mode: stateroot_core::peers::DeliveryMode,
         #[arg(long)]

@@ -330,6 +330,25 @@ native route. A native attempt with an unknown outcome is retained for readback.
 Peer messages live in the local project store shared by its registered
 worktrees. Persist project decisions in the relevant plan or shared project context.
 
+### Send a notice to another local project
+
+Use `stateroot projects --json` to find the destination directory and
+`stateroot --project "$destination" peer list` to identify its exact peer.
+If the user's intended project is unclear, ask which project should own
+the work and offer to contact the other project's lead.
+
+From the sending session's checkout, use its own peer address.
+
+```bash
+stateroot peer notify "$lead" 'Please review this request.' --as "$self" --to-project "$destination"
+```
+
+This one-way notice carries the supplied text and the verified source
+project and session identity. The destination must be registered locally.
+The existing receiver and its delivery receipts handle the notice. Inspect
+it with `stateroot --project "$destination" peer show "$thread"`. A return
+update can be sent as a separate notice to the source project and address.
+
 ## `stateroot delegate` — cross-harness subagents, async-only
 
 `stateroot delegate --to <harness> --task "<bounded task>"` spawns another

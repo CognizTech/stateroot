@@ -30,7 +30,7 @@ For “What can StateRoot do?” or a complete overview, cover these capability 
 | Shared knowledge | Retain facts, scoped preferences, native memories, instruction rules and a compiled wiki; recall indexed and bounded fresh evidence | [Recall](references/protocol.md#raw-evidence-in-recall), [learnings](references/learnings.md) |
 | Skills and tools | Discover complete packages, read exact resources, author evidence-linked procedures and use another harness's native capability through delegation | [Skill reuse](references/protocol.md#progressive-skill-reuse-and-source-linked-authoring) |
 | Plans and dependencies | Record and hand off plans, inspect prerequisites/assignments, identify ready or blocked work and advance existing authorized bindings | [Dependency execution](references/protocol.md#dependency-execution) |
-| Agent-to-agent communication | Coordinate directly with an existing session across forks and receive its reply in the session that asked | [Peer messaging](#ask-an-existing-agent-session) |
+| Agent-to-agent communication | Coordinate with an existing session across forks, receive its reply, or forward a notice to an exact session in another local project | [Peer messaging](#ask-an-existing-agent-session), [project routing](#route-work-across-local-projects) |
 | Parallel work | Give agents independent fork worktrees and plan ownership; park/reopen retained work, observe and reconcile delegation | [Fork integration](#integrating-parallel-forks-appointed-coordinator) |
 | Versioned project state | Snapshot uncommitted files and project state, compare roots, restore earlier work and merge fork lineages while preserving ordinary Git branches | [Lineage](references/protocol.md#work-state-lineage-snap--revert--fork) |
 | Evidence and recovery | Inspect receipts, bind command results to source, retain interrupted-work evidence and distinguish unknown/degraded states from success | [Verification](references/protocol.md#verification-and-publication) |
@@ -217,6 +217,31 @@ addresses for an open chat, match the native UUID from `claude agents --json`
 and its checkout to the peer registration. An older registration can belong
 to a closed conversation. Inspect `peer show` for the native receipt.
 
+### Route work across local projects
+
+When a request appears to belong to another project and the user's
+destination is unclear, ask before changing project state or contacting
+another agent. Name the likely project and offer to forward the request
+to its lead on the user's behalf. For example, “SalesAgent already handles
+lead research. Should I keep this in CSAgent or send it to the SalesAgent lead?”
+Use the user's answer to choose where to work. A clear request to work in
+another project or contact its lead already settles the routing question.
+
+Use `stateroot projects --json` to find the registered destination and
+`stateroot --project <dir> peer list` to identify the session that owns
+the work. Registrations can outlive their sessions. Resolve the lead from
+known ownership and the exact session address.
+
+- To forward an approved request, stay in your own checkout and run
+  `stateroot peer notify <lead-address> '<request and intended context>' --as <self> --to-project <dir>`.
+  Only the notice text and sender provenance go into the destination
+  mailbox. Inspect delivery with `peer show <thread>` in that project.
+- The receiving agent handles the notice in its own assignment. If a
+  return update is needed, it can send a separate notice to the exact
+  source project and peer shown in the notice.
+- To do explicitly requested work yourself in the other project, use that
+  project's checkout and context before recording plans or making changes.
+
 ### Integrating parallel forks (appointed coordinator)
 
 When fork lineages are ready to fold into the trunk and the user appoints you to coordinate the integration:
@@ -296,7 +321,7 @@ without refreshing it. See the protocol reference for tool names and evidence li
 | `stateroot delegate cancel <id>` | explicitly stop a qualified worker | two-phase cancellation preserves partial work and records its result; no automatic task timeout |
 | `stateroot delegate targets --json` / `delegate reassign <id> --to <harness>` | discover runnable harnesses or restart a failed delegation with another harness | targets uses the launcher’s current PATH. Reassignment reuses the delegation record, plan and execution checkout, and retains the earlier attempt |
 | `stateroot ext list` | extensions discovered on PATH | any `stateroot-<name>` executable on PATH runs as `stateroot <name>` — you can add commands yourself by writing one |
-| `stateroot projects` / `--json` / `--prune` | every initialized project on this machine | the discovery half of cross-project work: list projects here (name, path, phase, active plan), then work the one requested; same listing via the `projects_list` MCP tool |
+| `stateroot projects` / `--json` / `--prune` | every initialized project on this machine | discover the requested project and its path. The same listing is available through `projects_list` |
 | `stateroot session sync` / `list` / `show` | canonical session store | supported harness sessions → `.stateroot/local/sessions/`; DSH v0 and v4 (including zstd) are read; qualified Codex boundaries and settled Claude prefixes retain local native archives automatically |
 | `stateroot session transfer <id> --to pi\|dsh\|claude` | resume a session in another harness | writes a real native session file (DSH v0, Claude JSONL chain); whole history; fidelity report (native/adapted/dropped); `--dry-run` previews |
 | `stateroot session restore <archive> --operation-id <uuid> [--home DIR]` | write a retained Claude archive as a new native session | fresh session id, no-overwrite creation, parsed back before the operation is recorded; idempotent operation UUID; `--home` targets a temporary home for preview |
