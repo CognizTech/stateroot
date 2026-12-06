@@ -78,7 +78,7 @@ fn no_handoff_identity_is_injected_and_recorded() {
 }
 
 #[test]
-fn cursor_session_start_injects_and_prompt_submit_is_capture_only() {
+fn cursor_session_starts_are_independent_and_prompts_are_capture_only() {
     let config_home = tempfile::tempdir().expect("config");
     let user_home = tempfile::tempdir().expect("home");
     let project = tempfile::tempdir().expect("project");
@@ -87,20 +87,22 @@ fn cursor_session_start_injects_and_prompt_submit_is_capture_only() {
 
     // Cursor's initial additional_context channel is sessionStart; postToolUse
     // is reserved for gated fallback and post-compaction restoration.
-    let start = stateroot(config_home.path(), user_home.path(), project.path())
-        .args(["hook", "SessionStart", "--harness", "cursor"])
-        .write_stdin(r#"{"conversation_id":"skills-chat"}"#)
-        .assert()
-        .success();
-    let start_out = stdout_of(&start);
-    assert!(
-        start_out.contains("additional_context"),
-        "cursor envelope: {start_out}"
-    );
-    assert!(
-        contains_marid(&start_out),
-        "session-start must inject: {start_out}"
-    );
+    for conversation in ["skills-chat", "5be521b7-ac2c-41f1-b2a7-676646ad3cb1"] {
+        let start = stateroot(config_home.path(), user_home.path(), project.path())
+            .args(["hook", "SessionStart", "--harness", "cursor"])
+            .write_stdin(serde_json::json!({"conversation_id": conversation}).to_string())
+            .assert()
+            .success();
+        let out = stdout_of(&start);
+        assert!(
+            out.contains("additional_context"),
+            "{conversation} envelope: {out}"
+        );
+        assert!(
+            contains_marid(&out),
+            "{conversation} must receive identity: {out}"
+        );
+    }
 
     // beforeSubmitPrompt is continue-only upstream — capture, never inject.
     let prompt = stateroot(config_home.path(), user_home.path(), project.path())
@@ -206,25 +208,6 @@ fn claude_primary_delivery_makes_prompt_capture_only() {
         !contains_marid(&prompt_out),
         "prompt after successful primary must stay capture-only: {prompt_out}"
     );
-}
-
-#[test]
-fn two_session_ids_are_independent() {
-    let config_home = tempfile::tempdir().expect("config");
-    let user_home = tempfile::tempdir().expect("home");
-    let project = tempfile::tempdir().expect("project");
-    seed_marid(config_home.path(), user_home.path());
-    init_project(config_home.path(), user_home.path(), project.path());
-
-    for id in ["chat-a", "chat-b"] {
-        let out = stateroot(config_home.path(), user_home.path(), project.path())
-            .args(["hook", "SessionStart", "--harness", "cursor"])
-            .write_stdin(format!(r#"{{"conversation_id":"{id}"}}"#))
-            .assert()
-            .success();
-        let text = stdout_of(&out);
-        assert!(contains_marid(&text), "{id}: {text}");
-    }
 }
 
 #[test]
@@ -562,36 +545,6 @@ fn legacy_hook_marker_suppresses_resume() {
 }
 
 #[test]
-fn sideragents_demo_both_chats_receive_marid_identity() {
-    let config_home = tempfile::tempdir().expect("config");
-    let user_home = tempfile::tempdir().expect("home");
-    let project = tempfile::tempdir().expect("project");
-    seed_marid(config_home.path(), user_home.path());
-    init_project(config_home.path(), user_home.path(), project.path());
-
-    let skills = stateroot(config_home.path(), user_home.path(), project.path())
-        .args(["hook", "SessionStart", "--harness", "cursor"])
-        .write_stdin(r#"{"conversation_id":"5d08e155-3828-403b-8a87-bf05871d083d"}"#)
-        .assert()
-        .success();
-    let hi = stateroot(config_home.path(), user_home.path(), project.path())
-        .args(["hook", "SessionStart", "--harness", "cursor"])
-        .write_stdin(r#"{"conversation_id":"5be521b7-ac2c-41f1-b2a7-676646ad3cb1"}"#)
-        .assert()
-        .success();
-
-    let skills_out = stdout_of(&skills);
-    let hi_out = stdout_of(&hi);
-    assert!(
-        contains_marid(&skills_out),
-        "list-skills chat: {skills_out}"
-    );
-    assert!(contains_marid(&hi_out), "hi chat: {hi_out}");
-    assert!(skills_out.contains("additional_context"));
-    assert!(hi_out.contains("additional_context"));
-}
-
-#[test]
 fn resume_without_handoff_dedupes_until_force() {
     let config_home = tempfile::tempdir().expect("config");
     let user_home = tempfile::tempdir().expect("home");
@@ -619,101 +572,49 @@ fn resume_without_handoff_dedupes_until_force() {
 }
 
 #[test]
-fn pi_missed_session_start_recovers_on_first_prompt() {
-    let config_home = tempfile::tempdir().expect("config");
-    let user_home = tempfile::tempdir().expect("home");
+fn pi_first_prompts_deliver_identity_with_or_without_session_start() {
+    let (config_home, user_home) = support::homes();
     let project = tempfile::tempdir().expect("project");
     seed_marid(config_home.path(), user_home.path());
     init_project(config_home.path(), user_home.path(), project.path());
 
-    let prompt = stateroot(config_home.path(), user_home.path(), project.path())
+    // This conversation missed session_start entirely.
+    let first = stateroot(config_home.path(), user_home.path(), project.path())
         .args(["hook", "before_agent_start", "--harness", "pi"])
         .write_stdin(r#"{"session_id":"pi-skills","prompt":"Can you list all of the skills that you have?"}"#)
         .assert()
         .success();
-    let out = stdout_of(&prompt);
+    let out = stdout_of(&first);
     assert!(
         contains_marid(&out),
-        "missed session-start must recover on before_agent_start: {out}"
+        "missed session-start must recover: {out}"
     );
-}
 
-#[test]
-fn pi_session_start_prints_but_does_not_mark() {
-    let config_home = tempfile::tempdir().expect("config");
-    let user_home = tempfile::tempdir().expect("home");
-    let project = tempfile::tempdir().expect("project");
-    seed_marid(config_home.path(), user_home.path());
-    init_project(config_home.path(), user_home.path(), project.path());
-
+    // A separate conversation still gets its own identity. The plugin
+    // discards session_start stdout, so that output must leave delivery open.
     let start = stateroot(config_home.path(), user_home.path(), project.path())
         .args(["hook", "session_start", "--harness", "pi"])
-        .write_stdin(r#"{"session_id":"pi-1"}"#)
+        .write_stdin(r#"{"session_id":"pi-greeting"}"#)
         .assert()
         .success();
-    assert!(
-        contains_marid(&stdout_of(&start)),
-        "session_start still prints (plugin discards stdout)"
-    );
+    let out = stdout_of(&start);
+    assert!(contains_marid(&out), "session_start still prints: {out}");
 
-    let prompt = stateroot(config_home.path(), user_home.path(), project.path())
-        .args(["hook", "before_agent_start", "--harness", "pi"])
-        .write_stdin(r#"{"session_id":"pi-1","prompt":"hello"}"#)
-        .assert()
-        .success();
-    assert!(
-        contains_marid(&stdout_of(&prompt)),
-        "first prompt must still inject because session_start is not marked delivered"
-    );
-}
-
-#[test]
-fn pi_two_session_ids_are_independent() {
-    let config_home = tempfile::tempdir().expect("config");
-    let user_home = tempfile::tempdir().expect("home");
-    let project = tempfile::tempdir().expect("project");
-    seed_marid(config_home.path(), user_home.path());
-    init_project(config_home.path(), user_home.path(), project.path());
-
-    for id in ["pi-chat-a", "pi-chat-b"] {
-        let out = stateroot(config_home.path(), user_home.path(), project.path())
+    for input in [
+        r#"{"session_id":"pi-greeting","prompt":"Hi"}"#,
+        r#"{"session_id":"pi-without-prompt"}"#,
+    ] {
+        let prompt = stateroot(config_home.path(), user_home.path(), project.path())
             .args(["hook", "before_agent_start", "--harness", "pi"])
-            .write_stdin(format!(r#"{{"session_id":"{id}"}}"#))
+            .write_stdin(input)
             .assert()
             .success();
-        let text = stdout_of(&out);
-        assert!(contains_marid(&text), "{id}: {text}");
+        let out = stdout_of(&prompt);
+        assert!(
+            contains_marid(&out),
+            "{input} must receive first-prompt delivery: {out}"
+        );
     }
-}
-
-#[test]
-fn pi_demo_both_chats_receive_marid_identity() {
-    let config_home = tempfile::tempdir().expect("config");
-    let user_home = tempfile::tempdir().expect("home");
-    let project = tempfile::tempdir().expect("project");
-    seed_marid(config_home.path(), user_home.path());
-    init_project(config_home.path(), user_home.path(), project.path());
-
-    let skills = stateroot(config_home.path(), user_home.path(), project.path())
-        .args(["hook", "before_agent_start", "--harness", "pi"])
-        .write_stdin(
-            r#"{"session_id":"5d08e155-3828-403b-8a87-bf05871d083d","prompt":"Can you list all of the skills that you have?"}"#,
-        )
-        .assert()
-        .success();
-    let hi = stateroot(config_home.path(), user_home.path(), project.path())
-        .args(["hook", "before_agent_start", "--harness", "pi"])
-        .write_stdin(r#"{"session_id":"5be521b7-ac2c-41f1-b2a7-676646ad3cb1","prompt":"Hi"}"#)
-        .assert()
-        .success();
-
-    let skills_out = stdout_of(&skills);
-    let hi_out = stdout_of(&hi);
-    assert!(
-        contains_marid(&skills_out),
-        "list-skills chat: {skills_out}"
-    );
-    assert!(contains_marid(&hi_out), "hi chat: {hi_out}");
 }
 
 // ---- Antigravity PreInvocation delivery (native contract) ------------------

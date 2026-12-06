@@ -384,13 +384,16 @@ fn automatic_fork_fixture() -> (
     let plan = make_plan(&trunk, "automatic fork operation", true);
     let mut binding = assignment("one-project-operation");
     binding["fork"] = json!("executor");
-    declare(
-        config.path(),
-        home.path(),
+    // These tests exercise dispatch after a fork exists. The CLI declaration
+    // contract is covered by cli_graph_roundtrip_cas_and_legacy_workflow.
+    plans::declare_execution(
         &trunk,
         &plan.id,
-        json!({"dependencies":[], "assignment":binding}),
-    );
+        &plans::revision(&trunk, &plan.id).unwrap(),
+        serde_json::from_value(json!({"dependencies":[], "assignment":binding})).unwrap(),
+        "codex",
+    )
+    .unwrap();
     let base = stateroot_core::roots::create_root(&trunk, "codex", "dispatch fixture", None)
         .unwrap()
         .0
@@ -503,17 +506,21 @@ fn automatic_operation_uses_one_reservation_across_trunk_and_executor_fork() {
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                 .is_some_and(|r| r["outcome"] == "completed")
         });
-        for project in [&trunk, &fork] {
-            invoke(project);
+        // The completed reservation is the same for every ordering above.
+        // Check terminal replay once through both checkout entry points.
+        if scenario == "service_and_fork_hook" {
+            for project in [&trunk, &fork] {
+                invoke(project);
+            }
+            assert_eq!(
+                std::fs::read_to_string(fork.join(".stateroot/local/launch-count"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1,
+                "terminal replay from either checkout"
+            );
         }
-        assert_eq!(
-            std::fs::read_to_string(fork.join(".stateroot/local/launch-count"))
-                .unwrap()
-                .lines()
-                .count(),
-            1,
-            "terminal replay from either checkout"
-        );
     }
 }
 

@@ -265,69 +265,48 @@ async fn background_update_never_crosses_channels() {
 }
 
 #[tokio::test]
-async fn tagged_self_update_check_hits_release_tag_not_latest() {
+async fn explicit_release_checks_use_the_requested_tag_and_channel() {
     let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/repos/stateroot-dev/stateroot/releases/tags/nightly"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(release_body(
-            "nightly",
-            "http://x/asset",
-            "http://x/checksums.txt",
-        )))
-        .expect(1)
-        .mount(&server)
-        .await;
     Mock::given(method("GET"))
         .and(path("/repos/stateroot-dev/stateroot/releases/latest"))
         .respond_with(ResponseTemplate::new(500))
         .expect(0)
         .mount(&server)
         .await;
-
-    let config_home = tempfile::tempdir().expect("config home");
+    let (config_home, user_home) = support::homes();
     seed_config(config_home.path(), &update_config_toml());
-    let user_home = tempfile::tempdir().expect("user home");
     let cwd = tempfile::tempdir().expect("cwd");
 
-    let out = stateroot(config_home.path(), user_home.path(), cwd.path())
-        .env("STATEROOT_GITHUB_API_BASE", server.uri())
-        .args(["self-update", "--check", "--tag", "nightly"])
-        .assert()
-        .success();
-    let stdout = String::from_utf8(out.get_output().stdout.clone()).expect("utf8");
-    assert!(stdout.contains("nightly"), "{stdout}");
-    assert!(stdout.contains("rolling preview"), "{stdout}");
-    assert!(stdout.contains("self-update --tag nightly"), "{stdout}");
-    server.verify().await;
-}
-
-#[tokio::test]
-async fn production_tag_normalizes_bare_semver() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/repos/stateroot-dev/stateroot/releases/tags/v0.1.2"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(release_body(
-            "v0.1.2",
-            "http://x/asset",
-            "http://x/checksums.txt",
-        )))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let config_home = tempfile::tempdir().expect("config home");
-    seed_config(config_home.path(), &update_config_toml());
-    let user_home = tempfile::tempdir().expect("user home");
-    let cwd = tempfile::tempdir().expect("cwd");
-
-    let out = stateroot(config_home.path(), user_home.path(), cwd.path())
-        .env("STATEROOT_GITHUB_API_BASE", server.uri())
-        .args(["self-update", "--check", "--tag", "0.1.2"])
-        .assert()
-        .success();
-    let stdout = String::from_utf8(out.get_output().stdout.clone()).expect("utf8");
-    assert!(stdout.contains("v0.1.2"), "{stdout}");
-    assert!(stdout.contains("production"), "{stdout}");
+    for (requested, tag, channel) in [
+        ("nightly", "nightly", "rolling preview"),
+        ("0.1.2", "v0.1.2", "production"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/repos/stateroot-dev/stateroot/releases/tags/{tag}"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(release_body(
+                tag,
+                "http://x/asset",
+                "http://x/checksums.txt",
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = stateroot(config_home.path(), user_home.path(), cwd.path())
+            .env("STATEROOT_GITHUB_API_BASE", server.uri())
+            .args(["self-update", "--check", "--tag", requested])
+            .assert()
+            .success();
+        let stdout = String::from_utf8_lossy(&result.get_output().stdout);
+        assert!(
+            stdout.contains(tag) && stdout.contains(channel),
+            "{requested}: {stdout}"
+        );
+        if tag == "nightly" {
+            assert!(stdout.contains("self-update --tag nightly"), "{stdout}");
+        }
+    }
     server.verify().await;
 }
 
