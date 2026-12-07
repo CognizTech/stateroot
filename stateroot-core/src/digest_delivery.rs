@@ -328,6 +328,29 @@ fn ledger_path(project_dir: &Path) -> std::path::PathBuf {
     local_store::root(project_dir).join(local_store::DIGEST_DELIVERY_PATH)
 }
 
+/// Recover older scheduler records using the exact session's post-output
+/// receipt. A manual resume or a different conversation is not evidence.
+pub fn hook_output_since(project_dir: &Path, harness: &str, session: &str, attempt: &str) -> bool {
+    let Ok(attempt) = chrono::DateTime::parse_from_rfc3339(attempt) else {
+        return false;
+    };
+    let Some(ledger) = fs::read_to_string(ledger_path(project_dir))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Ledger>(&text).ok())
+        .filter(|ledger| ledger.schema_version == SCHEMA_VERSION)
+    else {
+        return false;
+    };
+    let harness = normalize_harness(harness);
+    ledger.entries.iter().rev().any(|entry| {
+        entry.harness == harness
+            && entry.session_id.as_deref() == Some(session)
+            && entry.channel == DeliveryChannel::Hook
+            && chrono::DateTime::parse_from_rfc3339(&entry.delivered_at)
+                .is_ok_and(|at| at.timestamp_millis() >= attempt.timestamp_millis())
+    })
+}
+
 /// Read-only projection for health surfaces: latest `delivered_at` per
 /// harness. Never migrates or writes — a store holding only legacy markers
 /// simply reports no deliveries (unknown stays unknown).

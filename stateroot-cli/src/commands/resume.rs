@@ -1031,13 +1031,6 @@ skipping duplicate. If this session has no digest in context, pass --force to re
         }
     }
 
-    // Only a delivery that will actually render should spend time attempting
-    // the optional agentic merge.  Running it first can exceed the retry
-    // debounce and turn an immediate duplicate resume into a second digest.
-    if !deterministic {
-        let _ = super::compiler::try_agentic(ctx, false).await;
-    }
-
     let (handoff, _handoff_source) = fetch_handoff(&ctx.cwd);
 
     // 6D fail closed on a fork-binding mismatch: a handoff bound to a fork
@@ -1297,6 +1290,9 @@ skipping duplicate. If this session has no digest in context, pass --force to re
     // daily activity only (activation requires a recognized harness).
     if let Some(h) = recorded_harness.as_deref() {
         crate::telemetry::continuity_delivered(&ctx.config_dir, &ctx.cwd, h);
+    }
+    if !deterministic {
+        super::compiler::schedule_agentic(ctx, &ctx.cwd);
     }
     Ok(())
 }

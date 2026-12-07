@@ -93,6 +93,11 @@ supporting pages when the task needs them. For earlier lineage, inspect the
 named root or use `stateroot log --json --limit 10 --roots-only` and page
 back as needed.
 
+After an interrupted turn, the working brief carries the recent checkpoints
+even when the previous agent could not write a handoff. If a harness misses
+its startup hook, use the explicit resume fallback before inspecting the repo.
+Optional synthesis and update checks run separately from resume delivery.
+
 A silent repeat hook can be intentional delivery deduplication, not missing continuity. Session-boundary maintenance still runs; do not force another resume solely because a hook emitted no digest.
 
 ### 2) State-changing step -> checkpoint

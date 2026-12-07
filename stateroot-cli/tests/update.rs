@@ -70,7 +70,7 @@ fn update_config_toml() -> String {
 async fn polled_views_do_not_wait_for_release_network() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(4)))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(40)))
         .expect(0)
         .mount(&server)
         .await;
@@ -92,6 +92,22 @@ async fn polled_views_do_not_wait_for_release_network() {
             .assert()
             .success();
     }
+    // Use an eligible binary here so the test also guards the resume entry
+    // point against entering the awaited updater after writing stdout.
+    let install = tempfile::tempdir().expect("install dir");
+    installed_stateroot(
+        install.path(),
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+    )
+    .env("STATEROOT_GITHUB_API_BASE", server.uri())
+    .env("STATEROOT_DISABLE_SCHEDULED_UPDATE", "1")
+    .env("STATEROOT_TEST_BUILD_VERSION", "0.1.12")
+    .timeout(std::time::Duration::from_secs(30))
+    .args(["resume", "--harness", "commandcode", "--deterministic"])
+    .assert()
+    .success();
     server.verify().await;
 }
 

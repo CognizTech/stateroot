@@ -58,23 +58,123 @@ fn seed_transcript(user_home: &Path, project: &Path, session_id: &str) {
     );
 }
 
-#[test]
-fn resume_accepts_the_commandcode_harness() {
+#[tokio::test(flavor = "multi_thread")]
+async fn commandcode_resume_delivers_a_checkpoint_while_enrichment_is_stalled() {
+    use std::time::Duration;
+    use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+
     let (config_home, user_home) = homes();
     let project = tempfile::tempdir().expect("project");
     init_project(config_home.path(), user_home.path(), project.path());
+    let note = "Continue from the Codex checkpoint after quota exhaustion.";
+    stateroot(config_home.path(), user_home.path(), project.path())
+        .args(["--actor", "codex", "checkpoint", "--note", note])
+        .assert()
+        .success();
+    assert!(!project
+        .path()
+        .join(".stateroot/handoffs/current.json")
+        .exists());
+    write(&project.path().join("README.md"), "# Synthesis fixture");
+    write(
+        &config_home.path().join("config.toml"),
+        "[synthesis]\nenabled = true\n",
+    );
+
+    let provider = MockServer::start().await;
+    Mock::given(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(55)))
+        .mount(&provider)
+        .await;
 
     let out = stateroot(config_home.path(), user_home.path(), project.path())
         .args(["resume", "--harness", "commandcode"])
+        .env("DEEPSEEK_API_KEY", "fixture-key")
+        .env("STATEROOT_SYNTHESIS_API_BASE", provider.uri())
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .env("STATEROOT_LOG", "stateroot=debug")
+        .timeout(Duration::from_secs(30))
         .assert()
         .success();
     let stdout = String::from_utf8(out.get_output().stdout.clone()).expect("utf8");
-    assert!(!stdout.trim().is_empty(), "digest must render");
+    assert!(stdout.contains(note), "{stdout}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while provider
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .is_empty()
+    {
+        if tokio::time::Instant::now() >= deadline {
+            let worker =
+                std::fs::read_to_string(project.path().join(".stateroot/local/synthesis.log"));
+            panic!(
+                "no synthesis request; resume diagnostics: {}; worker log: {worker:?}",
+                String::from_utf8_lossy(&out.get_output().stderr)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     // Aliases resolve to the same harness (registry contract).
     stateroot(config_home.path(), user_home.path(), project.path())
         .args(["resume", "--harness", "command-code"])
         .assert()
         .success();
+}
+
+#[test]
+fn commandcode_tool_hook_retries_a_full_digest_with_no_output_receipt() {
+    use serde_json::{json, Value};
+    use stateroot_core::local_store;
+
+    let (config, home) = homes();
+    let project = tempfile::tempdir().expect("project");
+    init_project(config.path(), home.path(), project.path());
+    let note = "The Auth check is done. Continue with the retained next step.";
+    stateroot(config.path(), home.path(), project.path())
+        .args(["--actor", "codex", "checkpoint", "--note", note])
+        .assert()
+        .success();
+    let call = || {
+        stateroot(config.path(), home.path(), project.path())
+            .args(["hook", "post_tool_use", "--harness", "commandcode"])
+            .write_stdin(json!({"session_id":"retry-session","cwd":project.path()}).to_string())
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone()
+    };
+    let verify = |output: &[u8]| {
+        let parsed: Value = serde_json::from_slice(output).unwrap();
+        let context = parsed["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(context.contains(note), "{context}");
+    };
+    verify(&call());
+
+    // Recreate the persisted state left by an older hook killed after its
+    // scheduler write and before it emitted any output.
+    let injection = home.path().join(".stateroot/local/persona-injection");
+    let state = std::fs::read_dir(injection)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .unwrap();
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    assert_eq!(record["started"], true);
+    record.as_object_mut().unwrap().remove("output_confirmed");
+    std::fs::write(state, record.to_string()).unwrap();
+    std::fs::remove_file(local_store::root(project.path()).join(local_store::DIGEST_DELIVERY_PATH))
+        .unwrap();
+
+    verify(&call());
+    assert!(
+        call().is_empty(),
+        "a successful retry must settle the session"
+    );
 }
 
 #[test]

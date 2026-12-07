@@ -812,8 +812,22 @@ fn post_tool_needs_identity(
             state.pending_compaction
                 || (!hash.is_empty() && hash != state.content_hash)
                 || !state.started
+                || missed_hook_output(project_dir, quirk.id, payload, &state)
         }
     }
+}
+
+fn missed_hook_output(
+    project_dir: &Path,
+    harness: &str,
+    payload: &Value,
+    state: &stateroot_core::persona_injection::InjectionState,
+) -> bool {
+    state.started
+        && !state.output_confirmed
+        && digest_delivery::session_id_from_payload(payload).is_some_and(|session| {
+            !digest_delivery::hook_output_since(project_dir, harness, &session, &state.last_full_ts)
+        })
 }
 
 /// Command Code transcript entries carry compaction as
@@ -893,7 +907,7 @@ enum DeliveryDecision {
     /// Render the full context carrying this identity section (the full
     /// persona prefix for a FULL, the compressed pointer for a cadence
     /// delivery).
-    Render(String),
+    Render(String, Option<chrono::DateTime<chrono::Utc>>),
 }
 
 fn decide_delivery(
@@ -928,20 +942,37 @@ fn decide_delivery(
     // policy injects, and Cursor postToolUse (its only post-compaction
     // additional_context channel). An armed FULL waits for one of these.
     let deliverable = identity_event_marks(quirk, canonical);
+    let now = hook_now();
+    if deliverable
+        && stateroot_core::persona_injection::load_state(&home, &key)
+            .is_some_and(|state| missed_hook_output(project_dir, quirk.id, payload, &state))
+    {
+        // The scheduler's earlier attempt could have been killed while the
+        // digest was building. Request a full delivery on this usable event.
+        stateroot_core::persona_injection::decide_and_record(
+            &home,
+            &key,
+            "post_compaction",
+            "",
+            now,
+            false,
+            false,
+        );
+    }
     match stateroot_core::persona_injection::resolve_injection(
         &home,
         &key,
         canonical,
         &identity,
-        hook_now(),
+        now,
         mark,
         deliverable,
     ) {
         stateroot_core::persona_injection::InjectionResolution::Full => {
-            DeliveryDecision::Render(identity)
+            DeliveryDecision::Render(identity, Some(now))
         }
         stateroot_core::persona_injection::InjectionResolution::Compressed(pointer) => {
-            DeliveryDecision::Render(pointer)
+            DeliveryDecision::Render(pointer, None)
         }
         stateroot_core::persona_injection::InjectionResolution::Nothing => DeliveryDecision::Silent,
     }
@@ -1190,6 +1221,12 @@ struct HookContext {
     supporting: Vec<String>,
 }
 
+#[derive(Default)]
+struct HookOutput {
+    context_emitted: bool,
+    working_inline: bool,
+}
+
 impl HookContext {
     fn emit(
         mut self,
@@ -1198,7 +1235,7 @@ impl HookContext {
         canonical: &str,
         project_dir: &Path,
         payload: &Value,
-    ) -> bool {
+    ) -> HookOutput {
         let ordinary_context = !self.full.is_empty();
         let can_deliver = peer_event_delivers(quirk, canonical);
         let peer = if can_deliver && peer_project_matches(quirk, project_dir, payload) {
@@ -1257,7 +1294,7 @@ impl HookContext {
                 .insert(usize::from(!self.working.is_empty()), block);
         }
         if self.full.is_empty() {
-            return false;
+            return HookOutput::default();
         }
         let hook_ctx = Ctx {
             cwd: project_dir.to_path_buf(),
@@ -1276,6 +1313,9 @@ impl HookContext {
         );
         if !delivery.text.is_empty() {
             print_hook_injection(quirk, canonical, &delivery.text);
+            if std::io::Write::flush(&mut std::io::stdout()).is_err() {
+                return HookOutput::default();
+            }
             if let (Some((mail, p)), Some(message), Some(notice)) = (&peer, pending, &notice) {
                 if !delivery.retry && delivery.text.contains(notice) {
                     if let Err(err) = mail.acknowledge(p, &message.thread) {
@@ -1302,7 +1342,12 @@ impl HookContext {
                 false,
             );
         }
-        ordinary_context && delivery.working_inline && !delivery.text.is_empty()
+        HookOutput {
+            context_emitted: ordinary_context && !delivery.retry && !delivery.text.is_empty(),
+            working_inline: ordinary_context
+                && delivery.working_inline
+                && !delivery.text.is_empty(),
+        }
     }
 }
 
@@ -1343,6 +1388,9 @@ fn assemble_hook_context(
     if let Some(section) = super::resume::latest_activity_section(project_dir) {
         work.push_str(&section);
     }
+    if let Some(section) = super::resume::recent_checkpoints_section(project_dir) {
+        work.push_str(&section);
+    }
     // Push before pull: derived obligations/attention outrank the work view.
     if let Some(section) = super::resume::needs_attention_section(project_dir) {
         work.push_str(&section);
@@ -1365,9 +1413,6 @@ fn assemble_hook_context(
         }
     }
     let work_end = work.len();
-    if let Some(section) = super::resume::recent_checkpoints_section(project_dir) {
-        work.push_str(&section);
-    }
     if let Some(section) = super::resume::recent_delegations_section(project_dir) {
         work.push_str(&section);
     }
@@ -1587,6 +1632,21 @@ async fn resume_output(
     project_dir: &Path,
     payload: &Value,
 ) -> anyhow::Result<u8> {
+    let home =
+        stateroot_core::harness_install::home_dir().unwrap_or_else(|_| ctx.config_dir.clone());
+    let key = format!(
+        "{}:{}",
+        quirk.id,
+        stateroot_core::persona_injection::session_key(project_dir, payload)
+    );
+    let output_guard = match stateroot_core::persona_injection::try_output_guard(&home, &key) {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => return Ok(0),
+        Err(error) => {
+            tracing::debug!("hook delivery guard unavailable: {error}");
+            None
+        }
+    };
     if canonical == "session_start" {
         if let Err(err) = stateroot_core::learnings::record_first_session(project_dir, quirk.id) {
             note!("warning: could not record first-run harness: {err}");
@@ -1600,25 +1660,30 @@ async fn resume_output(
     //   RENDER  — at most one full context build, only for a full delivery.
     //   OUTPUT  — serialized here at the command boundary; effects follow a
     //             successful print, never precede one.
-    let digest = match decide_delivery(ctx, quirk, canonical, project_dir, payload) {
-        DeliveryDecision::Render(identity) => {
-            assemble_hook_context(&ctx.config_dir, project_dir, quirk.id, &identity)
-        }
-        DeliveryDecision::Silent => None,
+    let (digest, full_at) = match decide_delivery(ctx, quirk, canonical, project_dir, payload) {
+        DeliveryDecision::Render(identity, full_at) => (
+            assemble_hook_context(&ctx.config_dir, project_dir, quirk.id, &identity),
+            full_at,
+        ),
+        DeliveryDecision::Silent => (None, None),
     };
-    if digest
+    let output = digest
         .unwrap_or_default()
-        .emit(ctx, quirk, canonical, project_dir, payload)
-    {
+        .emit(ctx, quirk, canonical, project_dir, payload);
+    if let Some(full_at) = full_at.filter(|_| output.context_emitted) {
+        stateroot_core::persona_injection::confirm_output(&home, &key, full_at);
+    }
+    if output.working_inline {
         record_delivery_effects(ctx, quirk, canonical, project_dir, payload);
     }
+    drop(output_guard);
     // Maintenance is eligible at the session boundary whether or not this
     // event printed — a silent dedupe repeat must not skip the intended
     // automatic syncs or boundary recovery. It still runs AFTER any output:
     // harnesses kill slow hooks (cursor's default timeout), and a killed
     // process must not take the injection with it.
     if canonical == "session_start" {
-        session_start_maintenance(ctx, project_dir).await;
+        session_start_maintenance(ctx, project_dir);
     }
     Ok(0)
 }
@@ -1660,7 +1725,7 @@ fn record_delivery_effects(
 /// step behind (discovery reads sources live anyway), self-throttles where
 /// interval-gated, and never fails the hook. Kept callable separately from
 /// decision/rendering so policy tests never invoke it.
-async fn session_start_maintenance(ctx: &Ctx, project_dir: &Path) {
+fn session_start_maintenance(ctx: &Ctx, project_dir: &Path) {
     #[cfg(test)]
     SESSION_MAINTENANCE_RUNS.with(|c| c.set(c.get() + 1));
     // Skill federation sync (best-effort, never fails the hook).
@@ -1713,15 +1778,7 @@ async fn session_start_maintenance(ctx: &Ctx, project_dir: &Path) {
     // Session-start is a safe entrypoint for the boundary journal: kick
     // recovery for any job whose last drainer died (cheap due-scan only).
     super::drain_finalize::kick(project_dir);
-    // Dual-mode compiler: agentic when keyed/logged-in; never fails the hook.
-    let hook_ctx = Ctx {
-        cwd: project_dir.to_path_buf(),
-        config_dir: ctx.config_dir.clone(),
-        config: ctx.config.clone(),
-    };
-    if let Err(err) = super::compiler::try_agentic(&hook_ctx, false).await {
-        note!("warning: compiler skipped: {err}");
-    }
+    super::compiler::schedule_agentic(ctx, project_dir);
 }
 
 // ---------------------------------------------------------------------
@@ -2098,7 +2155,10 @@ async fn checkpoint_from_spool(
         if let Some(digest) =
             assemble_hook_context(&hook_ctx.config_dir, project_dir, quirk.id, &identity)
         {
-            if digest.emit(&hook_ctx, quirk, canonical, project_dir, payload) {
+            if digest
+                .emit(&hook_ctx, quirk, canonical, project_dir, payload)
+                .working_inline
+            {
                 crate::telemetry::continuity_delivered(&hook_ctx.config_dir, project_dir, quirk.id);
             }
         }

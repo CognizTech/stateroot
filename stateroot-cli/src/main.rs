@@ -126,6 +126,7 @@ async fn main() -> anyhow::Result<()> {
             | cli::Command::Peer(_)
             | cli::Command::McpStdio
             | cli::Command::SelfUpdate { .. }
+            | cli::Command::Synthesize { .. }
             | cli::Command::Uninstall { .. }
             | cli::Command::Editor(_)
             | cli::Command::External(_)
@@ -140,7 +141,7 @@ async fn main() -> anyhow::Result<()> {
             args.action,
             Some(cli::DelegateAction::List | cli::DelegateAction::Status { .. })
         ),
-        Command::Log(_) => true,
+        Command::Log(_) | Command::Resume(_) => true,
         _ => false,
     };
 

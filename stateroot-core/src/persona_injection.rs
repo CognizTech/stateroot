@@ -69,6 +69,9 @@ pub struct InjectionState {
     /// FULL is one-per-session; later session_starts stay silent).
     #[serde(default)]
     pub started: bool,
+    /// Output for the latest full project digest was emitted.
+    #[serde(default)]
+    pub output_confirmed: bool,
     /// True when a compaction boundary was observed but no prompt_submit
     /// has delivered the re-anchoring FULL yet. Set by pre_compact /
     /// post_compaction hook events; cleared by the next FULL.
@@ -109,6 +112,15 @@ fn state_file(home: &Path, key: &str) -> PathBuf {
 pub fn load_state(home: &Path, key: &str) -> Option<InjectionState> {
     let text = std::fs::read_to_string(state_file(home, key)).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// Prevent simultaneous hooks of one conversation from rebuilding the same
+/// digest. A killed hook releases the guard for the next eligible event.
+pub fn try_output_guard(
+    home: &Path,
+    key: &str,
+) -> std::io::Result<Option<crate::safe_io::ResourceMutationGuard>> {
+    crate::safe_io::ResourceMutationGuard::acquire(state_file(home, key))
 }
 
 /// Persist one session record (temp file + rename; best-effort by the
@@ -278,6 +290,7 @@ pub fn apply(
     match decision {
         Decision::Full => {
             state.last_full_ts = now.to_rfc3339();
+            state.output_confirmed = false;
             state.pending_compaction = false;
             if mark {
                 state.started = true;
@@ -302,6 +315,17 @@ pub fn apply(
         Decision::Nothing => {}
     }
     state
+}
+
+/// Confirm only the full injection this hook emitted. A later concurrent
+/// decision must keep its own pending output state.
+pub fn confirm_output(home: &Path, key: &str, full_at: chrono::DateTime<chrono::Utc>) {
+    if let Some(mut state) = load_state(home, key) {
+        if state.last_full_ts == full_at.to_rfc3339() {
+            state.output_confirmed = true;
+            let _ = save_state(home, key, &state);
+        }
+    }
 }
 
 /// Decide + persist for one hook event. Returns the decision; the state file

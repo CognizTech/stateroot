@@ -242,6 +242,8 @@ fn redirect_follow_allowed(previous: &reqwest::Url, next: &reqwest::Url) -> Resu
 /// the request body onto another origin.
 fn provider_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= PROVIDER_MAX_REDIRECTS {
                 return attempt.error(format!(
@@ -537,6 +539,36 @@ pub async fn try_agentic(ctx: &Ctx, force: bool) -> Result<AgenticOutcome> {
     gov.runs_today += 1;
     let _ = save_governance(ctx, &gov);
     Ok(AgenticOutcome::Merged)
+}
+
+/// Automatic enrichment is useful at session boundaries, but every digest
+/// must be usable before the provider or its proxy answers.
+pub fn schedule_agentic(ctx: &Ctx, project: &Path) {
+    if mode(ctx) != CompilerMode::Agentic {
+        return;
+    }
+    let log = local_store::root(project).join("local/synthesis.log");
+    let args = ["synthesize".into()];
+    let spawned = super::detached::spawn_self(&args, project, &log);
+    #[cfg(windows)]
+    let spawned = match spawned {
+        // Some editors and test runners disallow leaving their Windows job.
+        // Keep the optional worker in that job when breakaway is denied.
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            let plan = super::detached::DetachPlan {
+                args: args.to_vec(),
+                setsid: false,
+                breakaway: false,
+                stdin_null: true,
+            };
+            std::env::current_exe()
+                .and_then(|exe| super::detached::spawn_detached(&exe, &plan, project, &log))
+        }
+        result => result,
+    };
+    if let Err(err) = spawned {
+        tracing::debug!("could not schedule synthesis: {err}");
+    }
 }
 
 const INGEST_GOV_PATH: &str = "ingest-gov.json";
