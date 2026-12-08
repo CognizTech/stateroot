@@ -135,6 +135,18 @@ pub(crate) fn render_context_only(packet: &Value) -> String {
 /// a planner/executor split must surface even before any handoff exists.
 pub(crate) fn central_plan_section(project_dir: Option<&Path>) -> Option<String> {
     let (plan, _path) = project_dir.and_then(stateroot_core::plans::current)?;
+    Some(render_plan_section(project_dir, &plan))
+}
+
+pub(crate) fn session_plan_section(project_dir: &Path, id: &str) -> Option<String> {
+    let (plan, _) = stateroot_core::plans::load(project_dir, id)?;
+    Some(render_plan_section(Some(project_dir), &plan))
+}
+
+fn render_plan_section(
+    project_dir: Option<&Path>,
+    plan: &stateroot_core::plans::PlanMeta,
+) -> String {
     let mut section = format!(
         "## {} Plan\n\n",
         if plan.status == "active" {
@@ -160,7 +172,7 @@ pub(crate) fn central_plan_section(project_dir: Option<&Path>) -> Option<String>
     }
     section.push('\n');
     let directive = project_dir
-        .map(|dir| stateroot_core::continuity::plan_directive(dir, &plan))
+        .map(|dir| stateroot_core::continuity::plan_directive(dir, plan))
         .unwrap_or(stateroot_core::continuity::PlanDirective::Execute);
     match directive {
         stateroot_core::continuity::PlanDirective::Wait => {
@@ -198,13 +210,13 @@ pub(crate) fn central_plan_section(project_dir: Option<&Path>) -> Option<String>
     // drift — name it, never silently execute the substituted body. Plans
     // approved before approved_digest existed make no claim.
     if let Some(dir) = project_dir {
-        if stateroot_core::plans::drifted_since_approval(dir, &plan) {
+        if stateroot_core::plans::drifted_since_approval(dir, plan) {
             section.push_str(
                 "**Warning: plan body changed since approval** — review the body, then re-approve (`stateroot plan approve`) or restore the approved body.\n\n",
             );
         }
     }
-    Some(section)
+    section
 }
 
 /// "## Needs Attention" — the deterministic continuity push section, read
@@ -378,6 +390,76 @@ pub(crate) fn recent_checkpoints_section(project_dir: &Path) -> Option<String> {
     }
     out.push('\n');
     Some(out)
+}
+
+pub(crate) fn context_project_section(project_dir: &Path) -> String {
+    let manifest = local_store::read_manifest(project_dir).ok().flatten();
+    let name = manifest
+        .as_ref()
+        .and_then(|manifest| manifest["name"].as_str())
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| project_dir.file_name().and_then(|name| name.to_str()))
+        .unwrap_or("unnamed project");
+    format!(
+        "**Context project** {name}\n**Checkout** `{}`\nIf the user names a different project, use `stateroot --project <dir> resume` before replying.\n\n",
+        project_dir.display()
+    )
+}
+
+pub(crate) fn completed_checkpoint_section(
+    project_dir: &Path,
+    handoff: Option<&Value>,
+    include_conversation: bool,
+) -> Option<String> {
+    use stateroot_core::{finalize_journal, roots, transcripts};
+    let lineage = roots::lineage_refname_checked(project_dir).ok()?;
+    let boundary = finalize_journal::load_all(project_dir)
+        .into_iter()
+        .filter(|job| {
+            job.phase == finalize_journal::Phase::Complete
+                && job.lineage_ref == lineage
+                && !job.project_path.is_empty()
+                && transcripts::same_worktree(Path::new(&job.project_path), project_dir)
+        })
+        .max_by(|a, b| (&a.enqueued_at, &a.id).cmp(&(&b.enqueued_at, &b.id)))?;
+    if !boundary.checkpoint_only || boundary.harness != "commandcode" {
+        return None;
+    }
+    if let Some(handoff) = handoff {
+        if let Some(at) = handoff["written_at"]
+            .as_str()
+            .filter(|at| !at.is_empty())
+            .or_else(|| handoff["created_at"].as_str())
+        {
+            if !ts_newer(&boundary.enqueued_at, at) {
+                return None;
+            }
+        }
+    }
+    let path = Path::new(boundary.transcript.as_deref()?);
+    let provenance = format!(
+        "CommandCode session `{}` at {}. Checkpoint job `{}`.\nSource transcript `{}`.\n\n",
+        boundary.session_id,
+        boundary.enqueued_at,
+        boundary.id,
+        path.display(),
+    );
+    if !include_conversation {
+        return Some(format!(
+            "## Shared checkpoint activity (observed)\n\n{provenance}Continue the current chat's work. For a requested continuation, use `stateroot resume` or inspect the exact checkpoint.\n\n"
+        ));
+    }
+    let home = stateroot_core::harness_install::home_dir().ok()?;
+    let turn = transcripts::commandcode::checkpoint_excerpt(
+        &home,
+        project_dir,
+        path,
+        &boundary.session_id,
+        &boundary.enqueued_at,
+    )?;
+    Some(format!(
+        "## Latest completed checkpoint conversation (observed)\n\n{provenance}{turn}"
+    ))
 }
 
 /// "## Recent Delegations" — the last few delegations with live status
@@ -1072,6 +1154,7 @@ skipping duplicate. If this session has no digest in context, pass --force to re
         project.name.as_str()
     };
     out.push_str(&format!("# StateRoot Resume — {name}\n\n"));
+    out.push_str(&context_project_section(&ctx.cwd));
     if handoff_corrupt {
         out.push_str(
             "**STATE DEGRADED — the current handoff is unreadable.** Run `stateroot handoff repair` (corrupt bytes are quarantined machine-locally; the newest valid history packet is restored when one exists). Everything below predates the corruption.\n\n",
@@ -1106,6 +1189,9 @@ skipping duplicate. If this session has no digest in context, pass --force to re
         out.push_str("### USER.md\n\n");
         out.push_str(user);
         out.push_str("\n\n---\n\n");
+    }
+    if let Some(checkpoint) = completed_checkpoint_section(&ctx.cwd, handoff.as_ref(), true) {
+        out.push_str(&checkpoint);
     }
 
     if let Ok(home) = stateroot_core::harness_install::home_dir() {

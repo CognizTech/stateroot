@@ -370,6 +370,32 @@ pub fn record_binding(
     source: &str,
 ) -> Result<PlanBinding, String> {
     let _guard = crate::plans::write_guard(project_dir)?;
+    write_binding(project_dir, harness, session_id, plan_id, source)
+}
+
+/// A hook can attach an unassigned session to a delivered plan. Its project
+/// digest does not reassign an existing open session.
+pub fn record_initial_binding(
+    project_dir: &Path,
+    harness: &str,
+    session_id: &str,
+    plan_id: &str,
+    source: &str,
+) -> Result<(), String> {
+    let _guard = crate::plans::write_guard(project_dir)?;
+    if bound_plan_id(project_dir, harness, session_id).is_some() {
+        return Ok(());
+    }
+    write_binding(project_dir, harness, session_id, plan_id, source).map(|_| ())
+}
+
+fn write_binding(
+    project_dir: &Path,
+    harness: &str,
+    session_id: &str,
+    plan_id: &str,
+    source: &str,
+) -> Result<PlanBinding, String> {
     let Some((meta, _)) = crate::plans::load(project_dir, plan_id) else {
         return Err(format!("cannot bind to unknown plan `{plan_id}`"));
     };

@@ -16,7 +16,7 @@ fn write(path: &Path, body: &str) {
     std::fs::write(path, body).expect("write");
 }
 
-fn seed_transcript(user_home: &Path, project: &Path, session_id: &str) {
+fn seed_transcript(user_home: &Path, project: &Path, session_id: &str) -> std::path::PathBuf {
     let slug = project
         .file_name()
         .expect("slug")
@@ -39,7 +39,7 @@ fn seed_transcript(user_home: &Path, project: &Path, session_id: &str) {
             "id": "m1",
             "parentId": null,
             "timestamp": "2026-11-18T10:00:01.000Z",
-            "message": {"role": "user", "content": [{"type": "text", "text": "implement the adapter"}]},
+            "message": {"role": "user", "content": [{"type": "text", "text": "Use the retained reactor-package layout for the adapter."}]},
         }),
         serde_json::json!({
             "type": "message",
@@ -56,6 +56,7 @@ fn seed_transcript(user_home: &Path, project: &Path, session_id: &str) {
         &file.with_extension("checkpoints.jsonl"),
         "{\"type\":\"checkpoint\"}\n",
     );
+    file
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -214,11 +215,170 @@ fn install_writes_matcherless_hooks_mcp_and_instruction_block() {
 }
 
 #[test]
-fn session_sync_imports_native_commandcode_transcripts() {
+fn parallel_sessions_keep_assignments_and_explicit_resume_recovers_a_checkpoint() {
+    use serde_json::{json, Value};
+    use stateroot_core::{finalize_journal as journal, plans, roots, todo_federation, transcripts};
+
     let (config_home, user_home) = homes();
     let project = tempfile::tempdir().expect("project");
     init_project(config_home.path(), user_home.path(), project.path());
-    seed_transcript(user_home.path(), project.path(), "cc-session-1");
+    let session = "cc-session-1";
+    let decision = "Use the retained reactor-package layout for the adapter.";
+    let transcript = seed_transcript(user_home.path(), project.path(), session);
+    let mut boundary = journal::enqueue_with_capture(
+        project.path(),
+        "commandcode",
+        session,
+        transcript.to_str(),
+        &roots::lineage_refname(project.path()),
+        "checkpoint-fixture",
+        journal::BoundaryCapture {
+            checkpoint_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    journal::transition(
+        project.path(),
+        &mut boundary,
+        journal::Phase::Complete,
+        None,
+        None,
+    )
+    .unwrap();
+    let later = "This decision was made after the checkpoint.";
+    let mut full = std::fs::read_to_string(&transcript).unwrap();
+    full.push_str(
+        &json!({
+            "type":"message", "id":"m3", "parentId":"m2", "timestamp":"2099-01-01T00:00:00Z",
+            "message":{"role":"user", "content":[{"type":"text","text":later}]},
+        })
+        .to_string(),
+    );
+    full.push('\n');
+    write(&transcript, &full);
+
+    assert!(!project
+        .path()
+        .join(".stateroot/handoffs/current.json")
+        .exists());
+    let bind = |chat: &str, title: &str| {
+        let plan = plans::record(project.path(), title, "codex", None, "# Plan\n").unwrap();
+        plans::transition(project.path(), &plan.id, plans::PlanStatus::Approved).unwrap();
+        todo_federation::record_binding(project.path(), "codex", chat, &plan.id, "fixture")
+            .unwrap();
+        plan.id
+    };
+    let first = bind("packaging-chat", "Packaging assignment");
+    let second = bind("deployment-chat", "Deployment assignment");
+    let hook = |chat: &str| {
+        let result = stateroot(config_home.path(), user_home.path(), project.path())
+            .args(["hook", "session_start", "--harness", "codex"])
+            .write_stdin(json!({"session_id":chat,"cwd":project.path()}).to_string())
+            .assert()
+            .success();
+        let context: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        context["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for (chat, own, foreign) in [
+        ("packaging-chat", &first, &second),
+        ("deployment-chat", &second, &first),
+    ] {
+        let context = hook(chat);
+        assert!(context.contains("**Context project**"), "{context}");
+        assert!(
+            context.contains(&format!("**This session's plan** `{own}`")),
+            "{context}"
+        );
+        assert!(
+            !context.contains(&format!("**This session's plan** `{foreign}`")),
+            "{context}"
+        );
+        assert!(context.contains("Shared checkpoint activity") && context.contains(session));
+        assert!(context.contains(&boundary.id));
+        assert!(
+            !context.contains(decision) && !context.contains(later),
+            "{context}"
+        );
+    }
+    let unassigned = "independent-chat";
+    assert!(hook(unassigned).contains("Shared checkpoint activity"));
+    let manual = stateroot(config_home.path(), user_home.path(), user_home.path())
+        .arg("--project")
+        .arg(project.path())
+        .args(["resume", "--harness", "codex", "--force", "--deterministic"])
+        .assert()
+        .success();
+    let manual = String::from_utf8_lossy(&manual.get_output().stdout);
+    assert!(manual.contains(decision) && manual.contains(&boundary.id));
+    assert!(!manual.contains(later));
+
+    let recall = stateroot(config_home.path(), user_home.path(), project.path())
+        .args(["memory", "recall", "reactor-package"])
+        .assert()
+        .success();
+    let recall = String::from_utf8_lossy(&recall.get_output().stdout);
+    assert!(
+        recall.contains(decision) && recall.contains(session),
+        "{recall}"
+    );
+    let bundles = transcripts::bundle::build_bundles(
+        user_home.path(),
+        project.path(),
+        Some(&[session.into()]),
+        usize::MAX,
+    );
+    assert_eq!(bundles.len(), 1);
+    assert_eq!(bundles[0]["harness"], "commandcode");
+    assert!(bundles[0]["messages"].to_string().contains(decision));
+    assert!(
+        transcripts::bundle::build_bundles(
+            user_home.path(),
+            user_home.path(),
+            Some(&[session.into()]),
+            usize::MAX,
+        )
+        .is_empty(),
+        "a foreign project must not see this session"
+    );
+    let other_task = "Deploy the separate fixture service.";
+    stateroot(config_home.path(), user_home.path(), project.path())
+        .args([
+            "handoff",
+            "write",
+            "--from",
+            "codex",
+            "--plan",
+            &second,
+            "--objective",
+            "Deployment assignment",
+            "--task",
+            other_task,
+        ])
+        .assert()
+        .success();
+    write(
+        &config_home.path().join("persona.md"),
+        "## Working relationship\n\nUpdated fixture identity.\n",
+    );
+    let refreshed = hook("packaging-chat");
+    assert!(refreshed.contains("Shared handoff"), "{refreshed}");
+    assert!(refreshed.contains("Packaging assignment"));
+    assert!(!refreshed.contains(other_task));
+    assert_eq!(
+        todo_federation::bound_plan_id(project.path(), "codex", "packaging-chat"),
+        Some(first),
+    );
+    let deployment = hook("deployment-chat");
+    assert!(deployment.contains(other_task), "{deployment}");
+    let unassigned_context = hook(unassigned);
+    assert!(unassigned_context.contains("Updated fixture identity"));
+    assert!(unassigned_context.contains("Shared handoff"));
+    assert!(!unassigned_context.contains(other_task));
+    assert!(todo_federation::bound_plan_id(project.path(), "codex", unassigned).is_none());
 
     let out = stateroot(config_home.path(), user_home.path(), project.path())
         .args(["session", "sync", "--harness", "commandcode"])

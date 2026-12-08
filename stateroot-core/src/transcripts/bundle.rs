@@ -48,7 +48,10 @@ pub(crate) fn source_bundles(
 ) -> std::io::Result<Vec<Value>> {
     #[cfg(test)]
     SOURCE_PARSES.with(|count| count.set(count.get() + 1));
-    if matches!(harness, "codex" | "claude" | "kimi" | "openclaw") {
+    if matches!(
+        harness,
+        "codex" | "claude" | "kimi" | "openclaw" | "commandcode"
+    ) {
         return Ok(recent_file_bundle(home, project, harness, path)?
             .into_iter()
             .collect());
@@ -180,6 +183,8 @@ fn recent_file_bundle(
             }
             None
         }
+        "commandcode" if first["type"] == "session" => first["cwd"].as_str(),
+        "commandcode" => return Err(invalid("CommandCode native header unavailable")),
         _ => events.iter().find_map(|event| event["cwd"].as_str()),
     };
     let index;
@@ -213,6 +218,9 @@ fn recent_file_bundle(
         "openclaw" => {
             crate::sessions::extract::canonical_from_openclaw(&events, path, None, project)
         }
+        "commandcode" => {
+            crate::sessions::extract::canonical_from_commandcode(&events, path, project)
+        }
         _ => None,
     }
     .ok_or_else(|| invalid("native session identity/format unavailable in bounded source"))?;
@@ -243,6 +251,10 @@ pub(crate) fn source_files(
     for root in super::openclaw::store_roots(home) {
         roots.push(("openclaw", root.join("agents")));
     }
+    roots.push((
+        "commandcode",
+        paths::commandcode_root(home).join("projects"),
+    ));
     for (harness, root) in roots {
         let selected = |path: &Path| {
             let name = path
@@ -252,6 +264,7 @@ pub(crate) fn source_files(
             match harness {
                 "codex" => name.starts_with("rollout-") && name.ends_with(".jsonl"),
                 "kimi" => name == "wire.jsonl",
+                "commandcode" => super::commandcode::is_transcript(path),
                 // Trajectory companions use a separate trace schema; their
                 // canonical session siblings remain the native recall source.
                 "openclaw" => {
@@ -340,6 +353,12 @@ pub fn build_bundles(
         }
     }
 
+    for file in super::commandcode::session_files(home) {
+        if let Some(bundle) = bundle_commandcode(&file, project_dir) {
+            sessions.push(bundle);
+        }
+    }
+
     // Cursor state.vscdb (verified format; no compactions → full).
     for db_path in super::cursor::db_candidates(home) {
         if let Ok(db) = super::cursor::open_readonly(&db_path) {
@@ -381,6 +400,36 @@ pub fn build_bundles(
     });
     budget_guard(&mut sessions, max_bundle_chars);
     sessions
+}
+
+fn bundle_commandcode(file: &Path, project: &Path) -> Option<Value> {
+    let events = super::commandcode::parse_session_file(file)?;
+    let mut session = crate::sessions::extract::canonical_from_commandcode(&events, file, project)?;
+    crate::sessions::extract::separate_injected_context(&mut session.entries);
+    let messages = session
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            let text = entry.content.as_deref()?;
+            match entry.kind.as_str() {
+                "message" => Some(json!({"role": entry.role, "text": text})),
+                "tool_call" => Some(json!({"role": "tool_call", "name": entry.name, "text": text})),
+                "tool_result" => Some(json!({"role": "tool_result", "text": text})),
+                "compaction" => Some(json!({"role": "compaction_summary", "text": text})),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    Some(json!({
+        "session_id": session.session_id,
+        "harness": session.harness,
+        "cwd": session.cwd,
+        "source_path": file,
+        "started_at": session.entries.iter().find_map(|entry| entry.ts.as_deref()),
+        "ended_at": session.entries.iter().rev().find_map(|entry| entry.ts.as_deref()),
+        "windowing": "full",
+        "messages": messages,
+    }))
 }
 
 // ---------------------------------------------------------------------

@@ -98,6 +98,17 @@ even when the previous agent could not write a handoff. If a harness misses
 its startup hook, use the explicit resume fallback before inspecting the repo.
 Optional synthesis and update checks run separately from resume delivery.
 
+Check the digest's context project and checkout before answering where work
+left off. When the user names a different project, use its directory from
+`stateroot projects --json` and run
+`stateroot --project <dir> resume --harness <id>` before replying or acting.
+When several projects could own the request, ask which one. Parallel chats
+keep their assignments even in the same checkout. Automatic digests show
+other conversations' checkpoints as shared activity. When the user asks to
+continue that work, resume the selected project or inspect the exact
+checkpoint. Explicit resume can include the recent conversation excerpt and
+its source.
+
 A silent repeat hook can be intentional delivery deduplication, not missing continuity. Session-boundary maintenance still runs; do not force another resume solely because a hook emitted no digest.
 
 ### 2) State-changing step -> checkpoint

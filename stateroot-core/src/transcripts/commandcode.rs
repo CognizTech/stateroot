@@ -24,13 +24,78 @@ use super::{
 pub struct CommandCodeReader;
 
 /// True for a transcript file: `.jsonl` that is not a native sidecar.
-fn is_transcript(path: &Path) -> bool {
+pub(crate) fn is_transcript(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
     name.ends_with(".jsonl")
         && !name.ends_with(".checkpoints.jsonl")
         && !name.ends_with(".prompts.jsonl")
+}
+
+/// A bounded observed turn at an exact checkpoint locator. A session opened
+/// after this checkpoint cannot supply new messages to this excerpt.
+pub fn checkpoint_excerpt(
+    home: &Path,
+    project: &Path,
+    locator: &Path,
+    session_id: &str,
+    checkpoint_at: &str,
+) -> Option<String> {
+    let root = crate::harness_install::paths::commandcode_root(home)
+        .join("projects")
+        .canonicalize()
+        .ok()?;
+    let source = crate::path_identity::resolve_existing_file(locator)?
+        .canonicalize()
+        .ok()?;
+    if !source.starts_with(root) || !is_transcript(&source) {
+        return None;
+    }
+    let events = super::bundle::recent_jsonl(&source).ok()?;
+    let header = events.first()?;
+    if header["type"] != "session" || header["id"].as_str() != Some(session_id) {
+        return None;
+    }
+    let cutoff = chrono::DateTime::parse_from_rfc3339(checkpoint_at).ok()?;
+    let mut session =
+        crate::sessions::extract::canonical_from_commandcode(&events, &source, project)?;
+    crate::sessions::extract::separate_injected_context(&mut session.entries);
+    let mut messages = session.entries.iter().filter(|entry| {
+        entry.kind == "message"
+            && entry
+                .ts
+                .as_deref()
+                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                .is_some_and(|at| at <= cutoff)
+            && entry
+                .content
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+    });
+    let mut assistant = None;
+    let user = loop {
+        let entry = messages.next_back()?;
+        match entry.role.as_deref() {
+            Some("user") => break entry,
+            Some("assistant") if assistant.is_none() => assistant = Some(entry),
+            _ => {}
+        }
+    };
+    let mut excerpt = String::new();
+    for (entry, label, budget) in [(Some(user), "User", 1_200), (assistant, "Assistant", 700)] {
+        if let Some(text) = entry.and_then(|entry| entry.content.as_deref()) {
+            let preview = super::clean(text, budget);
+            excerpt.push_str(&format!("**{label}**\n"));
+            for line in preview.lines() {
+                excerpt.push_str("> ");
+                excerpt.push_str(line);
+                excerpt.push('\n');
+            }
+            excerpt.push('\n');
+        }
+    }
+    Some(excerpt)
 }
 
 /// Every Command Code transcript under the projects store.

@@ -907,7 +907,11 @@ enum DeliveryDecision {
     /// Render the full context carrying this identity section (the full
     /// persona prefix for a FULL, the compressed pointer for a cadence
     /// delivery).
-    Render(String, Option<chrono::DateTime<chrono::Utc>>),
+    Render {
+        identity: String,
+        full_at: Option<chrono::DateTime<chrono::Utc>>,
+        initial: bool,
+    },
 }
 
 fn decide_delivery(
@@ -943,10 +947,11 @@ fn decide_delivery(
     // additional_context channel). An armed FULL waits for one of these.
     let deliverable = identity_event_marks(quirk, canonical);
     let now = hook_now();
-    if deliverable
-        && stateroot_core::persona_injection::load_state(&home, &key)
-            .is_some_and(|state| missed_hook_output(project_dir, quirk.id, payload, &state))
-    {
+    let prior = stateroot_core::persona_injection::load_state(&home, &key);
+    let missed = prior
+        .as_ref()
+        .is_some_and(|state| missed_hook_output(project_dir, quirk.id, payload, state));
+    if deliverable && missed {
         // The scheduler's earlier attempt could have been killed while the
         // digest was building. Request a full delivery on this usable event.
         stateroot_core::persona_injection::decide_and_record(
@@ -968,11 +973,17 @@ fn decide_delivery(
         mark,
         deliverable,
     ) {
-        stateroot_core::persona_injection::InjectionResolution::Full => {
-            DeliveryDecision::Render(identity, Some(now))
-        }
+        stateroot_core::persona_injection::InjectionResolution::Full => DeliveryDecision::Render {
+            identity,
+            full_at: Some(now),
+            initial: deliverable && (missed || prior.is_none_or(|state| !state.started)),
+        },
         stateroot_core::persona_injection::InjectionResolution::Compressed(pointer) => {
-            DeliveryDecision::Render(pointer, None)
+            DeliveryDecision::Render {
+                identity: pointer,
+                full_at: None,
+                initial: false,
+            }
         }
         stateroot_core::persona_injection::InjectionResolution::Nothing => DeliveryDecision::Silent,
     }
@@ -1211,7 +1222,8 @@ fn hook_digest_with_identity(
     harness_id: &str,
     identity: &str,
 ) -> Option<String> {
-    assemble_hook_context(config_dir, project_dir, harness_id, identity).map(|context| context.full)
+    assemble_hook_context(config_dir, project_dir, harness_id, None, identity, true)
+        .map(|context| context.full)
 }
 
 #[derive(Default)]
@@ -1219,6 +1231,7 @@ struct HookContext {
     full: String,
     working: Vec<String>,
     supporting: Vec<String>,
+    initial_plan: Option<String>,
 }
 
 #[derive(Default)]
@@ -1355,12 +1368,37 @@ fn assemble_hook_context(
     config_dir: &Path,
     project_dir: &Path,
     harness_id: &str,
+    session_id: Option<&str>,
     identity: &str,
+    initial: bool,
 ) -> Option<HookContext> {
     #[cfg(test)]
     FULL_DIGEST_BUILDS.with(|c| c.set(c.get() + 1));
-    let _ = (config_dir, harness_id);
-    let handoff = local_store::read_handoff_local(project_dir).ok().flatten();
+    let mut handoff = local_store::read_handoff_local(project_dir).ok().flatten();
+    let mut scope = super::resume::context_project_section(project_dir);
+    let checkpoint =
+        super::resume::completed_checkpoint_section(project_dir, handoff.as_ref(), false)
+            .unwrap_or_default();
+    let session_plan = session_id
+        .and_then(|id| stateroot_core::todo_federation::bound_plan_id(project_dir, harness_id, id));
+    let unassigned_refresh = session_id.is_some() && session_plan.is_none() && !initial;
+    if let Some(plan) = &session_plan {
+        scope.push_str(&format!("**This session's plan** `{plan}`\n\n"));
+    }
+    if unassigned_refresh
+        || session_plan.as_deref().is_some_and(|plan| {
+            handoff
+                .as_ref()
+                .is_some_and(|packet| packet["plan_ref"]["id"].as_str() != Some(plan))
+        })
+    {
+        if let Some(seq) = handoff.as_ref().and_then(|packet| packet["seq"].as_i64()) {
+            scope.push_str(&format!(
+                "Shared handoff #{seq} is available with `stateroot handoff show {seq}`.\n\n"
+            ));
+        }
+        handoff = None;
+    }
     let mut work = String::new();
     // Corruption banners first — a quiet unreadable handoff silently degraded
     // sessions for days in the field before anyone noticed.
@@ -1396,7 +1434,19 @@ fn assemble_hook_context(
         work.push_str(&section);
     }
     let plan_start = work.len();
-    if let Some(section) = super::resume::central_plan_section(Some(project_dir)) {
+    let plan_section = if let Some(plan) = &session_plan {
+        super::resume::session_plan_section(project_dir, plan)
+    } else if unassigned_refresh {
+        stateroot_core::plans::current(project_dir).map(|(plan, _)| {
+            format!(
+                "**Shared project plan** {}. Read with `stateroot plan show {}`.\n\n",
+                plan.title, plan.id
+            )
+        })
+    } else {
+        super::resume::central_plan_section(Some(project_dir))
+    };
+    if let Some(section) = plan_section {
         work.push_str(&section);
     }
     let plan_end = work.len();
@@ -1440,23 +1490,10 @@ fn assemble_hook_context(
     let preferences = durable.as_deref().unwrap_or_default();
     let rules = rules.as_deref().unwrap_or_default();
 
-    let mut full = identity.to_string();
-    for section in [instructions, preferences, rules, &wiki, &pack, &work] {
-        if !section.trim().is_empty() {
-            if !full.is_empty() && !full.ends_with('\n') {
-                full.push('\n');
-            }
-            full.push_str(section.trim());
-            full.push('\n');
-        }
-    }
-    if full.trim().is_empty() {
-        return None;
-    }
-
     // These are producer boundaries, not Markdown heading guesses. A
     // handoff can contain arbitrary Markdown, including the same headings.
     let mut assignment = String::new();
+    let mut initial_plan = None;
     if let Some(packet) = &handoff {
         if let Some(seq) = packet["seq"].as_i64() {
             assignment.push_str(&format!("Handoff #{seq}\n"));
@@ -1475,12 +1512,40 @@ fn assemble_hook_context(
         }
         if let Some(plan) = packet["plan_ref"]["id"].as_str() {
             assignment.push_str(&format!("Handoff plan reference: {plan}\n"));
+            if initial && session_plan.is_none() {
+                initial_plan = Some(plan.to_owned());
+            }
         }
+    }
+    let mut full = identity.to_string();
+    for section in [
+        &scope,
+        &checkpoint,
+        &assignment,
+        instructions,
+        preferences,
+        rules,
+        &wiki,
+        &pack,
+        &work,
+    ] {
+        if !section.trim().is_empty() {
+            if !full.is_empty() && !full.ends_with('\n') {
+                full.push('\n');
+            }
+            full.push_str(section.trim());
+            full.push('\n');
+        }
+    }
+    if full.trim().is_empty() {
+        return None;
     }
     let recorded_plan = &work[plan_start..plan_end];
     let active_plan = recorded_plan.starts_with("## Active Plan");
     let mut working = vec![
         identity.to_string(),
+        scope,
+        checkpoint,
         work[..plan_start].to_string(),
         assignment,
         work[capabilities_end..work_end].to_string(),
@@ -1504,6 +1569,7 @@ fn assemble_hook_context(
         full: full.trim().to_string(),
         working,
         supporting,
+        initial_plan,
     })
 }
 
@@ -1602,29 +1668,6 @@ fn reconcile_boundary(ctx: &Ctx, project_dir: &Path) {
     }
 }
 
-/// Record the verified session-to-plan binding when a harness receives a
-/// plan-bearing handoff: digest delivery IS the receipt. `record_binding`
-/// validates the plan is approved/active, so a stale packet never binds.
-pub(crate) fn bind_session_plan(project_dir: &Path, harness: &str, session_id: &str, source: &str) {
-    let Ok(Some(packet)) = stateroot_core::local_store::read_handoff_local(project_dir) else {
-        return;
-    };
-    let Some(plan_id) = packet
-        .get("plan_ref")
-        .and_then(|p| p.get("id"))
-        .and_then(|v| v.as_str())
-    else {
-        return;
-    };
-    let _ = stateroot_core::todo_federation::record_binding(
-        project_dir,
-        harness,
-        session_id,
-        plan_id,
-        source,
-    );
-}
-
 async fn resume_output(
     ctx: &Ctx,
     quirk: &registry::HarnessQuirk,
@@ -1660,21 +1703,42 @@ async fn resume_output(
     //   RENDER  — at most one full context build, only for a full delivery.
     //   OUTPUT  — serialized here at the command boundary; effects follow a
     //             successful print, never precede one.
+    let session = digest_delivery::session_id_from_payload(payload);
     let (digest, full_at) = match decide_delivery(ctx, quirk, canonical, project_dir, payload) {
-        DeliveryDecision::Render(identity, full_at) => (
-            assemble_hook_context(&ctx.config_dir, project_dir, quirk.id, &identity),
+        DeliveryDecision::Render {
+            identity,
+            full_at,
+            initial,
+        } => (
+            assemble_hook_context(
+                &ctx.config_dir,
+                project_dir,
+                quirk.id,
+                session.as_deref(),
+                &identity,
+                initial,
+            ),
             full_at,
         ),
         DeliveryDecision::Silent => (None, None),
     };
-    let output = digest
-        .unwrap_or_default()
-        .emit(ctx, quirk, canonical, project_dir, payload);
+    let mut digest = digest.unwrap_or_default();
+    let initial_plan = digest.initial_plan.take();
+    let output = digest.emit(ctx, quirk, canonical, project_dir, payload);
     if let Some(full_at) = full_at.filter(|_| output.context_emitted) {
         stateroot_core::persona_injection::confirm_output(&home, &key, full_at);
     }
     if output.working_inline {
         record_delivery_effects(ctx, quirk, canonical, project_dir, payload);
+        if let (Some(session), Some(plan)) = (session.as_deref(), initial_plan.as_deref()) {
+            let _ = stateroot_core::todo_federation::record_initial_binding(
+                project_dir,
+                quirk.id,
+                session,
+                plan,
+                "hook-delivery",
+            );
+        }
     }
     drop(output_guard);
     // Maintenance is eligible at the session boundary whether or not this
@@ -1689,7 +1753,7 @@ async fn resume_output(
 }
 
 /// The effects of a successful print, in the established order: telemetry,
-/// the delivery ledger, the session→plan binding. Never called without
+/// and the delivery ledger. Never called without
 /// output — a failed render/output must not claim delivery.
 fn record_delivery_effects(
     ctx: &Ctx,
@@ -1714,9 +1778,6 @@ fn record_delivery_effects(
             payload,
             &content_fp,
         );
-        if let Some(session_id) = digest_delivery::session_id_from_payload(payload) {
-            bind_session_plan(project_dir, quirk.id, &session_id, "hook-delivery");
-        }
     }
 }
 
@@ -2152,9 +2213,14 @@ async fn checkpoint_from_spool(
             .unwrap_or_else(|_| hook_ctx.config_dir.clone());
         let identity =
             hook_identity_prefix(&hook_ctx.config_dir, &home, Some(project_dir), quirk.id);
-        if let Some(digest) =
-            assemble_hook_context(&hook_ctx.config_dir, project_dir, quirk.id, &identity)
-        {
+        if let Some(digest) = assemble_hook_context(
+            &hook_ctx.config_dir,
+            project_dir,
+            quirk.id,
+            digest_delivery::session_id_from_payload(payload).as_deref(),
+            &identity,
+            false,
+        ) {
             if digest
                 .emit(&hook_ctx, quirk, canonical, project_dir, payload)
                 .working_inline
