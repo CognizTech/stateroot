@@ -104,28 +104,32 @@ fn spawn_scheduled_update(config_dir: &Path, interval_hours: i64, worker: &Path)
     if lock_live {
         return;
     }
-    let Ok(log) = std::fs::File::create(config_dir.join("update-scheduled.log")) else {
+    let Ok(cwd) = std::env::current_dir() else {
         return;
     };
-    let Ok(log_err) = log.try_clone() else {
-        return;
+    let log = config_dir.join("update-scheduled.log");
+    let plan = super::detached::DetachPlan {
+        args: vec!["self-update".into()],
+        setsid: cfg!(unix),
+        breakaway: cfg!(windows),
+        stdin_null: true,
     };
-    let spawned = {
-        let mut cmd = std::process::Command::new(worker);
-        cmd.arg("self-update").stdout(log).stderr(log_err);
-        let plan = super::detached::DetachPlan {
-            args: vec!["self-update".into()],
-            setsid: cfg!(unix),
-            breakaway: cfg!(windows),
-            stdin_null: true,
-        };
-        debug_assert!(!super::detached::argv_looks_like_secret(&plan.args));
-        super::detached::apply_detach_flags(&mut cmd, &plan);
-        cmd.spawn()
+    let spawned = super::detached::spawn_detached(worker, &plan, &cwd, &log);
+    #[cfg(windows)]
+    let spawned = match spawned {
+        // Some editor jobs prohibit breakaway. Keep the retry windowless.
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            let plan = super::detached::DetachPlan {
+                breakaway: false,
+                ..plan
+            };
+            super::detached::spawn_detached(worker, &plan, &cwd, &log)
+        }
+        result => result,
     };
-    if let Ok(child) = spawned {
+    if let Ok(pid) = spawned {
         let entry = serde_json::json!({
-            "pid": child.id(),
+            "pid": pid,
             "started_at": chrono::Utc::now().to_rfc3339(),
         });
         let _ = std::fs::write(&lock, format!("{entry}\n"));
@@ -836,11 +840,16 @@ pub async fn download_and_install_quiet(
         Some(old) if old != &outcome.new_version => format!("{old} → {}", outcome.new_version),
         _ => outcome.new_version.clone(),
     };
-    note_update(&format!(
+    let message = format!(
         "updated to {} ({detail}) at {}",
         info.tag,
         outcome.installed_path.display()
-    ));
+    );
+    if quiet {
+        tracing::info!("{message}");
+    } else {
+        note_update(&message);
+    }
     rearm_install(&outcome.installed_path, quiet);
     Ok(outcome.installed_path)
 }
@@ -859,6 +868,14 @@ fn rearm_install(installed: &Path, quiet: bool) {
     cmd.arg("install").env("STATEROOT_NO_AUTO_UPDATE", "1");
     if std::env::var_os("STATEROOT_INSTALL_VIA").is_none() {
         cmd.env("STATEROOT_INSTALL_VIA", "self_update");
+    }
+    #[cfg(windows)]
+    {
+        use std::io::IsTerminal as _;
+        if quiet || (!std::io::stdout().is_terminal() && !std::io::stderr().is_terminal()) {
+            super::detached::hide_console(&mut cmd);
+            cmd.stdin(std::process::Stdio::null());
+        }
     }
     let result = if quiet {
         cmd.output().map(|o| o.status.success())
@@ -1371,12 +1388,11 @@ fn set_executable_if_unix(_installed: &Path, _source: &Path) -> anyhow::Result<(
 /// verification and rolls back.
 fn verify_binary(path: &Path) -> Result<String, String> {
     let mut attempt = 0;
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg("--version").stdin(std::process::Stdio::null());
+    super::detached::hide_console(&mut cmd);
     let output = loop {
-        match std::process::Command::new(path)
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .output()
-        {
+        match cmd.output() {
             Err(err) if matches!(err.raw_os_error(), Some(16) | Some(26)) && attempt < 5 => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50 * attempt));

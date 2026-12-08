@@ -2,7 +2,7 @@
 //! `_drain-finalize`.
 //!
 //! Unix: new session via `setsid` (child after fork, before exec).
-//! Windows: new process group + breakaway from job.
+//! Windows: no console window, with job breakaway when requested.
 //! Stdin is always null. Stdout/stderr go to a capped log (256KB rotation,
 //! matching the hook observation spool). Argv is flags-and-paths only —
 //! credentials stay in the environment.
@@ -22,7 +22,7 @@ pub struct DetachPlan {
     pub args: Vec<String>,
     /// Unix: `setsid` in the child.
     pub setsid: bool,
-    /// Windows: `CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB`.
+    /// Windows: leave the parent's job when allowed.
     pub breakaway: bool,
     /// Stdin is `/dev/null`.
     pub stdin_null: bool,
@@ -78,6 +78,18 @@ pub fn open_log_append(path: &Path) -> std::io::Result<(std::fs::File, std::fs::
     Ok((file, cloned))
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Keep captured or redirected subprocesses out of the Windows desktop.
+pub(super) fn hide_console(_cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        _cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
 /// Apply session-detach flags to `cmd`.
 pub fn apply_detach_flags(cmd: &mut Command, plan: &DetachPlan) {
     if plan.stdin_null {
@@ -99,11 +111,15 @@ pub fn apply_detach_flags(cmd: &mut Command, plan: &DetachPlan) {
         }
     }
     #[cfg(windows)]
-    if plan.breakaway {
+    {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+        let mut flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+        if plan.breakaway {
+            flags |= CREATE_BREAKAWAY_FROM_JOB;
+        }
+        cmd.creation_flags(flags);
     }
 }
 

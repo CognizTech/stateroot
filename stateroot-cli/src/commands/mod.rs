@@ -196,7 +196,9 @@ pub(crate) fn bounded_run(
         Some(file) => Stdio::from(file.try_clone().ok()?),
         None => Stdio::null(),
     };
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    detached::hide_console(&mut command);
+    let mut child = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(stdout)

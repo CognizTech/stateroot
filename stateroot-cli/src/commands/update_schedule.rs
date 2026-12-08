@@ -19,6 +19,7 @@ use super::update;
 use super::Ctx;
 
 const TASK_NAME: &str = "StateRoot Update";
+const WINDOWS_LAUNCHER: &str = "update-scheduled.js";
 const LAUNCHD_LABEL: &str = "dev.stateroot.selfupdate";
 const CRON_MARKER: &str = "# stateroot-selfupdate";
 const DAY_SECS: u64 = 86_400;
@@ -26,7 +27,11 @@ const DAY_SECS: u64 = 86_400;
 /// `stateroot install` hook point: register the daily schedule, best-effort.
 /// The caller owns reporting so machine-mode stdout stays a JSON document.
 pub fn ensure_registered(ctx: &Ctx) -> Option<Result<String>> {
-    if skip(ctx) {
+    // Older updaters set NO_AUTO_UPDATE for the install subprocess to
+    // prevent recursion. A re-arm may still replace its Windows task.
+    let windows_rearm =
+        cfg!(windows) && std::env::var("STATEROOT_INSTALL_VIA").as_deref() == Ok("self_update");
+    if skip(ctx, windows_rearm) {
         return None;
     }
     Some(register(ctx))
@@ -36,7 +41,7 @@ pub fn ensure_registered(ctx: &Ctx) -> Option<Result<String>> {
 pub fn manage(ctx: &Ctx, action: ScheduleAction) -> Result<()> {
     match action {
         ScheduleAction::Install => {
-            if skip(ctx) {
+            if skip(ctx, false) {
                 println!("auto-update schedule: skipped (auto-update is disabled)");
                 return Ok(());
             }
@@ -59,8 +64,9 @@ pub enum ScheduleAction {
     Status,
 }
 
-fn skip(ctx: &Ctx) -> bool {
-    update::disabled(ctx)
+fn skip(ctx: &Ctx, windows_rearm: bool) -> bool {
+    !ctx.config.update.enabled
+        || (!windows_rearm && update::disabled(ctx))
         || std::env::var_os("STATEROOT_DISABLE_SCHEDULED_UPDATE").is_some()
         || std::env::var_os("STATEROOT_TEST_CMD_PROBES").is_some()
 }
@@ -84,8 +90,8 @@ fn fire_time(exe: &Path) -> (u64, u64) {
 // Registration descriptors (pure — unit-tested on every OS).
 // ---------------------------------------------------------------------------
 
-/// Windows: `schtasks /create /f /tn … /sc daily /st HH:MM /tr "<exe>" self-update`.
-fn schtasks_args(exe: &Path) -> Vec<String> {
+/// Task Scheduler starts a GUI script host so it never allocates a console.
+fn schtasks_args(exe: &Path, launcher: &Path) -> Vec<String> {
     let (hour, minute) = fire_time(exe);
     vec![
         "/create".into(),
@@ -97,8 +103,43 @@ fn schtasks_args(exe: &Path) -> Vec<String> {
         "/st".into(),
         format!("{hour:02}:{minute:02}"),
         "/tr".into(),
-        format!("\"{}\" self-update", exe.display()),
+        format!("wscript.exe //B //nologo \"{}\"", launcher.display()),
     ]
+}
+
+fn windows_launcher(exe: &Path, config_dir: &Path, log: &Path) -> String {
+    let literal = |path: &Path| {
+        // JScript string literals also need their Unicode line delimiters escaped.
+        serde_json::Value::String(path.to_string_lossy().into_owned())
+            .to_string()
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029")
+    };
+    // Expand paths through cmd's delayed expansion so metacharacters in a
+    // user's paths are not reinterpreted. Keep Task Scheduler's exit status.
+    let command = serde_json::Value::String(
+        r#"cmd.exe /d /s /v:on /c ""!STATEROOT_UPDATE_EXE!" self-update >> "!STATEROOT_UPDATE_LOG!" 2>&1""#
+            .into(),
+    );
+    format!(
+        "var shell = new ActiveXObject(\"WScript.Shell\");\r\n\
+         var env = shell.Environment(\"PROCESS\");\r\n\
+         env(\"STATEROOT_HOME\") = {};\r\n\
+         env(\"STATEROOT_UPDATE_EXE\") = {};\r\n\
+         env(\"STATEROOT_UPDATE_LOG\") = {};\r\n\
+         WScript.Quit(shell.Run({command}, 0, true));\r\n",
+        literal(config_dir),
+        literal(exe),
+        literal(log),
+    )
+}
+
+fn write_windows_launcher(path: &Path, exe: &Path, config_dir: &Path, log: &Path) -> Result<()> {
+    let script = windows_launcher(exe, config_dir, log);
+    let mut bytes = vec![0xff, 0xfe];
+    bytes.extend(script.encode_utf16().flat_map(u16::to_le_bytes));
+    stateroot_core::safe_io::atomic_replace(path, &bytes)?;
+    Ok(())
 }
 
 /// Linux cron line (idempotency via the trailing marker comment).
@@ -158,7 +199,10 @@ fn launchd_plist_path() -> Option<PathBuf> {
 fn register(ctx: &Ctx) -> Result<String> {
     let exe = std::env::current_exe()?;
     if cfg!(target_os = "windows") {
-        let args = schtasks_args(&exe);
+        std::fs::create_dir_all(&ctx.config_dir)?;
+        let launcher = ctx.config_dir.join(WINDOWS_LAUNCHER);
+        write_windows_launcher(&launcher, &exe, &ctx.config_dir, &log_path(ctx))?;
+        let args = schtasks_args(&exe, &launcher);
         run_quiet("schtasks", &args)?;
         Ok(format!(
             "registered Windows task `{TASK_NAME}` (daily, runs `self-update`)"
@@ -205,10 +249,12 @@ fn register(ctx: &Ctx) -> Result<String> {
 }
 
 fn remove(ctx: &Ctx) -> Result<Option<String>> {
-    let _ = ctx;
     if cfg!(target_os = "windows") {
         match run_quiet("schtasks", ["/delete", "/f", "/tn", TASK_NAME]) {
-            Ok(()) => Ok(Some(format!("Windows task `{TASK_NAME}`"))),
+            Ok(()) => {
+                let _ = std::fs::remove_file(ctx.config_dir.join(WINDOWS_LAUNCHER));
+                Ok(Some(format!("Windows task `{TASK_NAME}`")))
+            }
             Err(_) => Ok(None),
         }
     } else if cfg!(target_os = "macos") {
@@ -269,7 +315,9 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let status = std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    super::detached::hide_console(&mut command);
+    let status = command
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -316,14 +364,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schtasks_args_carry_daily_task_and_exe() {
-        let exe = Path::new("C:\\Users\\u\\AppData\\Local\\Programs\\stateroot\\stateroot.exe");
-        let args = schtasks_args(exe);
+    fn schtasks_args_carry_daily_task_and_hidden_launcher() {
+        let config = Path::new(r"C:\Users\u & 工具\StateRoot");
+        let exe = config.join("stateroot.exe");
+        let launcher = config.join(WINDOWS_LAUNCHER);
+        let args = schtasks_args(&exe, &launcher);
         let joined = args.join(" ");
         assert!(joined.contains("/create"), "{joined}");
         assert!(joined.contains("/sc daily"), "{joined}");
         assert!(joined.contains(TASK_NAME), "{joined}");
-        assert!(joined.contains("stateroot.exe\" self-update"), "{joined}");
+        let action = args.last().unwrap();
+        let script_path = action.strip_prefix("wscript.exe //B //nologo \"").unwrap();
+        assert_eq!(Path::new(script_path.strip_suffix('"').unwrap()), launcher);
+        let script = windows_launcher(&exe, config, &config.join("update-scheduled.log"));
+        assert!(script.contains(" self-update >> "));
+        assert!(script.contains("env(\"STATEROOT_HOME\")"));
+        assert!(script.contains(", 0, true)"));
         let st = args
             .iter()
             .position(|a| a == "/st")
@@ -331,6 +387,25 @@ mod tests {
             .expect("/st");
         let (h, m) = st.split_once(':').expect("HH:MM");
         assert!(h.parse::<u64>().expect("hour") < 24 && m.parse::<u64>().expect("min") < 60);
+
+        #[cfg(windows)]
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let config = temp.path().join("tool & %windir% !scope!");
+            std::fs::create_dir(&config).unwrap();
+            let launcher = config.join(WINDOWS_LAUNCHER);
+            let worker = config.join("fixture.cmd");
+            let log = config.join("update-scheduled.log");
+            std::fs::write(&worker, "@echo off\r\necho %1\r\nexit /b 7\r\n").unwrap();
+            write_windows_launcher(&launcher, &worker, &config, &log).unwrap();
+            let status = std::process::Command::new("wscript.exe")
+                .args(["//B", "//nologo"])
+                .arg(launcher)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(7));
+            assert_eq!(std::fs::read_to_string(log).unwrap().trim(), "self-update");
+        }
     }
 
     #[test]
@@ -375,12 +450,24 @@ mod tests {
     }
 
     #[test]
-    fn ensure_registered_skips_when_scheduled_update_disabled() {
+    fn schedule_honors_user_opt_out_and_distinguishes_the_rearm_subprocess() {
         let _guard = crate::test_env::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = Ctx {
+            cwd: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
+            config: Default::default(),
+        };
         std::env::set_var("STATEROOT_DISABLE_SCHEDULED_UPDATE", "1");
-        // Would attempt real OS registration without the skip — reaching
-        // this assert means the gate held.
-        assert!(std::env::var_os("STATEROOT_DISABLE_SCHEDULED_UPDATE").is_some());
+        assert!(skip(&ctx, false));
+        assert!(skip(&ctx, true));
         std::env::remove_var("STATEROOT_DISABLE_SCHEDULED_UPDATE");
+
+        std::env::set_var("STATEROOT_NO_AUTO_UPDATE", "1");
+        assert!(skip(&ctx, false));
+        assert!(!skip(&ctx, true));
+        ctx.config.update.enabled = false;
+        assert!(skip(&ctx, true));
+        std::env::remove_var("STATEROOT_NO_AUTO_UPDATE");
     }
 }

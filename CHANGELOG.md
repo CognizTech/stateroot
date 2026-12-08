@@ -5,6 +5,21 @@ StateRoot is pre-1.0 and milestones land as minor versions.
 
 ## Unreleased
 
+## v0.2.19 — 2026-12-08
+
+- Daily and hook-triggered Windows updates run without opening a console.
+  Update re-arm replaces the existing daily task with a hidden launcher.
+- Continue Command Code work from a checkpoint after an interruption or a
+  harness switch. StateRoot delivers deterministic context first and retries
+  unconfirmed hook delivery. Explicit resume can recover the observed
+  Command Code conversation through its verified checkpoint.
+- Parallel conversations in the same checkout retain their own plan
+  assignments when context refreshes. Digests identify the project and
+  checkout and surface shared checkpoint activity.
+- Send an explicit peer notice to a registered local project's session and
+  retain its source project and session identity. When project ownership is
+  ambiguous, the bundled skill directs agents to clarify the destination.
+
 ## v0.2.18 — 2026-12-04
 
 - Peer messages support one-way notices, normal follow-ups, and explicit

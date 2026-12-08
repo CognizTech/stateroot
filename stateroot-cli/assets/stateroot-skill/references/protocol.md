@@ -324,6 +324,11 @@ not a promise that graph-independent work can edit the same files safely.
 
 ## Update troubleshooting
 
+On Windows, automatic CLI updates run without a console window. For daily
+or hook-triggered updates, look for updater output in `update-scheduled.log`
+under the StateRoot config directory. Manual `stateroot self-update` prints
+its result to the calling terminal.
+
 After a CLI update, rearming refreshes the current channel's release metadata
 before reconciling editor extensions. This avoids stale asset IDs and version
 information when rolling releases replace their VSIX and manifest.

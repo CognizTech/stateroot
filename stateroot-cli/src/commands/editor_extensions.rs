@@ -705,6 +705,7 @@ fn host_stage_dir(launcher: &Path) -> Result<PathBuf, String> {
 
 fn run_editor(program: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = spawn_editor(program);
+    super::detached::hide_console(&mut cmd);
     let args_vec: Vec<String> = if needs_cmd_wrap(program) {
         // Windows host processes can't read Linux paths; absolute path
         // arguments (the VSIX) must arrive as Windows paths.
