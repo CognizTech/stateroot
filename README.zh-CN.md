@@ -148,6 +148,8 @@ StateRoot 随着工作推进保存项目版本。你可以比较变化、在独�
 
 CLI 提供 **Linux x64 和 ARM64**、**Windows x64**、**macOS Apple Silicon** 版本。一个二进制文件，无需额外运行时。
 
+如需直接下载 ZIP 压缩包，请参阅[从 Gitee 镜像安装](#从-gitee-镜像安装)。
+
 ### Linux
 
 ```bash
@@ -173,6 +175,28 @@ curl -sSfL https://github.com/CognizTech/stateroot/releases/latest/download/inst
 ```
 
 默认安装到 `~/.local/bin`。Intel Mac 可以[从源码构建](https://stateroot.dev/docs/getting-started/installation#from-source)，也可以直接克隆本仓库，再执行 `cargo build --release -p stateroot-cli`。需要 Rust 1.85+，libgit2 已随源码提供；生成的二进制文件位于 `target/release/stateroot`。
+
+### 从 Gitee 镜像安装
+
+打开 [Gitee 发布页](https://gitee.com/cogniz-tech/stateroot/releases)，选择最新稳定版，下载对应平台的 StateRoot ZIP 压缩包并解压。
+
+| 平台 | ZIP 文件名后缀 | 解压后的文件 |
+| --- | --- | --- |
+| Windows x64 | `-windows-x64.zip` | `StateRootSetup-x64.msi` |
+| Linux x64（含 WSL） | `-linux-x64.zip` | `stateroot-linux-x64` |
+| Linux ARM64（含 WSL） | `-linux-arm64.zip` | `stateroot-linux-arm64` |
+| macOS Apple Silicon | `-macos-aarch64.zip` | `stateroot-macos-aarch64` |
+
+在 Windows 上运行解压后的 MSI。Linux 和 macOS 用户将解压后的二进制文件安装为 `stateroot`。以 Linux x64 为例，请在解压目录中运行以下命令。
+
+```bash
+install -d "$HOME/.local/bin"
+install -m 755 ./stateroot-linux-x64 "$HOME/.local/bin/stateroot"
+```
+
+Linux 和 macOS 用户请使用表中对应的二进制文件名，并将 `~/.local/bin` 加入 `PATH`。每个 ZIP 均包含 `checksums.txt`。在 Linux 上运行 `sha256sum -c checksums.txt` 校验解压后的文件，在 macOS 上运行 `shasum -a 256 -c checksums.txt`。
+
+镜像还提供 `-vscode.zip` 压缩包。解压后，在 VS Code 或 Cursor 的扩展面板中选择**从 VSIX 安装…**。通过 Gitee 更新 CLI 时，下载新版压缩包后按上述步骤安装即可。
 
 ```bash
 stateroot --version

@@ -148,6 +148,8 @@ Install the StateRoot extension for [**Cursor**](https://open-vsx.org/extension/
 
 The CLI ships for **Linux x64 and ARM64**, **Windows x64**, and **macOS Apple Silicon**. One binary, no extra runtime.
 
+For direct ZIP downloads, see [Install from the Gitee mirror](#install-from-the-gitee-mirror).
+
 ### Linux
 
 ```bash
@@ -173,6 +175,28 @@ curl -sSfL https://github.com/CognizTech/stateroot/releases/latest/download/inst
 ```
 
 Installs to `~/.local/bin`. Intel Macs can [build from source](https://stateroot.dev/docs/getting-started/installation#from-source), or straight from this repo: clone it, then `cargo build --release -p stateroot-cli` (Rust 1.85+; libgit2 is vendored) — the binary lands at `target/release/stateroot`.
+
+### Install from the Gitee mirror
+
+Open [Gitee Releases](https://gitee.com/cogniz-tech/stateroot/releases) and choose the latest stable release. Download and extract the StateRoot ZIP for your platform.
+
+| Platform | ZIP filename ends in | File inside |
+| --- | --- | --- |
+| Windows x64 | `-windows-x64.zip` | `StateRootSetup-x64.msi` |
+| Linux x64, including WSL | `-linux-x64.zip` | `stateroot-linux-x64` |
+| Linux ARM64, including WSL | `-linux-arm64.zip` | `stateroot-linux-arm64` |
+| macOS Apple Silicon | `-macos-aarch64.zip` | `stateroot-macos-aarch64` |
+
+Run the extracted MSI on Windows. On Linux and macOS, install the extracted binary as `stateroot`. On Linux x64, run these commands from the extracted directory.
+
+```bash
+install -d "$HOME/.local/bin"
+install -m 755 ./stateroot-linux-x64 "$HOME/.local/bin/stateroot"
+```
+
+On Linux and macOS, use the binary filename from the table and add `~/.local/bin` to your `PATH`. Each ZIP includes `checksums.txt`. On Linux, verify the extracted file with `sha256sum -c checksums.txt`. On macOS, use `shasum -a 256 -c checksums.txt`.
+
+The mirror also provides a `-vscode.zip` archive. Extract its VSIX and choose **Extensions → Install from VSIX…** in VS Code or Cursor. To update via Gitee, repeat the CLI installation with the newer release archive.
 
 ```bash
 stateroot --version
