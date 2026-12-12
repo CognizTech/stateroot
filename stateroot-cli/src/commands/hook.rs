@@ -583,15 +583,11 @@ pub async fn run(ctx: &Ctx, event: &str, harness: &str) -> anyhow::Result<u8> {
                 }
                 // A tool failure is only evidence if its payload lands: the
                 // checkpoint lane alone retains a label over the prior tail.
-                // Antigravity has no native failure event (the canonical only
-                // arises from the failed-PostToolUse remap above) and Claude
-                // Code gained a native PostToolUseFailure — capture the
-                // authorized tool-result/error payload durably for both before
-                // the checkpoint. Other harnesses are deliberately excluded:
-                // full payload capture on every failure is a volume decision,
-                // not a default.
+                // Persist tool results reported on the failure-only channel
+                // before the checkpoint. These adapters send no success-path
+                // capture event for the same failure.
                 if canonical == "tool_failure"
-                    && matches!(configured.id, "antigravity" | "claude-code")
+                    && matches!(configured.id, "antigravity" | "claude-code" | "opencode")
                 {
                     capture_observation(quirk, canonical, project_dir, &payload)?;
                 }

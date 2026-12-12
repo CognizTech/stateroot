@@ -333,72 +333,68 @@ fn read_jsonish(path: &Path) -> Option<Value> {
     if let Ok(v) = serde_json::from_str::<Value>(&text) {
         return Some(v);
     }
-    // Tolerant JSON5-ish: drop // line comments and trailing commas.
+    // The native configuration permits comments and trailing commas.
     let cleaned = strip_json_comments(&text);
     serde_json::from_str(&cleaned).ok()
 }
 
-fn strip_json_comments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for line in input.lines() {
-        let mut truncated = line;
-        if let Some(idx) = find_unquoted(line, "//") {
-            truncated = &line[..idx];
-        }
-        out.push_str(truncated);
-        out.push('\n');
-    }
-    // Remove trailing commas before } or ]
-    let mut cleaned = String::with_capacity(out.len());
-    let chars: Vec<char> = out.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == ',' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j].is_whitespace() {
-                j += 1;
+pub(crate) fn strip_json_comments(input: &str) -> String {
+    let mut chars = input.chars().peekable();
+    let mut json = String::with_capacity(input.len());
+    let mut comma = None;
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.next_if_eq(&'/').is_some() => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                json.push('\n');
             }
-            if j < chars.len() && (chars[j] == '}' || chars[j] == ']') {
-                i += 1;
-                continue;
+            '/' if chars.next_if_eq(&'*').is_some() => {
+                loop {
+                    match chars.next() {
+                        Some('*') if chars.next_if_eq(&'/').is_some() => break,
+                        Some(_) => {}
+                        None => return input.to_owned(),
+                    }
+                }
+                json.push(' ');
+            }
+            '"' => {
+                comma = None;
+                json.push(c);
+                while let Some(c) = chars.next() {
+                    json.push(c);
+                    if c == '"' {
+                        break;
+                    }
+                    if c == '\\' {
+                        if let Some(escaped) = chars.next() {
+                            json.push(escaped);
+                        }
+                    }
+                }
+            }
+            ',' => {
+                comma = Some(json.len());
+                json.push(c);
+            }
+            '}' | ']' => {
+                if let Some(offset) = comma.take() {
+                    json.truncate(offset);
+                }
+                json.push(c);
+            }
+            c if c.is_ascii_whitespace() => json.push(c),
+            _ => {
+                comma = None;
+                json.push(c);
             }
         }
-        cleaned.push(chars[i]);
-        i += 1;
     }
-    cleaned
-}
-
-fn find_unquoted(line: &str, needle: &str) -> Option<usize> {
-    let mut in_string = false;
-    let mut escape = false;
-    let bytes = line.as_bytes();
-    let n = needle.as_bytes();
-    let mut i = 0;
-    while i + n.len() <= bytes.len() {
-        let c = bytes[i] as char;
-        if in_string {
-            if escape {
-                escape = false;
-            } else if c == '\\' {
-                escape = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-        if bytes[i..].starts_with(n) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    json
 }
 
 #[cfg(test)]

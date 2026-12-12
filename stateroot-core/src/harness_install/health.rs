@@ -587,6 +587,30 @@ fn config_component(detection: &detect::Detection) -> ComponentHealth {
 }
 
 fn hooks_component(home: &Path, quirk: &HarnessQuirk) -> ComponentHealth {
+    if quirk.id == "opencode" {
+        let path =
+            super::plugins::ts_plugin_install_path(home, quirk).expect("OpenCode plugin path");
+        return match std::fs::read_to_string(&path) {
+            Ok(src) if src == super::plugins::render_ts_plugin(quirk) => ComponentHealth::new(
+                ComponentState::Ok,
+                format!("managed plugin {}", path.display()),
+            ),
+            Ok(_) => ComponentHealth::new(
+                ComponentState::Missing,
+                format!(
+                    "{} differs from the current StateRoot plugin",
+                    path.display()
+                ),
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                ComponentHealth::new(ComponentState::Missing, "no OpenCode lifecycle plugin")
+            }
+            Err(err) => ComponentHealth::new(
+                ComponentState::Unreadable,
+                format!("{} unreadable ({err})", path.display()),
+            ),
+        };
+    }
     let Some(target) = quirk.hooks else {
         return ComponentHealth::not_applicable();
     };
@@ -772,6 +796,25 @@ fn mcp_component(home: &Path, quirk: &HarnessQuirk) -> ComponentHealth {
     if !path.is_file() {
         return ComponentHealth::new(ComponentState::Missing, "no MCP registration");
     }
+    if target.shape == super::registry::McpShape::OpenCode {
+        return match super::opencode::mcp_configured(&path) {
+            Ok(true) => ComponentHealth::new(
+                ComponentState::Ok,
+                format!("enabled OpenCode server in {}", path.display()),
+            ),
+            Ok(false) => ComponentHealth::new(
+                ComponentState::Missing,
+                format!(
+                    "{} has no enabled native StateRoot MCP entry",
+                    path.display()
+                ),
+            ),
+            Err(err) => ComponentHealth::new(
+                ComponentState::Unreadable,
+                format!("{} unreadable ({err})", path.display()),
+            ),
+        };
+    }
     let root_key = match target.shape {
         super::registry::McpShape::ServersJson => "servers",
         super::registry::McpShape::OpenClawMcpServers => "mcp.servers",
@@ -853,7 +896,7 @@ pub fn integration_health(
     // surfaced in `evidence_problems`, never silently treated as "no flow".
     let (deliveries, delivery_diagnosis) = match project_dir {
         Some(dir) => {
-            let (map, diagnosis) = crate::digest_delivery::delivery_evidence(dir);
+            let (map, diagnosis) = crate::digest_delivery::integration_delivery_evidence(dir);
             (Some(map), diagnosis)
         }
         None => (None, None),
@@ -962,7 +1005,8 @@ pub fn integration_health(
         let last_capture = captures
             .as_ref()
             .and_then(|trail| trail.last_by_harness.get(quirk.id).cloned());
-        let flow_observed = last_delivery.is_some() || last_capture.is_some();
+        let flow_observed =
+            last_delivery.is_some() || (quirk.id != "opencode" && last_capture.is_some());
         // This harness's own capture-evidence diagnoses attach to its row —
         // unreadable evidence never promotes, and it reads as diagnosed,
         // not absent.
@@ -1172,6 +1216,71 @@ mod tests {
             .expect("cursor row");
         assert_eq!(row.status, IntegrationStatus::ObservedWorking);
         assert!(row.last_delivery.is_some());
+    }
+
+    #[test]
+    fn opencode_requires_a_current_plugin_native_mcp_and_hook_delivery() {
+        use crate::digest_delivery::{mark_delivered, DeliveryChannel, DeliveryIntent};
+
+        let home = tempfile::tempdir().expect("home");
+        let project = tempfile::tempdir().expect("project");
+        let quirk = registry::quirk("opencode").expect("opencode");
+        let path = paths::mcp_target_path(home.path(), quirk).expect("config");
+        write(
+            &path,
+            r#"{"mcpServers":{"stateroot":{"command":"stateroot","args":["mcp-stdio"]}}}"#,
+        );
+        write(
+            &home.path().join(".agents/skills/stateroot/SKILL.md"),
+            "# StateRoot",
+        );
+        crate::local_store::init_skeleton(project.path(), "local-test", "test", "local")
+            .expect("skeleton");
+
+        let row = || {
+            integration_health(
+                home.path(),
+                Some(project.path()),
+                &StubProber::with(&["opencode"]),
+                &[],
+            )
+            .harnesses
+            .into_iter()
+            .find(|row| row.harness == "opencode")
+            .expect("OpenCode row")
+        };
+        let before = row();
+        assert_eq!(before.status, IntegrationStatus::Missing);
+        assert_eq!(before.hooks.state, ComponentState::Missing);
+        assert_eq!(before.mcp.state, ComponentState::Missing);
+        let actions = super::super::install_quirk_full(home.path(), quirk, "instructions");
+        assert!(
+            !actions.iter().any(|line| line.starts_with("ERROR:")),
+            "{actions:?}"
+        );
+        for (channel, event, expected) in [
+            (
+                DeliveryChannel::Resume,
+                "resume",
+                IntegrationStatus::Configured,
+            ),
+            (
+                DeliveryChannel::Hook,
+                "user_prompt_submit",
+                IntegrationStatus::ObservedWorking,
+            ),
+        ] {
+            mark_delivered(
+                project.path(),
+                "opencode",
+                DeliveryIntent::Session,
+                channel,
+                event,
+                &serde_json::json!({"session_id":"ses_test"}),
+                "fp",
+            );
+            assert_eq!(row().status, expected);
+        }
     }
 
     #[test]

@@ -221,6 +221,10 @@ fn root_key_for_shape(shape: &str) -> Option<&'static str> {
 }
 
 fn read_servers(path: &Path, shape: &str) -> Result<BTreeMap<String, Value>, String> {
+    if shape == "opencode" {
+        let map = harness_install::opencode::read_servers(path).map_err(|e| e.to_string())?;
+        return Ok(map.into_iter().collect());
+    }
     if shape == "cordis" {
         return read_cordis_patch_servers(path);
     }
@@ -316,6 +320,10 @@ fn cordis_config(name: &str, entry: &Value) -> Result<Value, String> {
 }
 
 fn write_server(path: &Path, shape: &str, name: &str, entry: &Value) -> Result<bool, String> {
+    if shape == "opencode" {
+        return harness_install::opencode::write_server(path, name, entry)
+            .map_err(|error| error.to_string());
+    }
     if shape == "cordis" {
         return harness_install::dsh::merge_mcp_server(path, name, &cordis_config(name, entry)?)
             .map_err(|error| error.to_string());
@@ -425,7 +433,7 @@ fn collect_targets_with(
         for target in &entry.mcp_config.global {
             let path = if entry.id == "dsh" {
                 crate::harness_install::dsh::patch_path(home)
-            } else if entry.id == "codebuddy" {
+            } else if matches!(entry.id.as_str(), "codebuddy" | "opencode") {
                 crate::harness_install::paths::resolve_registry_path(home, &entry.id, &target.path)
             } else {
                 expand_home_relative(&target.path, home)

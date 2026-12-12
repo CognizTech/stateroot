@@ -373,6 +373,14 @@ without refreshing it. See the protocol reference for tool names and evidence li
 | `stateroot install --json` | machine-level integration outcome | stdout is one integration-health document; scheduling/editor progress goes to stderr. Check `install.failed`; command success alone is not a Ready receipt |
 | `stateroot init` | one-time per project | creates `.stateroot/`, registers the workspace, installs harness integrations, seeds objective/memory/first handoff from repo docs (observed; `--synthesize` opts into unverified LLM enrichment) |
 
+### OpenCode
+
+After an upgrade, run `stateroot install` and start a fresh OpenCode session.
+The plugin delivers shared context and queued peer messages on prompt
+submission for the exact conversation. If no digest appears, run
+`stateroot resume --harness opencode`. See
+[OpenCode integration and diagnostics](references/harnesses.md#opencode).
+
 ### DeepSeek Harness (DSH)
 
 DSH has no hook config file. `stateroot install` writes `$DSH_HOME/AGENTS.md`, a generated `$DSH_HOME/stateroot/hooks.mjs`, and a marked `stateroot-hooks` + `stateroot-mcp` block in `$DSH_HOME/cordis.patch.yml` (the home layer applies to every profile). The plugin injects the resume digest through `agent/pre-step`, checkpoints at turn stop, re-anchors after compaction, and registers `stateroot mcp-stdio` through `@deepseek-ai/dsh-mcp-client`. Consume the digest normally; `resume --harness dsh` is the fallback.

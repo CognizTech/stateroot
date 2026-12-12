@@ -8,7 +8,7 @@
 //! Return shapes are verified against the harness itself, not copied from
 //! other products:
 //!
-//! - OpenCode: plugin object mutates `output.parts` on `chat.message`.
+//! - OpenCode: V1 chat and V2 prompt admission through a dual entrypoint.
 //! - OMP: `api.on("before_agent_start")` currently returns `{ prependContext }`
 //!   (unverified against a live OMP install; left as-is until that harness
 //!   is proven the same way Pi was).
@@ -50,6 +50,7 @@ pub fn ts_plugin_install_path_in(
 ) -> Option<PathBuf> {
     let rel = ts_plugin_path(quirk)?;
     Some(match quirk.id {
+        "opencode" => super::opencode::resolve_path(home, rel),
         "pi" => pi_agent_root_in(home, pi_dir).join("extensions/stateroot.ts"),
         _ => home.join(rel),
     })
@@ -92,19 +93,19 @@ pub fn render_ts_plugin(quirk: &HarnessQuirk) -> String {
          function hook(event: string, payload: unknown): void {{\n  \
          void hookAsync(event, payload);\n\
          }}\n\n\
-         function hookAsync(event: string, payload: unknown): Promise<string> {{\n  \
+         function hookAsync(event: string, payload: unknown, cwd?: string): Promise<string> {{\n  \
          return new Promise((resolve) => {{\n    \
          try {{\n      \
          const child = execFile(\n        \
          staterootBin(),\n        \
          [\"hook\", event, \"--harness\", \"{}\"],\n        \
-         {{ timeout: 8000, maxBuffer: 8 * 1024 * 1024, encoding: \"utf8\" }},\n        \
-         (_err, stdout) => {{\n          \
-         resolve(typeof stdout === \"string\" ? stdout : String(stdout ?? \"\"));\n        \
+         {{ cwd, windowsHide: true, timeout: 8000, maxBuffer: 8 * 1024 * 1024, encoding: \"utf8\" }},\n        \
+         (err, stdout) => {{\n          \
+         resolve(err ? \"\" : stdout);\n        \
          }},\n      \
          );\n      \
-         child.stdin?.write(JSON.stringify(payload ?? {{}}));\n      \
-         child.stdin?.end();\n    \
+         child.stdin?.on(\"error\", () => {{}});\n      \
+         child.stdin?.end(JSON.stringify(payload ?? {{}}));\n    \
          }} catch (_e) {{\n      \
          resolve(\"\");\n    \
          }}\n  \
@@ -113,7 +114,7 @@ pub fn render_ts_plugin(quirk: &HarnessQuirk) -> String {
         quirk.display, quirk.id
     );
     match quirk.id {
-        "opencode" => out.push_str(OPENCODE_BODY),
+        "opencode" => out.push_str(include_str!("opencode_plugin.ts")),
         "omp" => out.push_str(&omp_body()),
         "pi" => {
             out.push_str(include_str!("dsh/peer_receiver.mjs"));
@@ -124,55 +125,6 @@ pub fn render_ts_plugin(quirk: &HarnessQuirk) -> String {
     }
     out
 }
-
-const OPENCODE_BODY: &str = r#"export const StaterootHooks = async ({ directory }: { directory: string }) => ({
-  event: async (input: any) => {
-    const event = input?.event;
-    const properties = event?.properties ?? {};
-    if (event?.type === "session.created") hook("session_start", { cwd: directory, ...properties });
-    if (event?.type === "session.idle") hook("stop", { cwd: directory, ...properties });
-    if (event?.type === "session.deleted") hook("session_end", { cwd: directory, ...properties });
-    if (event?.type === "session.compacted") hook("pre_compact", { cwd: directory, ...properties });
-  },
-  "chat.message": async (input: any, output: any) => {
-    const digest = (await hookAsync("user_prompt_submit", {
-      cwd: directory,
-      agent: input?.agent,
-      model: input?.model,
-      messageID: input?.messageID,
-      session_id: input?.sessionID ?? input?.session_id ?? input?.messageID,
-      native_session_id: input?.sessionID ?? input?.session_id,
-      parts: output?.parts,
-    })).trim();
-    if (digest) {
-      const parts = Array.isArray(output?.parts) ? output.parts : [];
-      output.parts = [{ type: "text", text: digest }, ...parts];
-    }
-  },
-  "tool.execute.before": async (input: any, output: any) => {
-    hook("pre_tool_use", { cwd: directory, tool: input?.tool, callID: input?.callID, args: output?.args });
-  },
-  "tool.execute.after": async (input: any, output: any) => {
-    hook("post_tool_use", {
-      cwd: directory,
-      native_session_id: input?.sessionID ?? input?.session_id,
-      tool: input?.tool,
-      callID: input?.callID,
-      args: input?.args,
-      output: output?.output,
-      metadata: output?.metadata,
-    });
-  },
-  "experimental.session.compacting": async () => {
-    hook("pre_compact", { cwd: directory });
-  },
-  dispose: async () => {
-    hook("session_end", { cwd: directory });
-  },
-});
-
-export default StaterootHooks;
-"#;
 
 fn omp_body() -> String {
     r#"export default function StaterootExtension(api: any): void {
@@ -291,7 +243,7 @@ pub fn install_ts_plugin_in(
                 path.display()
             )]);
         }
-        if !is_product_path && !existing.contains(MANAGED_MARKER) {
+        if (quirk.id == "opencode" || !is_product_path) && !existing.contains(MANAGED_MARKER) {
             return Ok(vec![format!(
                 "plugin NOT overwritten (foreign file present): {}",
                 path.display()
@@ -301,7 +253,7 @@ pub fn install_ts_plugin_in(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(io_err(parent))?;
     }
-    std::fs::write(&path, content).map_err(io_err(&path))?;
+    crate::safe_io::atomic_replace(&path, content.as_bytes()).map_err(io_err(&path))?;
     Ok(vec![format!("plugin → {}", path.display())])
 }
 
@@ -317,7 +269,7 @@ pub fn uninstall_ts_plugin(home: &Path, quirk: &HarnessQuirk) -> Result<Vec<Stri
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n == "stateroot.ts");
-        if !is_product_path && !existing.contains(MANAGED_MARKER) {
+        if (quirk.id == "opencode" || !is_product_path) && !existing.contains(MANAGED_MARKER) {
             continue;
         }
         std::fs::remove_file(&path).map_err(io_err(&path))?;
@@ -337,8 +289,7 @@ mod tests {
         assert!(src.contains(MANAGED_MARKER));
         assert!(src.contains("STATEROOT_BIN"));
         assert!(src.contains("[\"hook\", event, \"--harness\", \"opencode\"]"));
-        assert!(src.contains("export const StaterootHooks"));
-        assert!(src.contains("export default StaterootHooks"));
+        assert!(src.contains("export default { id: \"stateroot\", server, setup }"));
         assert!(src.contains("session.created"));
         assert!(src.contains("chat.message"));
         assert!(src.contains("tool.execute.before"));
@@ -349,7 +300,7 @@ mod tests {
         assert!(src.contains("\"pre_compact\""));
         assert!(src.contains("hookAsync"));
         assert!(src.contains("output.parts"));
-        assert!(src.contains("await hookAsync(\"user_prompt_submit\""));
+        assert!(src.contains("send(\"user_prompt_submit\""));
     }
 
     #[test]
@@ -395,21 +346,23 @@ mod tests {
     }
 
     #[test]
-    fn install_is_idempotent_and_reclaims_product_path() {
+    fn install_is_idempotent_and_preserves_an_unmanaged_opencode_plugin() {
         let home = tempfile::tempdir().expect("home");
         let q = quirk("opencode").expect("q");
         let first = install_ts_plugin(home.path(), q).expect("install");
         assert!(first.iter().any(|a| a.contains("plugin →")));
         let second = install_ts_plugin(home.path(), q).expect("reinstall");
         assert!(second.iter().any(|a| a.contains("already up to date")));
-        // Product path stateroot.ts is always reclaimed.
         let path = home.path().join(ts_plugin_path(q).expect("path"));
         std::fs::write(&path, "// somebody else's plugin\n").expect("foreign");
         let third = install_ts_plugin(home.path(), q).expect("reclaim run");
-        assert!(third.iter().any(|a| a.contains("plugin →")));
+        assert!(third.iter().any(|a| a.contains("foreign file present")));
         let content = std::fs::read_to_string(&path).expect("read");
-        assert!(content.contains(MANAGED_MARKER));
-        assert!(!content.contains("somebody else's plugin"));
+        assert_eq!(content, "// somebody else's plugin\n");
+        assert!(uninstall_ts_plugin(home.path(), q)
+            .expect("uninstall")
+            .is_empty());
+        assert!(path.is_file());
     }
 
     #[test]
@@ -457,7 +410,7 @@ mod tests {
             );
         }
         let opencode = render_ts_plugin(quirk("opencode").expect("opencode"));
-        assert!(opencode.contains("await hookAsync(\"user_prompt_submit\""));
+        assert!(opencode.contains("send(\"user_prompt_submit\""));
         let omp = render_ts_plugin(quirk("omp").expect("omp"));
         assert!(omp.contains("await hookAsync(\"user_prompt_submit\""));
         let pi = render_ts_plugin(quirk("pi").expect("pi"));

@@ -127,7 +127,7 @@ fn detect_one(
     }
 
     let marker_path = |marker: &str| {
-        if id == "codebuddy" {
+        if matches!(id, "codebuddy" | "opencode") {
             super::paths::resolve_registry_path(home, id, marker)
         } else {
             home.join(marker)

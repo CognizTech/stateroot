@@ -252,6 +252,9 @@ pub fn resolve_registry_path_in(
 
 /// Resolve a registry home-relative path using the process environment.
 pub fn resolve_registry_path(home: &Path, quirk_id: &str, rel: &str) -> PathBuf {
+    if quirk_id == "opencode" {
+        return super::opencode::resolve_path(home, rel);
+    }
     resolve_registry_path_in(
         home,
         quirk_id,
@@ -299,6 +302,9 @@ pub fn registry_path_candidates_in(
 
 /// Active install path plus the legacy default when a relocation env is in play.
 pub fn registry_path_candidates(home: &Path, quirk_id: &str, rel: &str) -> Vec<PathBuf> {
+    if quirk_id == "opencode" {
+        return super::opencode::path_candidates(home, rel);
+    }
     registry_path_candidates_in(
         home,
         quirk_id,
@@ -373,7 +379,8 @@ pub fn quirk_detected(home: &Path, quirk: &HarnessQuirk) -> bool {
         registry_path_candidates(home, quirk.id, marker)
             .iter()
             .any(|path| path.is_dir() || path.is_file())
-    })
+    }) || (quirk.id == "opencode"
+        && super::detect::Prober::probe(&super::detect::SystemProber, "opencode"))
 }
 
 /// Codex transcript store roots (`sessions`, `archived_sessions`).

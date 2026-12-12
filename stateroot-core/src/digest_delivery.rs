@@ -367,6 +367,21 @@ pub fn last_delivery_by_harness(project_dir: &Path) -> std::collections::BTreeMa
 pub fn delivery_evidence(
     project_dir: &Path,
 ) -> (std::collections::BTreeMap<String, String>, Option<String>) {
+    delivery_evidence_matching(project_dir, |_| true)
+}
+
+pub(crate) fn integration_delivery_evidence(
+    project_dir: &Path,
+) -> (std::collections::BTreeMap<String, String>, Option<String>) {
+    delivery_evidence_matching(project_dir, |entry| {
+        entry.harness != "opencode" || entry.channel == DeliveryChannel::Hook
+    })
+}
+
+fn delivery_evidence_matching(
+    project_dir: &Path,
+    include: impl Fn(&LedgerEntry) -> bool,
+) -> (std::collections::BTreeMap<String, String>, Option<String>) {
     let mut out: std::collections::BTreeMap<String, String> = Default::default();
     let path = ledger_path(project_dir);
     let text = match fs::read_to_string(&path) {
@@ -386,7 +401,7 @@ pub fn delivery_evidence(
     if ledger.schema_version != SCHEMA_VERSION {
         return (out, None);
     }
-    for entry in &ledger.entries {
+    for entry in ledger.entries.iter().filter(|entry| include(entry)) {
         // Entries are append-ordered; the last write per harness wins.
         out.insert(entry.harness.clone(), entry.delivered_at.clone());
     }

@@ -15,6 +15,7 @@ pub mod detect;
 pub mod dsh;
 pub mod health;
 pub mod hooks;
+pub(crate) mod opencode;
 pub mod paths;
 pub mod plugins;
 pub mod registry;
@@ -101,24 +102,13 @@ pub struct HarnessSpec {
 }
 
 /// The legacy harness ids in their historic install order (tests depend on it).
-const LEGACY_ORDER: &[&str] = &[
-    "claude",
-    "codex",
-    "cursor",
-    "kimi-code",
-    "kimi",
-    "opencode",
-    "gemini",
-];
+const LEGACY_ORDER: &[&str] = &["claude", "codex", "cursor", "kimi-code", "kimi", "gemini"];
 
 /// Optional guidance lines kept from the hand-written table.
 fn legacy_guidance(id: &str) -> Option<&'static str> {
     match id {
         "cursor" => Some(
             "cursor: global block → ~/.cursor/AGENTS.md; project Rules + MCP install automatically on init/install",
-        ),
-        "opencode" => Some(
-            "opencode: registered MCP under the `mcpServers` key in opencode.json (no existing file found to verify the shape against)",
         ),
         _ => None,
     }
@@ -625,7 +615,8 @@ pub fn install_quirk_mcp(
                 registry::McpShape::ServersJson => "servers",
                 registry::McpShape::YamlMcpServers
                 | registry::McpShape::CordisPatch
-                | registry::McpShape::OpenClawMcpServers => unreachable!(),
+                | registry::McpShape::OpenClawMcpServers
+                | registry::McpShape::OpenCode => unreachable!(),
             };
             let changed = merge_mcp_entry_at(&path, root_key, &mcp_entry())?;
             Ok(vec![format!(
@@ -642,6 +633,15 @@ pub fn install_quirk_mcp(
         // home-level cordis patch. The hook installer writes both atomically
         // and reports one combined action line.
         registry::McpShape::CordisPatch => Ok(Vec::new()),
+        registry::McpShape::OpenCode => {
+            let changed = opencode::install_mcp(&path)?;
+            let action = if changed {
+                "registered"
+            } else {
+                "already registered"
+            };
+            Ok(vec![format!("MCP {action} → {}", path.display())])
+        }
     }
 }
 
@@ -906,6 +906,7 @@ pub fn uninstall_quirk_mcp(
             registry::McpShape::ServersJson => uninstall_json_mcp_entry_at(&path, "servers"),
             registry::McpShape::YamlMcpServers => uninstall_yaml_mcp_entry(&path),
             registry::McpShape::OpenClawMcpServers => uninstall_openclaw_mcp_entry(&path),
+            registry::McpShape::OpenCode => opencode::uninstall_mcp(&path),
             registry::McpShape::CordisPatch => {
                 // The home patch block is a unit: hooks + MCP leave together.
                 // `stateroot uninstall` removes hooks first, so a second call

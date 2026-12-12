@@ -19,6 +19,7 @@ pub mod dsh;
 pub mod hermes;
 pub mod kimi;
 pub mod openclaw;
+pub mod opencode;
 pub mod pi;
 
 use std::path::{Path, PathBuf};
@@ -154,6 +155,7 @@ pub fn readers() -> Vec<Box<dyn TranscriptReader>> {
         Box::new(hermes::HermesReader),
         Box::new(pi::PiReader),
         Box::new(dsh::DshReader),
+        Box::new(opencode::OpenCodeReader),
     ]
 }
 

@@ -26,7 +26,8 @@ use crate::harness_install::paths;
 use crate::local_store::{self, now_rfc3339};
 use crate::tombstones::{self, TombstoneError, TombstonePolicy};
 use crate::transcripts::{
-    self, claude, codebuddy, codex, commandcode, copilot, cursor, dsh, hermes, kimi, openclaw, pi,
+    self, claude, codebuddy, codex, commandcode, copilot, cursor, dsh, hermes, kimi, openclaw,
+    opencode, pi,
 };
 
 /// Schema tag on the header line.
@@ -705,6 +706,19 @@ pub fn import_from_readers_filtered(
             for raw in hermes::raw_sessions(&db, project_dir) {
                 import_one(extract::canonical_from_hermes(&raw, &db_path), &mut report);
             }
+        }
+    }
+
+    if harness.is_none_or(|h| h == "opencode") {
+        match opencode::canonical_sessions(home, project_dir) {
+            Ok(sessions) => {
+                for session in sessions {
+                    import_one(session, &mut report);
+                }
+            }
+            Err(err) => report
+                .native_unavailable
+                .push(format!("OpenCode SQLite: {err}")),
         }
     }
 

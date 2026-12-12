@@ -491,7 +491,7 @@
         "global": [
           {
             "path": ".config/opencode/opencode.json",
-            "shape": "mcpServers"
+            "shape": "opencode"
           }
         ],
         "project": []

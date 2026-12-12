@@ -20,7 +20,8 @@ Automatic harnesses inject persona + USER.md + work context onto the first usabl
 | Cursor | Automatic | `sessionStart` injects initially; the first successful `postToolUse` restores an armed identity after compaction (`beforeSubmitPrompt` and `preCompact` cannot inject context) |
 | Kimi Code | Automatic | Identity rides UserPromptSubmit |
 | OpenClaw | Automatic | `before_prompt_build` prepends digest stdout; the generated plugin sends the host or launch working directory and the session key, so the hook resolves the agent's own context and delivery is per-conversation |
-| OpenCode, OMP, pi | Automatic | Generated plugin consumes hook stdout on the first prompt |
+| OpenCode | Automatic with the managed plugin | Prompt admission in V2 and the chat hook in V1.18.29 or newer |
+| OMP, pi | Automatic | Generated plugin consumes hook stdout on the first prompt |
 | Gemini CLI | Automatic | Session-start only (no prompt-submit fallback) |
 | Antigravity | Automatic | `SessionStart` injects via the `injectSteps`/`systemMessage` envelope; on hosts that never fire `SessionStart`, the first-seen `PreInvocation` delivers once — at any invocation number |
 | Hermes | Automatic | Native YAML shell hooks in `~/.hermes/config.yaml`; `pre_llm_call` injects `{context: digest}` into the turn's user message |
@@ -41,12 +42,20 @@ Automatic harnesses inject persona + USER.md + work context onto the first usabl
 - Rule: `.cursor/rules/stateroot.mdc` — from `assets/cursor-rule.mdc`.
 - The rule is `alwaysApply: true`, so the resume/checkpoint/handoff protocol is injected into every agent session in the project.
 
-## Codex / OpenCode / Kimi Code (AGENTS.md harnesses)
+## Codex / Kimi Code (AGENTS.md harnesses)
 
 - Marked block appended to the project `AGENTS.md` — from `assets/agents-block.md`.
 - The block is delimited by `<!-- stateroot:begin -->` / `<!-- stateroot:end -->` so `stateroot skill install` can update it idempotently without touching hand-written content.
 - One block per `AGENTS.md`; re-installing replaces the block in place.
 - Kimi (and every other harness) must run `stateroot resume` **unpiped**. Never `2>&1 | head -N`. The CLI already sized the digest.
+
+## OpenCode
+
+- `stateroot install` or setup's harness step installs the generated plugin and managed `AGENTS.md` in the OpenCode config directory. Project `AGENTS.md` and shared `.agents/skills` provide the project protocol and skills.
+- Prompt and tool observations carry the native session ID. Compaction rearms digest delivery. Queued peer messages surface on prompt submission. OpenCode idle wake is unavailable.
+- `stateroot session sync --harness opencode` reads user messages, assistant text, and tool calls and results from the native OpenCode 1.x and 2.x SQLite tables for this project. The native database stays read-only.
+- MCP uses OpenCode's native command array. StateRoot keeps `mcp.servers` in existing native V2 configs and uses the V1-compatible `mcp` map otherwise. V2 accepts both formats. The installer removes the obsolete StateRoot entry under `mcpServers` and backs up an existing file before changing it.
+- Doctor reports a complete install as `configured` until a hook records digest delivery in that project. Use `stateroot resume --harness opencode` if the digest is missing.
 
 ## CodeBuddy
 

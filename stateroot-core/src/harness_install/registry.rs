@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// MCP config file shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpShape {
-    /// Top-level `mcpServers` object (claude, cursor, kimi*, opencode).
+    /// Top-level `mcpServers` object (claude, cursor, kimi*).
     McpServersJson,
     /// Top-level `servers` object (vscode-copilot — NOTE: not `mcpServers`).
     ServersJson,
@@ -25,6 +25,8 @@ pub enum McpShape {
     /// OpenClaw: nested `mcp.servers` inside the shared `openclaw.json`
     /// (same file as plugins/hooks/gateway, so writes are surgical).
     OpenClawMcpServers,
+    /// OpenCode V1-compatible `mcp` or native V2 `mcp.servers`.
+    OpenCode,
 }
 
 /// One MCP registration target.
@@ -182,7 +184,15 @@ impl DigestDeliveryPolicy {
                 tier: DeliveryTier::Automatic,
                 note: "McpPull session-start is unreliable; first prompt retries",
             },
-            "opencode" | "omp" => Self {
+            "opencode" => Self {
+                primary_event: "user_prompt_submit",
+                session_start_prints: false,
+                session_start_marks: false,
+                prompt_submit_injects: true,
+                tier: DeliveryTier::Automatic,
+                note: "the installed OpenCode plugin delivers on prompt hooks; verify in a fresh session",
+            },
+            "omp" => Self {
                 primary_event: "user_prompt_submit",
                 session_start_prints: true,
                 session_start_marks: false,
@@ -867,17 +877,17 @@ pub const ADAPTERS: &[HarnessQuirk] = &[
         tier: Tier::B,
         detect: &[".config/opencode"],
         detect_cmds: &["opencode"],
-        instruction_file: None,
+        instruction_file: Some(".config/opencode/AGENTS.md"),
         mcp: Some(McpTarget {
             path: ".config/opencode/opencode.json",
-            shape: McpShape::McpServersJson,
+            shape: McpShape::OpenCode,
         }),
         hooks: None,
         injection: Injection::StdoutText,
         compact_injection: false,
         events: es::ALL,
-        legacy_id: Some("opencode"),
-        event_map: TIER_B_EVENTS,
+        legacy_id: None,
+        event_map: &[],
     },
     HarnessQuirk {
         id: "omp",
@@ -1094,6 +1104,7 @@ pub fn transcript_reader_id(id: &str) -> Option<&'static str> {
         "commandcode" => Some("commandcode"),
         "cursor" => Some("cursor"),
         "openclaw" => Some("openclaw"),
+        "opencode" => Some("opencode"),
         "hermes" => Some("hermes"),
         "pi" => Some("pi"),
         "dsh" => Some("dsh"), // Verified historical format; not an alias for another adapter.
@@ -1493,16 +1504,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_ids_cover_the_original_seven() {
-        for legacy in [
-            "claude",
-            "codex",
-            "cursor",
-            "gemini",
-            "kimi-code",
-            "kimi",
-            "opencode",
-        ] {
+    fn legacy_ids_cover_the_remaining_legacy_installers() {
+        for legacy in ["claude", "codex", "cursor", "gemini", "kimi-code", "kimi"] {
             assert!(
                 quirk_by_legacy_id(legacy).is_some(),
                 "missing legacy id {legacy}"
