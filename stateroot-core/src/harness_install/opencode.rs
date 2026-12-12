@@ -1,6 +1,7 @@
 //! OpenCode's V1 MCP format is also accepted by V2. Keep the existing
 //! format when editing instead of migrating unrelated OpenCode settings.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -9,14 +10,24 @@ use super::{bak_path, io_err, mcp_entry, HarnessError};
 
 const CONFIG: &str = ".config/opencode/opencode.json";
 
+/// Native overrides are scoped to the process's real home. A caller that
+/// supplies an isolated home must never read or write the host's OpenCode files.
+pub(crate) fn native_override(home: &Path, name: &str) -> Option<OsString> {
+    let value = std::env::var_os(name).filter(|value| !value.is_empty())?;
+    let native_home = super::native_home_dir().ok()?;
+    (home == native_home
+        || crate::path_identity::same_directory(home, &native_home).unwrap_or(false))
+    .then_some(value)
+}
+
 pub(super) fn resolve_path(home: &Path, rel: &str) -> PathBuf {
-    let root = std::env::var_os("XDG_CONFIG_HOME")
+    let root = native_override(home, "XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|root| root.is_absolute())
         .unwrap_or_else(|| home.join(".config"))
         .join("opencode");
     if rel == CONFIG {
-        if let Some(config) = std::env::var_os("OPENCODE_CONFIG").filter(|p| !p.is_empty()) {
+        if let Some(config) = native_override(home, "OPENCODE_CONFIG") {
             return PathBuf::from(config);
         }
         let jsonc = root.join("opencode.jsonc");

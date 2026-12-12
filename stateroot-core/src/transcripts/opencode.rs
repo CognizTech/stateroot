@@ -79,7 +79,7 @@ impl TranscriptReader for OpenCodeReader {
 }
 
 pub(crate) fn db_path(home: &Path) -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
+    crate::harness_install::opencode::native_override(home, "XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|root| root.is_absolute())
         .unwrap_or_else(|| home.join(".local/share"))

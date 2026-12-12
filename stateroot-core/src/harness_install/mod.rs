@@ -77,6 +77,10 @@ pub fn home_dir() -> Result<PathBuf, HarnessError> {
             return Ok(path);
         }
     }
+    native_home_dir()
+}
+
+fn native_home_dir() -> Result<PathBuf, HarnessError> {
     if let Some(home) = std::env::var_os("HOME") {
         return Ok(PathBuf::from(home));
     }
