@@ -5,6 +5,21 @@ StateRoot is pre-1.0 and milestones land as minor versions.
 
 ## Unreleased
 
+## v0.2.20 — 2026-12-15
+
+- OpenCode setup installs native hooks and MCP configuration. OpenCode receives
+  the project digest on prompt submission and StateRoot can import saved
+  OpenCode sessions from SQLite.
+- Merge publication can preserve verified appends to receiver delegation logs.
+  Other live changes stop publication and identify the affected paths.
+- WSL continuity service discovery uses the current distribution even when
+  launched with a stale environment. A degraded systemd user manager can still
+  host the service.
+- Portable exchange restore preserves concurrent saves and reports where to
+  find recovery files if rollback needs attention.
+- Extension 0.2.32 can recheck a saved merge attempt from Workbench. It keeps
+  the saved record visible if current status is unavailable.
+
 ## v0.2.19 — 2026-12-08
 
 - Daily and hook-triggered Windows updates run without opening a console.

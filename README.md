@@ -279,9 +279,9 @@ Nightly builds are available from the [rolling preview release](https://github.c
 
 ## Supported harnesses
 
-**Hooks + transcripts:** Claude Code · Codex · Cursor · Kimi Code · CodeBuddy · Command Code · OpenClaw · Hermes · Pi · DeepSeek Harness
+**Hooks + transcripts:** Claude Code · Codex · Cursor · Kimi Code · CodeBuddy · Command Code · OpenClaw · Hermes · Pi · DeepSeek Harness · OpenCode
 
-**Transcripts / delegation:** OpenCode · others detected at install
+**Transcripts / delegation:** others detected at install
 
 Per-harness notes: [Harnesses](https://stateroot.dev/docs/harnesses/overview).
 

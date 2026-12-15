@@ -279,9 +279,9 @@ Nightly 构建可从[滚动预览版](https://github.com/CognizTech/stateroot/re
 
 ## 支持的运行环境
 
-**钩子 + 会话记录：** Claude Code · Codex · Cursor · Kimi Code · CodeBuddy · Command Code · OpenClaw · Hermes · Pi · DeepSeek Harness
+**钩子 + 会话记录：** Claude Code · Codex · Cursor · Kimi Code · CodeBuddy · Command Code · OpenClaw · Hermes · Pi · DeepSeek Harness · OpenCode
 
-**会话记录 / 委派：** OpenCode · 安装时检测到的其他运行环境
+**会话记录 / 委派：** 安装时检测到的其他运行环境
 
 各运行环境的说明：[Harnesses](https://stateroot.dev/docs/harnesses/overview)。
 
