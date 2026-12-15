@@ -109,12 +109,14 @@ export function activate(context: vscode.ExtensionContext) {
     root ? context.globalState.get<string[]>(dismissedKey(root), []) : [];
   /** Last prepared merge attempt per project, so the Work view reopens with it. */
   const attemptKey = (root: string) => `stateroot.mergeAttempt:${root}`;
+  let unavailableAttempt: { root: string; id: string } | undefined;
 
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 10);
   status.command = "stateroot.openWorkbench";
 
   const currentSnapshot = (): Snapshot | { initialized: false } => {
     const root = projectRoot();
+    const attempt = root ? context.globalState.get<MergeAttempt>(attemptKey(root)) : undefined;
     return snapshot({
       selectedPlanId,
       harnesses: delegationTargets?.root === root ? delegationTargets?.report.available : undefined,
@@ -127,7 +129,8 @@ export function activate(context: vscode.ExtensionContext) {
       lineageLoading: liveRoot === root && lineageLoading,
       lineageLoadError: liveRoot === root ? lineageLoadError : undefined,
       selectedForks: [...selectedForks],
-      attempt: root ? context.globalState.get<MergeAttempt>(attemptKey(root)) : undefined,
+      attempt,
+      attemptStatusUnavailable: unavailableAttempt?.root === root && unavailableAttempt?.id === attempt?.id,
       integrationStale,
       intelligence: intelligenceRoot === root ? intelligence : undefined,
       planGraph: planGraphRoot === root ? planGraph : undefined,
@@ -373,6 +376,26 @@ export function activate(context: vscode.ExtensionContext) {
     }
   }));
 
+  const recheckMerge = singleFlight(() => withProject(async (root) => {
+    const key = attemptKey(root);
+    const saved = context.globalState.get<MergeAttempt>(key);
+    if (!saved) return;
+    const stillSelected = () => context.globalState.get<MergeAttempt>(key)?.id === saved.id;
+    try {
+      const text = await runCli(["merge", "--status", saved.id, "--json"], root, 10_000);
+      const current = parseMergeAttempt(text, saved.id);
+      if (!stillSelected()) return;
+      await context.globalState.update(key, current);
+      if (unavailableAttempt?.root === root) unavailableAttempt = undefined;
+    } catch (error) {
+      if (!stillSelected()) return;
+      unavailableAttempt = { root, id: saved.id };
+      output.appendLine("Merge status check: " + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      if (projectRoot() === root) push();
+    }
+  }));
+
   const onMessage = async (msg: Record<string, unknown>) => {
     const type = String(msg.type || "");
     if (type === "inspectPeers") {
@@ -581,6 +604,10 @@ export function activate(context: vscode.ExtensionContext) {
       if (selectedForks.has(id)) selectedForks.delete(id);
       else selectedForks.add(id);
       push();
+      return;
+    }
+    if (type === "recheckMerge") {
+      await recheckMerge();
       return;
     }
     if (type === "prepareMerge") {
@@ -839,6 +866,7 @@ export function activate(context: vscode.ExtensionContext) {
         }
         const attempt = parseMergeAttempt(text);
         await context.globalState.update(attemptKey(root), attempt);
+        if (unavailableAttempt?.root === root) unavailableAttempt = undefined;
         selectedForks.clear();
         integrationStale = false;
       } catch (err: unknown) {

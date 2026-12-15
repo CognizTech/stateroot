@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.32
+
+- Recheck a merge attempt from Workbench after an agent stages or reconciles it. If the CLI cannot read the current status, the saved attempt stays visible and Workbench hides its merge commands.
+
 ## 0.2.31
 
 - Workbench can find registered peer sessions by harness and fork and copy their exact addresses. Inspect an exchange by ID to see both messages and their delivery status. The inspector uses the installed CLI on demand.

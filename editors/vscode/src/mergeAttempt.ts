@@ -43,7 +43,7 @@ const PRE_CONTRACT_ATTEMPT_ERROR = "pre-contract merge-attempt schema";
 
 /** Validate supported payloads. An unrecognized response is unavailable
  * evidence, not proof that the installed CLI is older than the extension. */
-export function parseMergeAttempt(text: string): MergeAttempt {
+export function parseMergeAttempt(text: string, expectedId?: string): MergeAttempt {
   let value: MergeAttempt | undefined;
   try {
     value = JSON.parse(text) as MergeAttempt;
@@ -57,6 +57,7 @@ export function parseMergeAttempt(text: string): MergeAttempt {
     !value ||
     value.schema_version !== MERGE_ATTEMPT_SCHEMA ||
     typeof value.id !== "string" ||
+    (expectedId !== undefined && value.id !== expectedId) ||
     !["ready", "attention", "staged"].includes(value.state) ||
     !Array.isArray(value.forks) ||
     !Array.isArray(value.conflicts) ||

@@ -35,7 +35,7 @@ export function renderIntegrationCompat(stale: boolean): string {
  * command is handed to the coordinating agent, never run from a button.
  * Injected into the workbench script (see workbenchHtml), so it must stay
  * self-contained: only esc is in scope. */
-export function renderAttemptBlock(attempt?: MergeAttempt): string {
+export function renderAttemptBlock(attempt?: MergeAttempt, statusUnavailable = false): string {
   if (!attempt) {
     return "";
   }
@@ -69,7 +69,9 @@ export function renderAttemptBlock(attempt?: MergeAttempt): string {
       publicationBlockers.map((path) => `<div class="conflict-row"><code>${esc(path)}</code></div>`).join("")
     : "";
   let handoff = "";
-  if (state === "attention") {
+  if (statusUnavailable) {
+    handoff = '<div class="warning" role="status">Current merge status unavailable. Showing the saved attempt. See StateRoot Output for details.</div>';
+  } else if (state === "attention") {
     const worktree = attempt.worktree
       ? `<div class="muted">Reconciliation worktree</div>${commandRow(attempt.worktree)}`
       : "";
@@ -96,7 +98,7 @@ export function renderAttemptBlock(attempt?: MergeAttempt): string {
       `<div class="muted">Preparation found no conflicts. The coordinator reviews the work and can stage a candidate for checks before publication. This panel never chooses source resolutions or publishes work.</div>`;
   }
   return (
-    `<div class="card attempt"><div class="row"><span class="badge ${state}">${esc(label)}</span><span class="muted">${meta}</span></div>` +
+    `<div class="card attempt"><div class="row"><span class="badge ${statusUnavailable ? "" : state}">${esc(statusUnavailable ? "Saved attempt" : label)}</span><span class="muted">${meta}</span><button class="secondary" data-act="recheckMerge">Recheck status</button></div>` +
     (folded ? `<div class="muted">folded: ${folded}</div>` : "") +
     (pending ? `<div class="muted">pending: ${pending}</div>` : "") +
     conflictsBlock +
@@ -713,6 +715,7 @@ document.getElementById('panel').addEventListener('click', (event) => {
   else if (act === 'reassign') vscode.postMessage({ type: 'reassign', id });
   else if (act === 'toggleFork') vscode.postMessage({ type: 'toggleFork', id });
   else if (act === 'prepareMerge') vscode.postMessage({ type: 'prepareMerge' });
+  else if (act === 'recheckMerge') vscode.postMessage({ type: 'recheckMerge' });
   else if (act === 'inspectPeers') vscode.postMessage({ type: 'inspectPeers' });
   else if (act === 'cancelFork') vscode.postMessage({ type: 'cancelFork', id });
   else if (act === 'openWorktree') vscode.postMessage({ type: 'openWorktree', path: btn.getAttribute('data-path') });
@@ -1013,7 +1016,7 @@ function work() {
     : '<div class="muted">No parallel lineages yet.</div>';
   const merge = ready.length ? '<div class="row"><button data-act="prepareMerge"' + (selected.length ? '' : ' disabled') + '>Prepare integration (' + selected.length + ')</button></div><div class="muted">A coordinating agent reviews conflicts and continues a prepared merge; this panel never chooses source resolutions.</div>' : '';
   const compat = renderIntegrationCompat(!!state.integrationStale);
-  const attemptBlock = renderAttemptBlock(state.attempt);
+  const attemptBlock = renderAttemptBlock(state.attempt, state.attemptStatusUnavailable);
   return '<div class="row"><button class="secondary" data-act="inspectPeers">Inspect peer messaging</button></div>' + compat + readiness + work + degraded + branches + attemptBlock + merge;
 }
 function learningsPanel() {

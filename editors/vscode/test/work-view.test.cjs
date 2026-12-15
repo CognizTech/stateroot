@@ -112,6 +112,23 @@ test("ready attempt renders the publish command and no reconciliation handoff", 
   assert.ok(!html.includes("Reconciliation handoff"));
 });
 
+test("a merge status recheck is read-only and hides commands for an unavailable attempt", () => {
+  const { panel, posted, push } = loadWorkbench();
+  const normal = push({ ...BASE, attempt: READY_ATTEMPT });
+  assert.match(normal, /data-act="recheckMerge">Recheck status/);
+  panel.listeners.click({ target: { nodeType: 1, closest: () => ({
+    getAttribute: key => key === "data-act" ? "recheckMerge" : null,
+  }) } });
+  assert.equal(posted.at(-1).type, "recheckMerge");
+
+  const unavailable = push({ ...BASE, attempt: READY_ATTEMPT, attemptStatusUnavailable: true });
+  assert.match(unavailable, /Current merge status unavailable/);
+  assert.ok(unavailable.includes(READY_ATTEMPT.id));
+  assert.ok(!unavailable.includes("merge --continue"));
+  assert.ok(!unavailable.includes("merge --stage"));
+  assert.throws(() => parseMergeAttempt(JSON.stringify(READY_ATTEMPT), "ma-other"));
+});
+
 test("no stored attempt renders no attempt block", () => {
   const { push } = loadWorkbench();
   const html = push(BASE);
