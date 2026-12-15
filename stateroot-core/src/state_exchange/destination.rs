@@ -1,3 +1,4 @@
+use super::existing_checkout::ExistingCheckout;
 use super::format::{artifact_path, copy_exact, invalid, parse_oid, read_artifact};
 use super::stage::StagedBundle;
 use super::ExchangeError;
@@ -8,15 +9,32 @@ use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 type AfterCheckout = Box<dyn FnOnce(&Repository, &Path)>;
+#[cfg(test)]
+type BeforeExistingWrite = Box<dyn FnMut(&Path, &Path)>;
 
 #[cfg(test)]
 thread_local! {
+    static BEFORE_EXISTING_WRITE: std::cell::RefCell<Option<BeforeExistingWrite>> = const { std::cell::RefCell::new(None) };
     static AFTER_CHECKOUT: std::cell::RefCell<Option<AfterCheckout>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 pub fn after_checkout_for_test(hook: impl FnOnce(&Repository, &Path) + 'static) {
     AFTER_CHECKOUT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(super) fn before_existing_write_for_test(hook: impl FnMut(&Path, &Path) + 'static) {
+    BEFORE_EXISTING_WRITE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(super) fn run_before_existing_write(project: &Path, path: &Path) {
+    BEFORE_EXISTING_WRITE.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(project, path);
+        }
+    });
 }
 
 const LATEST_REF: &str = "refs/stateroot/latest";
@@ -368,16 +386,24 @@ fn checkout(
 fn publish_artifacts(staged: &StagedBundle, destination: &Path) -> Result<(), ExchangeError> {
     for artifact in &staged.manifest.artifacts {
         let path = artifact_path(&local_store::root(destination), &artifact.name)?;
-        let existed = path.exists();
         let bytes = staged.artifact_bytes(&artifact.name)?;
-        if existed && read_artifact(&path)? != bytes {
-            return Err(ExchangeError::Refused(format!(
-                "artifact changed before publication: {}",
-                artifact.name
-            )));
+        // Most sidecars are already present. Avoid staging them again while
+        // still publishing any missing file with a no-clobber operation.
+        if path.is_file() && read_artifact(&path)? == bytes {
+            continue;
         }
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        safe_io::atomic_replace(&path, &bytes)?;
+        match safe_io::publish_new(&path, &bytes, &tempfile::Builder::new()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if read_artifact(&path)? != bytes {
+                    return Err(ExchangeError::Refused(format!(
+                        "artifact changed before publication: {}",
+                        artifact.name
+                    )));
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(())
 }
@@ -427,14 +453,24 @@ fn publish_refs(
 // destination operation. Validated immutable evidence is never un-retained.
 fn rollback(repo: &Repository, tx: &mut Transaction) -> Result<(), ExchangeError> {
     if let Some(lineage) = tx.lineage_ref.take() {
-        if repo.refname_to_id(&lineage).ok() != tx.lineage_ref_target.take() {
+        let expected = tx
+            .lineage_ref_target
+            .take()
+            .expect("published lineage target");
+        if repo.refname_to_id(&lineage).ok() != Some(expected) {
             return Err(ExchangeError::Refused(
                 "lineage advanced during rollback; current work and retained evidence preserved"
                     .into(),
             ));
         }
         if let Some(previous) = tx.lineage_before.take() {
-            repo.reference(&lineage, previous, true, "portable exchange rollback")?;
+            repo.reference_matching(
+                &lineage,
+                previous,
+                true,
+                expected,
+                "portable exchange rollback",
+            )?;
         } else {
             repo.find_reference(&lineage)?.delete()?;
         }
@@ -618,17 +654,30 @@ pub fn materialize(
         staged.repo.find_commit(staged.selected())?.tree_id(),
         current.is_some(),
     )?;
-    let backup = backup_changes(&repo, before, destination, &paths)?;
+    let mut existing = current
+        .is_some()
+        .then(|| ExistingCheckout::new(destination))
+        .transpose()?;
+    let backup = current
+        .is_none()
+        .then(|| backup_changes(&repo, before, destination, &paths))
+        .transpose()?;
     let selected = staged.selected();
     let mut tx = Transaction {
         lineage_before: Some(selected),
         ..Default::default()
     };
+    #[cfg(test)]
+    let after_checkout = AFTER_CHECKOUT.with(|slot| slot.borrow_mut().take());
     let result = (|| {
-        checkout(&repo, destination, before, selected, current.is_some())
-            .map_err(|error| invalid(format!("destination checkout failed: {error}")))?;
+        if let Some(existing) = &mut existing {
+            existing.apply(&repo, destination, before, selected, &paths)?;
+        } else {
+            checkout(&repo, destination, before, selected, false)
+                .map_err(|error| invalid(format!("destination checkout failed: {error}")))?;
+        }
         #[cfg(test)]
-        if let Some(hook) = AFTER_CHECKOUT.with(|slot| slot.borrow_mut().take()) {
+        if let Some(hook) = after_checkout {
             hook(&repo, destination);
         }
         publish_artifacts(staged, destination)
@@ -648,30 +697,61 @@ pub fn materialize(
         }
         publish_refs(staged, &repo, destination)
             .map_err(|error| invalid(format!("retained ref publication failed: {error}")))?;
+        if let Some(existing) = &existing {
+            verify_materialized(&repo, destination, selected, true)?;
+            existing.verify(destination)?;
+        }
         if current != Some(selected) {
             if repo.refname_to_id(&lineage).ok() != current {
                 return Err(ExchangeError::Refused(
                     "destination lineage changed before publication".into(),
                 ));
             }
-            repo.reference(&lineage, selected, true, "materialize portable exchange")?;
+            if let Some(expected) = current {
+                repo.reference_matching(
+                    &lineage,
+                    selected,
+                    true,
+                    expected,
+                    "materialize portable exchange",
+                )?;
+            } else {
+                repo.reference(&lineage, selected, false, "materialize portable exchange")?;
+            }
             tx.lineage_ref = Some(lineage.clone());
             tx.lineage_ref_target = Some(selected);
             tx.lineage_before = current;
         }
+        if let Some(existing) = &existing {
+            existing.verify(destination)?;
+        }
         Ok(())
     })();
-    if result.is_ok() {
+    if let Some(existing) = existing {
+        #[cfg(test)]
+        BEFORE_EXISTING_WRITE.with(|slot| *slot.borrow_mut() = None);
+        if let Err(error) = result {
+            let rollback_lineage = rollback(&repo, &mut tx);
+            existing.rollback(destination)?;
+            rollback_lineage?;
+            return Err(error);
+        }
+        existing.finish();
+    } else if result.is_ok() {
         if let Err(error) = verify_materialized(&repo, destination, selected, current.is_some()) {
             rollback(&repo, &mut tx)?;
             return Err(invalid(format!(
                 "late destination write detected; current bytes preserved: {error}"
             )));
         }
-    }
-    if result.is_err() {
+    } else {
         rollback(&repo, &mut tx)?;
-        restore_backup(&repo, destination, &backup, selected)?;
+        restore_backup(
+            &repo,
+            destination,
+            backup.as_ref().expect("fresh checkout backup"),
+            selected,
+        )?;
     }
     result.map(|()| DestinationOutcome {
         previous_root: current.map(|oid| oid.to_string()),

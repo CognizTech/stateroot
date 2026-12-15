@@ -261,14 +261,6 @@ pub(crate) fn bounded_run(
     })
 }
 
-/// Bounded status-only probe (manager mutations/queries that print nothing
-/// we need). `true` only on a confirmed zero exit within the budget.
-pub(crate) fn bounded_status(program: &str, args: &[&str], timeout: std::time::Duration) -> bool {
-    bounded_run(program, args, timeout, false)
-        .map(|run| run.success)
-        .unwrap_or(false)
-}
-
 /// Truncate a string to a display width (chars, with an ellipsis).
 pub fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {

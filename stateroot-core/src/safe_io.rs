@@ -132,8 +132,25 @@ type PublicationProbe = std::cell::Cell<Option<fn(&Path)>>;
 #[cfg(test)]
 thread_local! { static BEFORE_PUBLISH: PublicationProbe = const { std::cell::Cell::new(None) }; }
 
+// A Windows publish can change archive/temporary file attributes. The
+// permission exposed by std on that platform is the read-only bit.
+pub(crate) fn same_file_permissions(a: &fs::Permissions, b: &fs::Permissions) -> bool {
+    #[cfg(windows)]
+    {
+        a.readonly() == b.readonly()
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
 /// Publish a complete, synced sibling file only if the final name is vacant.
-fn publish_new(path: &Path, bytes: &[u8], temp: &tempfile::Builder<'_, '_>) -> std::io::Result<()> {
+pub(crate) fn publish_new(
+    path: &Path,
+    bytes: &[u8],
+    temp: &tempfile::Builder<'_, '_>,
+) -> std::io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("missing parent directory"))?;

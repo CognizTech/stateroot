@@ -64,6 +64,7 @@ thread_local! {
     /// local, not a static: a parallel test must never see another test's
     /// injected budget.
     static TEST_AUTO_SNAPSHOT_ENTRY_LIMIT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_BEFORE_LIVE_REBUILD: std::cell::RefCell<Option<PublicationObserver>> = const { std::cell::RefCell::new(None) };
     static TEST_BEFORE_ROOT_PUBLICATION: std::cell::RefCell<Option<PublicationObserver>> = const { std::cell::RefCell::new(None) };
     static TEST_FAIL_PUBLICATION_PHASE:std::cell::Cell<u8> = const {std::cell::Cell::new(0)};
     static TEST_BEFORE_STORE_OVERWRITE:std::cell::RefCell<Option<PublicationObserver>> = const {std::cell::RefCell::new(None)};
@@ -82,6 +83,13 @@ type CleanupObserver = Box<dyn FnOnce(&Path) + Send>;
 fn publication_observer(_project_dir: &Path) {
     #[cfg(test)]
     if let Some(observer) = TEST_BEFORE_ROOT_PUBLICATION.with(|slot| slot.borrow_mut().take()) {
+        observer(_project_dir);
+    }
+}
+
+fn live_rebuild_observer(_project_dir: &Path) {
+    #[cfg(test)]
+    if let Some(observer) = TEST_BEFORE_LIVE_REBUILD.with(|slot| slot.borrow_mut().take()) {
         observer(_project_dir);
     }
 }
@@ -4755,6 +4763,122 @@ fn merge_forks_once(
     )
 }
 
+/// Fail-closed verdict when the trunk workspace moved after preparation.
+const LIVE_DRIFT_MESSAGE: &str = "live workspace changed during merge preparation; nothing materialized or published; retry from current state";
+
+/// Cap on reported drift names so the diagnostic stays bounded even when a
+/// concurrent build rewrites thousands of paths.
+const LIVE_DRIFT_PATH_LIMIT: usize = 20;
+
+/// Names-only delta between the frozen live tree and its rebuild. Contents are
+/// never read or reported; a delta that cannot be computed degrades to the
+/// bare fail-closed message rather than masking the verdict.
+fn live_drift_detail(repo: &Repository, frozen: git2::Oid, rebuilt: git2::Oid) -> Option<String> {
+    let paths = (|| -> Result<BTreeSet<String>, git2::Error> {
+        let frozen = repo.find_tree(frozen)?;
+        let rebuilt = repo.find_tree(rebuilt)?;
+        let diff = repo.diff_tree_to_tree(Some(&frozen), Some(&rebuilt), None)?;
+        Ok(diff
+            .deltas()
+            .filter_map(|delta| {
+                delta
+                    .new_file()
+                    .path()
+                    .or_else(|| delta.old_file().path())
+                    .map(|path| {
+                        path.to_string_lossy()
+                            .replace('\\', "/")
+                            .escape_debug()
+                            .to_string()
+                    })
+            })
+            .collect())
+    })()
+    .unwrap_or_default();
+    if paths.is_empty() {
+        return None;
+    }
+    let total = paths.len();
+    let shown = paths.iter().take(LIVE_DRIFT_PATH_LIMIT);
+    let mut listed = shown.cloned().collect::<Vec<_>>().join(", ");
+    if total > LIVE_DRIFT_PATH_LIMIT {
+        listed.push_str(&format!(" (+{} more)", total - LIVE_DRIFT_PATH_LIMIT));
+    }
+    Some(format!("Changed paths ({total}): {listed}"))
+}
+
+/// A detached delegation worker's append-only log
+/// (`.stateroot/delegations/<stamp>-<id>-d<depth>.log`). Delegation metadata
+/// (`*.json`), locks and every other operational record are not covered.
+fn receiver_delegation_log_path(path: &str) -> bool {
+    let Some(name) = path.strip_prefix(".stateroot/delegations/") else {
+        return false;
+    };
+    name.strip_suffix(".log").is_some_and(|stem| {
+        !stem.is_empty()
+            && stem
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
+}
+
+/// Sorted receiver delegation logs whose only live change since the frozen
+/// capture is an appended suffix. `None` means the drift is anything else and
+/// publication must fail closed exactly as before. The fold always keeps the
+/// receiver's copy of these paths and the forward checkout delta is computed
+/// from the frozen capture, so they are never written forward; the callers
+/// must additionally retain them across a rollback checkout.
+fn late_receiver_log_appends(
+    repo: &Repository,
+    frozen: git2::Oid,
+    folded: git2::Oid,
+    rebuilt: git2::Oid,
+) -> Result<Option<Vec<String>>, RootsError> {
+    let frozen = repo.find_tree(frozen)?;
+    let folded = repo.find_tree(folded)?;
+    let rebuilt = repo.find_tree(rebuilt)?;
+    let delta = repo.diff_tree_to_tree(Some(&frozen), Some(&rebuilt), None)?;
+    let mut paths = BTreeSet::new();
+    for change in delta.deltas() {
+        let Some(path) = change
+            .new_file()
+            .path()
+            .or_else(|| change.old_file().path())
+        else {
+            return Ok(None);
+        };
+        let path = path.to_string_lossy().replace('\\', "/");
+        if !receiver_delegation_log_path(&path) {
+            return Ok(None);
+        }
+        paths.insert(path);
+    }
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    for path in &paths {
+        let (Ok(frozen_entry), Ok(folded_entry), Ok(rebuilt_entry)) = (
+            frozen.get_path(Path::new(path)),
+            folded.get_path(Path::new(path)),
+            rebuilt.get_path(Path::new(path)),
+        ) else {
+            return Ok(None);
+        };
+        if frozen_entry.id() != folded_entry.id()
+            || frozen_entry.filemode() != folded_entry.filemode()
+            || rebuilt_entry.filemode() != frozen_entry.filemode()
+        {
+            return Ok(None);
+        }
+        let frozen = repo.find_blob(frozen_entry.id())?;
+        let rebuilt = repo.find_blob(rebuilt_entry.id())?;
+        if rebuilt.size() <= frozen.size() || !rebuilt.content().starts_with(frozen.content()) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(paths.into_iter().collect()))
+}
+
 /// Materialize the merged tree into the trunk, verify it byte-for-byte, and
 /// only then publish the N+1-parent merge root. A checkout failure or a
 /// verification mismatch restores the pre-merge tree and publishes nothing.
@@ -4951,6 +5075,77 @@ fn publish_merge(
             dirty.join(", ")
         )));
     }
+    let base_tree_oid = live.tree;
+    // The root stores normalized modes, so compare native permissions as well.
+    // Untouched receiver logs stay out of both checkout passes.
+    let mut receiver_logs = std::collections::BTreeMap::new();
+    if let Ok(dir) = live_tree.get_path(Path::new(".stateroot/delegations")) {
+        if dir.kind() == Some(git2::ObjectType::Tree) {
+            for entry in repo.find_tree(dir.id())?.iter() {
+                let path = format!(
+                    ".stateroot/delegations/{}",
+                    entry.name().unwrap_or_default()
+                );
+                if receiver_delegation_log_path(&path)
+                    && current_tree.get_path(Path::new(&path)).is_ok_and(|target| {
+                        target.id() == entry.id() && target.filemode() == entry.filemode()
+                    })
+                {
+                    let mode = std::fs::symlink_metadata(project_dir.join(&path))
+                        .ok()
+                        .filter(|metadata| metadata.is_file())
+                        .map(|metadata| metadata.permissions());
+                    receiver_logs.insert(path, mode);
+                }
+            }
+        }
+    }
+    let log_mode_matches = |path: &str, expected: &Option<std::fs::Permissions>| {
+        let actual = std::fs::symlink_metadata(project_dir.join(path))
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.permissions());
+        match (actual.as_ref(), expected.as_ref()) {
+            (Some(actual), Some(expected)) => {
+                crate::safe_io::same_file_permissions(actual, expected)
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    };
+    live_rebuild_observer(project_dir);
+    let rebuilt = build_tree(repo, project_dir)?.tree;
+    if let Some((path, _)) = receiver_logs
+        .iter()
+        .find(|(path, permissions)| !log_mode_matches(path, permissions))
+    {
+        return Err(RootsError::Merge(format!(
+            "{LIVE_DRIFT_MESSAGE} Changed permissions: {path}"
+        )));
+    }
+    let mut late_logs = Vec::new();
+    if rebuilt != live.tree {
+        let Some(paths) = late_receiver_log_appends(repo, live.tree, merge_tree_oid, rebuilt)?
+        else {
+            return Err(RootsError::Merge(
+                match live_drift_detail(repo, live.tree, rebuilt) {
+                    Some(detail) => format!("{LIVE_DRIFT_MESSAGE} {detail}"),
+                    None => LIVE_DRIFT_MESSAGE.into(),
+                },
+            ));
+        };
+        late_logs = paths;
+    }
+    // Verified late appends are not merge inputs and stay untouched by the
+    // forward checkout (live and folded entries are identical). Retaining
+    // them here keeps the rollback checkout from writing the frozen bytes
+    // back over the appended suffix.
+    let mut checkout_keep_main = keep_main.to_vec();
+    checkout_keep_main.extend(receiver_logs.keys().map(|path| RetainedMainPath {
+        path: path.clone(),
+        blob: None,
+        mode: None,
+    }));
     let checkout = |tree: git2::Oid| -> Result<(), RootsError> {
         checkout_root_tree_retaining_main(
             repo,
@@ -4961,13 +5156,9 @@ fn publish_merge(
             } else {
                 None
             },
-            keep_main,
+            &checkout_keep_main,
         )
     };
-    let base_tree_oid = live.tree;
-    if build_tree(repo, project_dir)?.tree != live.tree {
-        return Err(RootsError::Merge("live workspace changed during merge preparation; nothing materialized or published; retry from current state".into()));
-    }
     let phase_start = Instant::now();
     if let Err(err) = checkout(merge_tree_oid) {
         // libgit2 may have applied a subset of paths before discovering an
@@ -4978,7 +5169,11 @@ fn publish_merge(
     }
     phases.push(("materialize".into(), phase_start.elapsed().as_millis()));
     let phase_start = Instant::now();
-    let verified = tree_materialized(repo, project_dir, &base_tree, &current_tree);
+    let verified = tree_materialized(repo, project_dir, &base_tree, &current_tree)
+        && receiver_logs
+            .iter()
+            .all(|(path, permissions)| log_mode_matches(path, permissions))
+        && late_receiver_logs_preserved(repo, project_dir, rebuilt, receiver_logs.keys());
     phases.push(("verify".into(), phase_start.elapsed().as_millis()));
     if !verified {
         let _ = checkout(base_tree_oid);
@@ -4986,6 +5181,30 @@ fn publish_merge(
             "materialization verification failed — the workspace was restored to the pre-merge root; nothing was published"
                 .into(),
         ));
+    }
+
+    /// The verified late delegation-log appends must still extend the frozen
+    /// capture on disk; a checkout or a torn writer must never truncate them.
+    fn late_receiver_logs_preserved<'a>(
+        repo: &Repository,
+        project_dir: &Path,
+        frozen: git2::Oid,
+        mut paths: impl Iterator<Item = &'a String>,
+    ) -> bool {
+        let frozen = match repo.find_tree(frozen) {
+            Ok(tree) => tree,
+            Err(_) => return false,
+        };
+        paths.all(|path| {
+            let Some(entry) = frozen.get_path(Path::new(path)).ok() else {
+                return false;
+            };
+            let Ok(blob) = repo.find_blob(entry.id()) else {
+                return false;
+            };
+            std::fs::read(project_dir.join(path))
+                .is_ok_and(|bytes| bytes.starts_with(blob.content()))
+        })
     }
 
     /// Materialization verification: every merge-tree blob (outside
@@ -5154,6 +5373,11 @@ fn publish_merge(
             for (key, value) in extra {
                 base.insert(key.clone(), value.clone());
             }
+        }
+    }
+    if !late_logs.is_empty() {
+        if let Some(base) = evidence.as_object_mut() {
+            base.insert("late_receiver_logs".into(), json!(late_logs));
         }
     }
     let (manifest, transition) = persist_root(
@@ -7852,6 +8076,55 @@ mod tests {
     }
 
     #[test]
+    fn live_drift_detail_names_paths_sorted_capped_and_content_free() {
+        let (_tmp, dir) = project();
+        let repo = ensure_repo(&dir).expect("repo");
+        let tree = |rev: u8| -> git2::Oid {
+            let mut builder = repo.treebuilder(None).expect("builder");
+            for i in 0..25 {
+                let blob = repo
+                    .blob(format!("rev{rev}-body-{i}").as_bytes())
+                    .expect("blob");
+                builder
+                    .insert(format!("f{i:02}.txt"), blob, 0o100644)
+                    .expect("insert");
+            }
+            builder.write().expect("tree")
+        };
+        let frozen = tree(1);
+        let rebuilt = tree(2);
+        let detail = live_drift_detail(&repo, frozen, rebuilt).expect("detail");
+        assert_eq!(
+            detail,
+            format!(
+                "Changed paths (25): {} (+5 more)",
+                (0..20)
+                    .map(|i| format!("f{i:02}.txt"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        );
+        assert!(!detail.contains("rev"), "content leaked: {detail}");
+        assert_eq!(live_drift_detail(&repo, frozen, frozen), None);
+    }
+
+    #[test]
+    fn live_drift_detail_reports_the_changed_workspace_path() {
+        let (_tmp, dir) = project();
+        write(&dir, "draft.txt", "before");
+        write(&dir, "stable.txt", "same");
+        let repo = ensure_repo(&dir).expect("repo");
+        let frozen = build_tree(&repo, &dir).expect("frozen").tree;
+        write(&dir, "draft.txt", "after");
+        let rebuilt = build_tree(&repo, &dir).expect("rebuilt").tree;
+        assert_ne!(frozen, rebuilt);
+        assert_eq!(
+            live_drift_detail(&repo, frozen, rebuilt).as_deref(),
+            Some("Changed paths (1): draft.txt")
+        );
+    }
+
+    #[test]
     fn snap_if_changed_first_call_behaves_like_snap() {
         let (_tmp, dir) = project();
         write(&dir, "a.txt", "v1");
@@ -9349,6 +9622,9 @@ mod tests {
             TEST_BEFORE_ROOT_PUBLICATION.with(|slot| {
                 slot.borrow_mut().take();
             });
+            TEST_BEFORE_LIVE_REBUILD.with(|slot| {
+                slot.borrow_mut().take();
+            });
         }
     }
 
@@ -10799,6 +11075,183 @@ mod tests {
         // The hook consumed itself, so a retry merges cleanly.
         merge_forks(&dir, &["fork-a".to_string()], "kimi").expect("retry after rollback");
         assert!(dir.join("src/a.rs").is_file());
+    }
+
+    const RECEIVER_LOG: &str = ".stateroot/delegations/2026-12-14T16-00-00-000Z-cli-d1.log";
+    const RECEIVER_METADATA: &str = ".stateroot/delegations/portraits.json";
+
+    /// Base root with one live receiver delegation record and log, then a
+    /// staged single-fork merge. Both are receiver-owned, never merge inputs.
+    fn staged_merge_with_receiver_log(
+    ) -> (tempfile::TempDir, PathBuf, tempfile::TempDir, MergeAttempt) {
+        let (tmp, dir) = project();
+        write(&dir, "src/main.rs", "fn main() {}\n");
+        write(&dir, RECEIVER_METADATA, "{\"status\":\"starting\"}\n");
+        write(&dir, RECEIVER_LOG, "worker started\n");
+        let (base, _) = create_root(&dir, "cli", "base", None).expect("snap");
+        let (wt, _) = fork_with_change(&dir, &base.id, "fork-a", "src/a.rs", "pub fn a() {}\n");
+        let attempt =
+            prepare_merge_attempt(&dir, &["fork-a".to_string()], "coordinator").expect("prepare");
+        let attempt = stage_merge_attempt(&dir, &attempt.id, &[]).expect("stage");
+        assert_eq!(attempt.state, "staged");
+        (tmp, dir, wt, attempt)
+    }
+
+    /// Append `suffix` to `rel` after the live tree is frozen and before its
+    /// confirming rebuild — the exact window detached workers race in.
+    fn append_on_live_rebuild(rel: &str, suffix: &'static str) {
+        let rel = rel.to_string();
+        TEST_BEFORE_LIVE_REBUILD.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |project: &Path| {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(project.join(&rel))
+                    .expect("open late writer");
+                file.write_all(suffix.as_bytes()).expect("append");
+            }));
+        });
+    }
+
+    #[test]
+    fn late_receiver_delegation_log_appends_survive_publication() {
+        let _hooks = TestCleanupHooks;
+        let (_tmp, dir, _wt, attempt) = staged_merge_with_receiver_log();
+        append_on_live_rebuild(RECEIVER_LOG, "worker continued\n");
+        let (root, transition, _) = continue_merge_attempt(&dir, &attempt.id, &[])
+            .expect("a late receiver log append must not block publication");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(RECEIVER_LOG)).expect("log"),
+            "worker started\nworker continued\n",
+            "the live log keeps its appended suffix"
+        );
+        let repo = ensure_repo(&dir).expect("repo");
+        let tree = repo
+            .find_commit(root.id.parse().expect("root oid"))
+            .expect("root")
+            .tree()
+            .expect("tree");
+        let published = tree
+            .get_path(Path::new(RECEIVER_LOG))
+            .expect("published log");
+        assert_eq!(
+            repo.find_blob(published.id()).expect("blob").content(),
+            b"worker started\nworker continued\n",
+            "the root snapshot includes the appended suffix"
+        );
+        assert_eq!(
+            transition.evidence["late_receiver_logs"],
+            json!([RECEIVER_LOG])
+        );
+        assert!(dir.join("src/a.rs").is_file(), "fork work materialized");
+    }
+
+    #[test]
+    fn late_product_write_still_rejects_publication() {
+        let _hooks = TestCleanupHooks;
+        let (_tmp, dir, _wt, attempt) = staged_merge_with_receiver_log();
+        append_on_live_rebuild("src/main.rs", "late\n");
+        let error = continue_merge_attempt(&dir, &attempt.id, &[])
+            .expect_err("ordinary product drift must fail closed");
+        let text = error.to_string();
+        assert!(
+            text.contains("live workspace changed during merge preparation"),
+            "{text}"
+        );
+        assert!(text.contains("Changed paths (1): src/main.rs"), "{text}");
+        assert_eq!(
+            latest_root(&dir).unwrap().as_deref(),
+            Some(attempt.trunk_tip.as_str())
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/main.rs")).expect("main"),
+            "fn main() {}\nlate\n",
+            "the rejected product write is left intact"
+        );
+        assert!(!dir.join("src/a.rs").exists(), "nothing materialized");
+    }
+
+    #[test]
+    fn aborted_checkout_rollback_keeps_a_newer_delegation_log() {
+        let _hooks = TestCleanupHooks;
+        let (_tmp, dir, _wt, attempt) = staged_merge_with_receiver_log();
+        append_on_live_rebuild(RECEIVER_LOG, "worker continued\n");
+        TEST_CHECKOUT_ABORT_AFTER_UPDATES.with(|c| c.set(1));
+        let error = continue_merge_attempt(&dir, &attempt.id, &[])
+            .expect_err("aborted checkout must fail the merge");
+        assert!(!error.to_string().is_empty());
+        assert_eq!(
+            latest_root(&dir).unwrap().as_deref(),
+            Some(attempt.trunk_tip.as_str())
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(RECEIVER_LOG)).expect("log"),
+            "worker started\nworker continued\n",
+            "rollback must not write the frozen bytes back over the newer log"
+        );
+        assert!(
+            !dir.join("src/a.rs").exists(),
+            "rollback removed the partial merge"
+        );
+    }
+
+    #[test]
+    fn late_delegation_metadata_still_rejects_publication() {
+        let _hooks = TestCleanupHooks;
+        let (_tmp, dir, _wt, attempt) = staged_merge_with_receiver_log();
+        append_on_live_rebuild(RECEIVER_METADATA, " ");
+        let error = continue_merge_attempt(&dir, &attempt.id, &[])
+            .expect_err("delegation metadata drift must fail closed");
+        let text = error.to_string();
+        assert!(
+            text.contains("live workspace changed during merge preparation"),
+            "{text}"
+        );
+        assert!(text.contains(RECEIVER_METADATA), "{text}");
+        assert_eq!(
+            latest_root(&dir).unwrap().as_deref(),
+            Some(attempt.trunk_tip.as_str())
+        );
+    }
+
+    #[test]
+    fn a_rewritten_receiver_log_is_not_an_append() {
+        let _hooks = TestCleanupHooks;
+        let (_tmp, dir, _wt, attempt) = staged_merge_with_receiver_log();
+        TEST_BEFORE_LIVE_REBUILD.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|project| {
+                write(project, RECEIVER_LOG, "replacement with a longer log");
+            }));
+        });
+        let error = continue_merge_attempt(&dir, &attempt.id, &[]).unwrap_err();
+        assert!(error.to_string().contains(RECEIVER_LOG), "{error}");
+        assert_eq!(
+            latest_root(&dir).unwrap().as_deref(),
+            Some(attempt.trunk_tip.as_str())
+        );
+        assert!(!dir.join("src/a.rs").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_late_receiver_log_permission_change_stops_publication() {
+        use std::os::unix::fs::PermissionsExt;
+        let _hooks = TestCleanupHooks;
+        let (_tmp, dir, _wt, attempt) = staged_merge_with_receiver_log();
+        TEST_BEFORE_LIVE_REBUILD.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|project| {
+                let path = project.join(RECEIVER_LOG);
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode ^ 0o100))
+                    .unwrap();
+            }));
+        });
+        let error = continue_merge_attempt(&dir, &attempt.id, &[]).unwrap_err();
+        assert!(error.to_string().contains(RECEIVER_LOG), "{error}");
+        assert_eq!(
+            latest_root(&dir).unwrap().as_deref(),
+            Some(attempt.trunk_tip.as_str())
+        );
     }
 
     #[test]

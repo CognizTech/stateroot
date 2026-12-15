@@ -1,5 +1,6 @@
 mod closure;
 mod destination;
+mod existing_checkout;
 mod format;
 mod stage;
 

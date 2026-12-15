@@ -25,7 +25,7 @@ use stateroot_core::continuity::{self, ServiceHeartbeat, ServiceRegistration};
 use stateroot_core::local_store::now_rfc3339;
 use stateroot_core::safe_io::{self, LockError, ResourceLock};
 
-use super::{bounded_run, bounded_status, detached, note, Ctx};
+use super::{bounded_run, detached, note, BoundedRun, Ctx};
 
 const SYSTEMD_UNIT: &str = "stateroot-continuity.service";
 /// Pre-WS3 global task name. Install/remove repair it into the scoped name —
@@ -66,12 +66,24 @@ fn probes_disabled() -> bool {
     std::env::var_os("STATEROOT_TEST_CMD_PROBES").is_some()
 }
 
+fn manager_run(program: &str, args: &[&str], capture: bool) -> Option<BoundedRun> {
+    if cfg!(target_os = "linux") && program.ends_with(".exe") {
+        // WSL interop can reject a Windows process outright when this
+        // inherited name addresses the wrong distribution.
+        let mut command = vec!["-u", "WSL_DISTRO_NAME", program];
+        command.extend_from_slice(args);
+        bounded_run("env", &command, MANAGER_OP_TIMEOUT, capture)
+    } else {
+        bounded_run(program, args, MANAGER_OP_TIMEOUT, capture)
+    }
+}
+
 fn run_quiet(program: &str, args: &[&str]) -> bool {
-    bounded_status(program, args, MANAGER_OP_TIMEOUT)
+    manager_run(program, args, false).is_some_and(|run| run.success)
 }
 
 fn run_output(program: &str, args: &[&str]) -> Option<String> {
-    let run = bounded_run(program, args, MANAGER_OP_TIMEOUT, true)?;
+    let run = manager_run(program, args, true)?;
     run.success.then_some(run.stdout)
 }
 
@@ -131,11 +143,10 @@ fn schtasks_name_for(config_dir: &Path, distro: Option<&str>) -> String {
     format!("StateRoot Continuity ({}-{})", clean, &hash[..8])
 }
 
-/// The scoped task name for this runtime (WSL distro from the environment).
+/// The scoped task name for this runtime (WSL distro from the actual host
+/// path, falling back to the environment).
 fn schtasks_name(config_dir: &Path) -> String {
-    let distro = std::env::var("WSL_DISTRO_NAME")
-        .ok()
-        .filter(|d| !d.trim().is_empty());
+    let distro = runtime_wsl_distro(config_dir);
     schtasks_name_for(config_dir, distro.as_deref())
 }
 
@@ -298,13 +309,9 @@ fn schtasks_delete_args(name: &str) -> Vec<String> {
 fn write_launcher(config_dir: &Path, kind: &str, exe: &Path) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(config_dir)?;
     let launcher = launcher_path(config_dir);
-    let body = if kind == "wsl-schtasks" {
-        let distro = std::env::var("WSL_DISTRO_NAME").unwrap_or_else(|_| "Ubuntu".into());
-        wsl_launcher_vbs(&distro, exe, config_dir)
-    } else {
-        windows_launcher_vbs(exe, &log_path(config_dir), config_dir)
-    };
-    std::fs::write(&launcher, launcher_bytes(&body))?;
+    let body = expected_launcher(kind, exe, config_dir)
+        .ok_or_else(|| std::io::Error::other("service launcher identity unavailable"))?;
+    std::fs::write(&launcher, body)?;
     Ok(launcher)
 }
 
@@ -1073,9 +1080,17 @@ fn systemd_user_available() -> bool {
     if probes_disabled() {
         return false;
     }
-    run_output("systemctl", &["--user", "is-system-running"])
-        .map(|out| out.contains("running") || out.contains("degraded"))
-        .unwrap_or(false)
+    // A degraded manager can still start services. The `is-system-running`
+    // command returns a failure status in that state.
+    run_output(
+        "systemctl",
+        &["--user", "show", "--property=SystemState", "--value"],
+    )
+    .is_some_and(|out| runnable_user_manager(&out))
+}
+
+fn runnable_user_manager(state: &str) -> bool {
+    matches!(state.trim(), "running" | "degraded")
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1247,10 +1262,70 @@ fn scheduler_path(path: &Path) -> Option<String> {
     if cfg!(windows) {
         Some(path.display().to_string())
     } else {
-        run_output("wslpath", &["-w", &path.display().to_string()])
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        // wslpath uses an inherited distro name to construct WSL UNC paths.
+        // A stale name can point at a different installed distribution.
+        run_output(
+            "env",
+            &[
+                "-u",
+                "WSL_DISTRO_NAME",
+                "wslpath",
+                "-w",
+                &path.display().to_string(),
+            ],
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
     }
+}
+
+/// The distribution named by a WSL host path (`\\wsl.localhost\<distro>\...`
+/// or legacy `\\wsl$\<distro>\...`). Distribution names cannot contain
+/// backslashes, so the first component after the UNC share is exact.
+fn distro_from_host_path(host_path: &str) -> Option<String> {
+    let rest = host_path
+        .strip_prefix(r"\\wsl.localhost\")
+        .or_else(|| host_path.strip_prefix(r"\\wsl$\"))?;
+    let distro = rest.split('\\').next()?;
+    (!distro.is_empty()).then(|| distro.to_string())
+}
+
+/// The WSL distribution this installation actually lives in. A login shell
+/// carries WSL_DISTRO_NAME, but service managers and agent harnesses can
+/// start a process without it; the host path `wslpath` reports for THIS
+/// config dir names the same distribution and is real evidence, not an
+/// ambient default. Ownership checks must not call an owned manager foreign
+/// merely because the launcher's environment was scrubbed. The environment
+/// stays as the fallback when interop cannot translate the path.
+fn runtime_wsl_distro(config_dir: &Path) -> Option<String> {
+    let env = std::env::var("WSL_DISTRO_NAME")
+        .ok()
+        .filter(|d| !d.trim().is_empty());
+    if probes_disabled() {
+        return env.or_else(|| Some("Ubuntu".into()));
+    }
+    let launcher = scheduler_path(&launcher_path(config_dir));
+    let root = if launcher
+        .as_deref()
+        .and_then(distro_from_host_path)
+        .is_none()
+        && super::editor_extensions::is_wsl()
+    {
+        scheduler_path(Path::new("/"))
+    } else {
+        None
+    };
+    select_wsl_distro(launcher.as_deref(), root.as_deref(), env)
+}
+
+fn select_wsl_distro(
+    path: Option<&str>,
+    root: Option<&str>,
+    env: Option<String>,
+) -> Option<String> {
+    path.and_then(distro_from_host_path)
+        .or_else(|| root.and_then(distro_from_host_path))
+        .or(env)
 }
 
 fn query_task(name: &str) -> anyhow::Result<Option<String>> {
@@ -1326,13 +1401,7 @@ fn current_windows_sid() -> Option<String> {
 fn expected_launcher(kind: &str, exe: &Path, home: &Path) -> Option<Vec<u8>> {
     let body = match kind {
         "schtasks" => windows_launcher_vbs(exe, &log_path(home), home),
-        "wsl-schtasks" => wsl_launcher_vbs(
-            &std::env::var("WSL_DISTRO_NAME")
-                .ok()
-                .or_else(|| probes_disabled().then(|| "Ubuntu".into()))?,
-            exe,
-            home,
-        ),
+        "wsl-schtasks" => wsl_launcher_vbs(&runtime_wsl_distro(home)?, exe, home),
         _ => return None,
     };
     Some(launcher_bytes(&body))
@@ -1349,7 +1418,7 @@ fn task_owned(ctx: &Ctx, reg: &ServiceRegistration, xml: &str) -> bool {
     let observed = std::fs::read(&launcher).ok();
     if observed.as_deref() != Some(expected.as_slice()) {
         let legacy = (reg.kind == "wsl-schtasks")
-            .then(|| std::env::var("WSL_DISTRO_NAME").ok())
+            .then(|| runtime_wsl_distro(&ctx.config_dir))
             .flatten()
             .map(|distro| {
                 launcher_bytes(&legacy_wsl_launcher_vbs(
@@ -1517,15 +1586,10 @@ fn registration_current(ctx: &Ctx, exe: &Path) -> bool {
             let launcher = launcher_path(&ctx.config_dir);
             // The launcher content must match what THIS exe/distro/config
             // would generate — a stale launcher is a stale descriptor.
-            let expected = if reg.kind == "wsl-schtasks" {
-                let distro = std::env::var("WSL_DISTRO_NAME").unwrap_or_else(|_| "Ubuntu".into());
-                wsl_launcher_vbs(&distro, exe, &ctx.config_dir)
-            } else {
-                windows_launcher_vbs(exe, &log_path(&ctx.config_dir), &ctx.config_dir)
-            };
-            let launcher_current = std::fs::read(&launcher)
-                .map(|bytes| bytes == launcher_bytes(&expected))
-                .unwrap_or(false);
+            let launcher_current =
+                expected_launcher(&reg.kind, exe, &ctx.config_dir).is_some_and(|expected| {
+                    std::fs::read(&launcher).is_ok_and(|bytes| bytes == expected)
+                });
             if !launcher_current {
                 return false;
             }
@@ -1669,12 +1733,9 @@ fn install_quiet(ctx: &Ctx, quiet: bool) -> anyhow::Result<()> {
             install_systemd(ctx, &exe)?;
             ("systemd-user", SYSTEMD_UNIT.to_string())
         } else if super::editor_extensions::is_wsl() {
-            let distro = std::env::var("WSL_DISTRO_NAME")
-                .ok()
-                .or_else(|| probes_disabled().then(|| "Ubuntu".into()))
-                .ok_or_else(|| {
-                    anyhow!("actual WSL distribution identity unavailable; no task mutation")
-                })?;
+            let distro = runtime_wsl_distro(&ctx.config_dir).ok_or_else(|| {
+                anyhow!("actual WSL distribution identity unavailable; no task mutation")
+            })?;
             let name = install_schtasks(ctx, "wsl-schtasks", &exe)?;
             ("wsl-schtasks", format!("{name} via wsl.exe -d {distro}"))
         } else {
@@ -2135,11 +2196,13 @@ mod tests {
             )),
         )
         .unwrap();
-        assert!(bounded_status(
+        assert!(bounded_run(
             "cscript.exe",
             &["//B", "//nologo", &launcher.display().to_string()],
-            std::time::Duration::from_secs(5)
-        ));
+            std::time::Duration::from_secs(5),
+            false,
+        )
+        .is_some_and(|run| run.success));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !home.join("marker").exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(25));
@@ -2354,6 +2417,74 @@ mod tests {
         let native = schtasks_name_for(Path::new("/home/u/.config/stateroot"), None);
         assert_ne!(ubuntu, debian, "distro scopes the task name");
         assert_ne!(ubuntu, native, "native and WSL tasks never collide");
+    }
+
+    #[test]
+    fn systemd_degraded_manager_is_runnable() {
+        for state in ["running", "degraded\n"] {
+            assert!(runnable_user_manager(state));
+        }
+        for state in ["", "offline", "starting", "stopping"] {
+            assert!(!runnable_user_manager(state));
+        }
+    }
+
+    #[test]
+    fn wsl_distro_comes_from_actual_host_path_without_environment() {
+        // Service managers and agent harnesses can start a process without
+        // WSL_DISTRO_NAME. The host path of THIS config dir still names the
+        // real distribution, so an owned task is not foreign just because
+        // the launcher's environment was scrubbed.
+        assert_eq!(
+            distro_from_host_path(
+                r"\\wsl.localhost\Ubuntu-Moved\home\ubuntu\.config\stateroot\continuity-service.launcher.vbs"
+            )
+            .as_deref(),
+            Some("Ubuntu-Moved")
+        );
+        assert_eq!(
+            distro_from_host_path(r"\\wsl$\Debian\home\u\x").as_deref(),
+            Some("Debian")
+        );
+        assert_eq!(distro_from_host_path(r"C:\Users\u\x"), None);
+        assert_eq!(distro_from_host_path(r"\\wsl.localhost\\x"), None);
+
+        let cfg = Path::new("/home/ubuntu/.config/stateroot");
+        let host = r"\\wsl.localhost\Ubuntu-Moved\home\ubuntu\.config\stateroot\x";
+        let live_path = select_wsl_distro(Some(host), None, Some("Ubuntu".into())).unwrap();
+        assert_eq!(
+            select_wsl_distro(Some(host), None, None).as_deref(),
+            Some("Ubuntu-Moved")
+        );
+        assert_eq!(
+            select_wsl_distro(Some(r"D:\portable"), None, Some("Ubuntu".into())).as_deref(),
+            Some("Ubuntu")
+        );
+        assert_eq!(select_wsl_distro(None, None, None), None);
+        assert_eq!(
+            select_wsl_distro(Some(r"D:\portable"), Some(host), Some("Ubuntu".into())).as_deref(),
+            Some("Ubuntu-Moved")
+        );
+        let live = schtasks_name_for(cfg, Some(&live_path));
+        assert!(live.ends_with("-bf7d1acb)"), "{live}");
+        assert_ne!(
+            live,
+            schtasks_name_for(cfg, Some("Ubuntu")),
+            "a different runtime stays a different identity"
+        );
+        assert_ne!(
+            launcher_bytes(&wsl_launcher_vbs(
+                &live_path,
+                Path::new("/home/ubuntu/.local/bin/stateroot"),
+                cfg
+            )),
+            launcher_bytes(&wsl_launcher_vbs(
+                "Ubuntu",
+                Path::new("/home/ubuntu/.local/bin/stateroot"),
+                cfg
+            )),
+            "a mismatched runtime descriptor is still rejected"
+        );
     }
 
     #[test]

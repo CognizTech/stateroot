@@ -268,7 +268,13 @@ Use `exchange export --root <root> --output <new-file>` and `exchange inspect
 [--dest DIR]` retains state without moving the head. `exchange materialize
 <bundle> [--dest DIR] --yes` applies a fresh/same-project fast-forward, preserving
 current exclusions, human branches and index; conflicting work/policy refuses.
-A failure can retain validated immutable evidence without publishing lineage.
+An existing checkout keeps saves that race a restore. If a save prevents
+rollback, inspect the reported recovery directory under
+`.stateroot/local/exchange-recovery-*` before retrying. It can contain original
+files and copies displaced during rollback. Close any editor handles before
+inspecting unavailable recovery files. Check the current root and compare
+those files with the live checkout. Validated immutable evidence can survive a
+failed restore.
 Local v2 does not imply Cloud v2 compatibility, native-session restoration,
 machine-local verification output transfer, environment reproduction or authenticated approval. Explicit
 omissions prevent full shared-evidence claims. Import never executes scripts.
@@ -400,6 +406,9 @@ Full bar, examples, and anti-examples: `references/learnings.md`. Short version:
 2. Ordering is preserved per project. Do not re-issue the same checkpoint or handoff in a retry loop — queued operations are not lost, and duplicates pollute the episodic log.
 3. Never edit, dedupe, or "clean up" outbox files by hand; the CLI owns them.
 4. `stateroot status` shows outbox depth and project attachment; `stateroot doctor` diagnoses sync and auth problems.
+   On WSL, a running or degraded systemd user manager can host the continuity
+   service. If unavailable, StateRoot resolves the current distribution before
+   registering an owned Windows task. `stateroot service status` reports the manager.
 5. After reconnecting, run `stateroot resume` to see synced state. If a write reports a conflict or stale revision, re-read with `resume` and retry the write exactly once.
 
 ## Codex peer wake

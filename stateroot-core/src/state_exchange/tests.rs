@@ -463,6 +463,168 @@ fn portable_path_and_manifest_bounds_are_enforced() {
     assert!(format::validate_manifest(&manifest).is_err());
 }
 
+fn restore_fixture() -> (tempfile::TempDir, PathBuf, String) {
+    let temp = tempfile::tempdir().unwrap();
+    let donor = temp.path().join("donor");
+    std::fs::create_dir(&donor).unwrap();
+    local_store::init_skeleton(&donor, "local-restore-fixture", "restore fixture", "test").unwrap();
+    write(&donor, "note.txt", b"root A\n");
+    write(&donor, "binary.bin", &(0..=255).collect::<Vec<u8>>());
+    let baseline = roots::create_root(&donor, "test", "root A", None)
+        .unwrap()
+        .0
+        .id;
+    (temp, donor, baseline)
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_checkout_preserves_native_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_temp, donor, root_a) = restore_fixture();
+    let bundle_a = export(&donor, &root_a);
+    write(&donor, "note.txt", b"restored");
+    let root_b = roots::create_root(&donor, "test", "root B", None)
+        .unwrap()
+        .0
+        .id;
+    let bundle_b = export(&donor, &root_b);
+    let recipient = donor.parent().unwrap().join("restore-mode");
+    materialize(&recipient, &bundle_a).unwrap();
+    let note = recipient.join("note.txt");
+    std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let permissions = std::fs::metadata(&note).unwrap().permissions();
+    materialize(&recipient, &bundle_b).unwrap();
+    assert_eq!(std::fs::metadata(&note).unwrap().permissions(), permissions);
+    assert_eq!(std::fs::read(note).unwrap(), b"restored");
+}
+
+#[test]
+fn existing_checkout_preserves_an_editor_save_at_the_file_write_boundary() {
+    let (_temp, donor, root_a) = restore_fixture();
+    let bundle_a = export(&donor, &root_a);
+    write(&donor, "binary.bin", b"restored bytes");
+    write(&donor, "note.txt", b"root B\n");
+    write(&donor, "z-new.txt", b"restored addition\n");
+    let root_b = roots::create_root(&donor, "test", "root B", None)
+        .unwrap()
+        .0
+        .id;
+    let bundle_b = export(&donor, &root_b);
+    for path in ["note.txt", "z-new.txt"] {
+        let recipient = donor.parent().unwrap().join(format!("restore-{path}"));
+        materialize(&recipient, &bundle_a).unwrap();
+        destination::before_existing_write_for_test(move |project, relative| {
+            if relative == Path::new(path) {
+                write(project, path, b"external editor save\n");
+            }
+        });
+        let result = materialize(&recipient, &bundle_b);
+        assert!(
+            matches!(result, Err(ExchangeError::Refused(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            std::fs::read(recipient.join(path)).unwrap(),
+            b"external editor save\n"
+        );
+        assert_eq!(
+            std::fs::read(recipient.join("binary.bin")).unwrap(),
+            (0..=255).collect::<Vec<u8>>()
+        );
+        assert_eq!(
+            roots::latest_root(&recipient).unwrap().as_deref(),
+            Some(root_a.as_str())
+        );
+    }
+
+    // The same checkpoint and tracked sidecars can apply to a clean recipient.
+    let clean = donor.parent().unwrap().join("restore-clean");
+    materialize(&clean, &bundle_a).unwrap();
+    destination::before_existing_write_for_test(|_, _| {});
+    materialize(&clean, &bundle_b).unwrap();
+    assert_eq!(std::fs::read(clean.join("note.txt")).unwrap(), b"root B\n");
+    assert_eq!(
+        roots::latest_root(&clean).unwrap().as_deref(),
+        Some(root_b.as_str())
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn existing_checkout_recovers_edits_written_through_the_displaced_file_handle() {
+    use std::io::Write as _;
+
+    let (_temp, donor, root_a) = restore_fixture();
+    let bundle_a = export(&donor, &root_a);
+    write(&donor, "note.txt", b"root B\n");
+    let root_b = roots::create_root(&donor, "test", "root B", None)
+        .unwrap()
+        .0
+        .id;
+    let bundle_b = export(&donor, &root_b);
+    let recipient = donor.parent().unwrap().join("restore-open-handle");
+    materialize(&recipient, &bundle_a).unwrap();
+    let mut editor = std::fs::OpenOptions::new();
+    editor.write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        editor.share_mode(0x1 | 0x2 | 0x4); // read, write, delete
+    }
+    let editor = std::rc::Rc::new(std::cell::RefCell::new(Some(
+        editor.open(recipient.join("note.txt")).unwrap(),
+    )));
+    let save = |mut editor: std::fs::File| {
+        // The replacement is longer than the original. Avoid ftruncate,
+        // which DrvFs can route through the now-vacant original pathname.
+        editor.write_all(b"save through the old handle\n").unwrap();
+        editor.sync_all().unwrap();
+    };
+    let during_apply = editor.clone();
+    destination::after_checkout_for_test(move |_repo, _destination| {
+        save(during_apply.borrow_mut().take().unwrap());
+    });
+    let result = materialize(&recipient, &bundle_b);
+    assert!(
+        matches!(result, Err(ExchangeError::Refused(_))),
+        "{result:?}"
+    );
+    // DrvFs can hide the renamed file from opens until the editor closes
+    // its old handle. Apply must refuse, leave that inode for recovery, and
+    // preserve a write that still arrives through the original handle.
+    if let Some(open) = editor.borrow_mut().take() {
+        save(open);
+    }
+    let saved = b"save through the old handle\n";
+    if !std::fs::read(recipient.join("note.txt")).is_ok_and(|bytes| bytes == saved) {
+        // A mount can expose in-place editor writes at both path identities
+        // after the rename. Preserve the original handle's bytes on disk
+        // when rollback cannot establish ownership of the live destination.
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("recovery files are at"), "{error}");
+        let original = std::fs::read_dir(recipient.join(".stateroot/local"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("exchange-recovery-")
+            })
+            .unwrap()
+            .path()
+            .join("original/note.txt");
+        let recovered = std::fs::read(&original)
+            .unwrap_or_else(|source| panic!("{error}; read {}: {source}", original.display()));
+        assert_eq!(recovered, saved, "{error}");
+    }
+    assert_eq!(
+        roots::latest_root(&recipient).unwrap().as_deref(),
+        Some(root_a.as_str())
+    );
+}
+
 #[test]
 fn late_writes_and_lineage_races_preserve_destination_work() {
     let (_temp, _home, donor, _p0, root_a, _plan, observation) = fixture();
@@ -479,7 +641,21 @@ fn late_writes_and_lineage_races_preserve_destination_work() {
     destination::after_checkout_for_test(|_repo, destination| {
         write(destination, "note.txt", b"late destination work\n");
     });
-    assert!(materialize(&recipient, &bundle_b).is_err());
+    let recovery_error = materialize(&recipient, &bundle_b).unwrap_err();
+    assert!(recovery_error.to_string().contains("recovery files are at"));
+    let original = std::fs::read_dir(recipient.join(".stateroot/local"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("exchange-recovery-")
+        })
+        .unwrap()
+        .path()
+        .join("original/note.txt");
+    assert_eq!(std::fs::read(original).unwrap(), b"root A\n");
     assert_eq!(
         std::fs::read(recipient.join("note.txt")).unwrap(),
         b"late destination work\n"
