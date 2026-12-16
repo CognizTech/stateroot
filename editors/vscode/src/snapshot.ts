@@ -1,23 +1,10 @@
+import { projectRoot } from "./project";
+import { readStore, selectedPlan, type StoreState } from "./storeReader";
 import * as path from "path";
 import {
   currentTodoListsFrom,
-  listLearnings,
-  listMemory,
-  listPlans,
-  listDelegations,
-  listRoots,
-  listTodoRecords,
-  listWikiPages,
   liveStatus,
   planBoundIndex,
-  planExcerpt,
-  projectRoot,
-  readContinuity,
-  readContinuityAdvisory,
-  readHandoff,
-  readLatestActivity,
-  readManifest,
-  readState,
   shortHash,
   todoCounts,
   type DelegationRecord,
@@ -113,19 +100,15 @@ export function snapshot(opts?: {
   integrationStale?: boolean;
   intelligence?: IntelligenceInventory;
   planGraph?: PlanGraphView;
-}): Snapshot | { initialized: false } {
-  const root = projectRoot();
-  if (!root) {
-    return { initialized: false };
-  }
-  const state = readState(root);
-  const handoff = readHandoff(root);
-  const manifest = readManifest(root);
-  const todoRecords = listTodoRecords(root);
+}, store?: StoreState): Snapshot | { initialized: false } {
+  const root = store?.root ?? projectRoot();
+  if (!root) return { initialized: false };
+  const data = store ?? readStore(root, opts?.selectedPlanId);
+  const { state, handoff, manifest, todoRecords, storeDelegations, roots, learnings,
+    memory, wikiPages, latestActivity, continuity, advisoryRecord } = data;
   const todos = currentTodoListsFrom(todoRecords);
   const bound = planBoundIndex(todoRecords);
-  const plans = listPlans(root).map((plan) => withPlanTodos(plan, bound.get(plan.id)));
-  const storeDelegations = listDelegations(root);
+  const plans = data.plans.map((plan) => withPlanTodos(plan, bound.get(plan.id)));
   const live = opts?.liveDelegations?.records;
   const degradedDelegations = opts?.liveDelegations?.degraded ?? [];
   const degradedFiles = new Set(degradedDelegations.map(row => row.file));
@@ -153,15 +136,9 @@ export function snapshot(opts?: {
       }
     }
   }
-  const roots = listRoots(root);
   const lineageWork = deriveParallelWork(opts?.lineage, delegations);
-  const learnings = listLearnings(root);
-  const memory = listMemory(root);
-  const wikiPages = listWikiPages(root);
-  const latestActivity = readLatestActivity(root, roots);
-  const continuity = readContinuity(root);
   const advisory = continuity
-    ? advisoryTextFor(continuity, readContinuityAdvisory(root))
+    ? advisoryTextFor(continuity, advisoryRecord)
     : undefined;
   const inbox = assembleInbox({
     plans,
@@ -195,12 +172,7 @@ export function snapshot(opts?: {
     todosLabel: activePlanTodosLabel(plans),
     latest: latestActivity,
   };
-  const selectedPlanId =
-    opts?.selectedPlanId ||
-    plans.find((p) => p.status === "active")?.id ||
-    plans.find((p) => p.status === "approved")?.id ||
-    plans.find((p) => p.status === "draft")?.id ||
-    plans[0]?.id;
+  const selectedPlanId = selectedPlan(plans, opts?.selectedPlanId);
   const selectedTodos = selectedPlanId ? bound.get(selectedPlanId) : undefined;
   return {
     initialized: true,
@@ -217,7 +189,7 @@ export function snapshot(opts?: {
         : "",
     plans,
     selectedPlanId,
-    planExcerpt: selectedPlanId ? planExcerpt(root, selectedPlanId) : "",
+    planExcerpt: selectedPlanId === data.selected ? data.excerpt : "",
     planTodos: selectedTodos?.items,
     todos,
     harnesses: opts?.harnesses ?? [],

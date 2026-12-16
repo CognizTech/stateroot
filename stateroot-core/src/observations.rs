@@ -30,6 +30,8 @@
 //! identity with different content is an explicit conflict; both bodies stay.//!
 //! Provider calls: zero. Everything here is local files.
 
+mod capture_index;
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -604,26 +606,6 @@ pub fn capture(project_dir: &Path, req: CaptureRequest) -> Result<CaptureOutcome
     let segment = dir.join(&file);
     let _lock = acquire_segment_lock(&segment)?;
 
-    // Read existing lines for identity dedup (segment = dedup scope:
-    // project/lineage + harness + session are the segment itself). Only an
-    // ABSENT segment means an empty history: a permission, directory, or
-    // invalid-UTF-8 read failure propagates — it is never silently treated
-    // as "no priors", which would turn the dedup below into a false success.
-    let existing = match std::fs::read_to_string(&segment) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(err) => return Err(CaptureError::Io(err)),
-    };
-    let parsed: Vec<(usize, Value)> = existing
-        .lines()
-        .enumerate()
-        .filter_map(|(idx, line)| {
-            serde_json::from_str::<Value>(line)
-                .ok()
-                .map(|v| (idx + 1, v))
-        })
-        .collect();
-
     let local_only = req.local_payload.is_some();
     let shared_text = if local_only {
         LOCAL_EXCLUDED_TEXT
@@ -640,13 +622,14 @@ pub fn capture(project_dir: &Path, req: CaptureRequest) -> Result<CaptureOutcome
         None => match &req.source {
             Some(payload) => {
                 let canonical = serde_json::to_string(payload).unwrap_or_default();
+                let hash = sha256_hex(&canonical);
                 (
                     Some(SourceRef {
-                        digest: sha256_hex(&canonical),
+                        digest: hash.clone(),
                         bytes: canonical.len(),
                         payload: payload.clone(),
                     }),
-                    Some(sha256_hex(&canonical)),
+                    Some(hash),
                 )
             }
             None => (None, None),
@@ -661,7 +644,7 @@ pub fn capture(project_dir: &Path, req: CaptureRequest) -> Result<CaptureOutcome
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
         });
-    let lineage = Some(crate::roots::lineage_refname(project_dir));
+    let lineage = crate::roots::lineage_refname(project_dir);
 
     // Identity dedup: only a verified native event identity can dedup; text
     // hashes never collapse distinct events. The dedup scope is the full key
@@ -674,41 +657,15 @@ pub fn capture(project_dir: &Path, req: CaptureRequest) -> Result<CaptureOutcome
     // dedups. ALL same-identity versions are gathered: a replay of any
     // retained version references that version instead of appending a
     // duplicate conflict.
-    let priors: Vec<&Value> = req
-        .event_identity
-        .as_ref()
-        .map(|(field, value)| {
-            parsed
-                .iter()
-                .filter(|(_, v)| {
-                    v.get("capture")
-                        .and_then(|c| c.get("status"))
-                        .and_then(|s| s.as_str())
-                        != Some("replay")
-                        && v.get("event").and_then(|e| e.as_str()) == Some(req.event.as_str())
-                        && v.get("event_identity")
-                            .and_then(|e| e.get("field"))
-                            .and_then(|f| f.as_str())
-                            == Some(field.as_str())
-                        && v.get("event_identity")
-                            .and_then(|e| e.get("value"))
-                            .and_then(|f| f.as_str())
-                            == Some(value.as_str())
-                        && match (
-                            v.get("lineage").and_then(|l| l.as_str()),
-                            lineage.as_deref(),
-                        ) {
-                            (Some(prior_lineage), Some(current_lineage)) => {
-                                prior_lineage == current_lineage
-                            }
-                            // Unknown lineage is never proven equal.
-                            _ => false,
-                        }
-                })
-                .map(|(_, v)| v)
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut index = capture_index::Index::read(
+        project_dir,
+        &segment,
+        &file,
+        &req,
+        &lineage,
+        &text_digest,
+        source_digest.as_deref(),
+    )?;
 
     let event_identity = match &req.event_identity {
         Some((field, value)) => EventIdentity {
@@ -734,7 +691,7 @@ pub fn capture(project_dir: &Path, req: CaptureRequest) -> Result<CaptureOutcome
             event: req.event.clone(),
             harness: req.harness.clone(),
             project_id: project_id.clone(),
-            lineage: lineage.clone(),
+            lineage: Some(lineage.clone()),
             session_id: req.session_id.clone(),
             session_identity: Some(req.session_identity.clone()),
             event_identity: Some(event_identity.clone()),
@@ -777,34 +734,12 @@ pub fn capture(project_dir: &Path, req: CaptureRequest) -> Result<CaptureOutcome
     // Search EVERY same-identity version for an exact content digest first:
     // a replay of a retained conflicting version references that version —
     // it never appends a second copy of the same body as a new conflict.
-    let digest_match = priors.iter().find(|prior| {
-        prior
-            .get("text_digest")
-            .and_then(|v| v.as_str())
-            .is_some_and(|d| d == text_digest)
-            && prior
-                .get("source")
-                .and_then(|s| s.get("digest"))
-                .and_then(|v| v.as_str())
-                == source_digest.as_deref()
-    });
-    let capture_id_of = |record: &Value| {
-        record
-            .get("capture_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
-    let (status, related, record) = if let Some(prior) = digest_match {
-        // Replay of an identical delivery: record a sighting marker, never
-        // a second occurrence of the event.
-        let prior_id = capture_id_of(prior);
+    let (status, related, record) = if let Some(prior_id) = index.prior.exact.take() {
         let sighting = build("replay", Some(prior_id.clone()), None, false);
         (CaptureStatus::Replay, Some(prior_id), sighting)
-    } else if let Some(earliest) = priors.first() {
+    } else if let Some(prior_id) = index.prior.first.take() {
         // Same identity, no matching content among the retained versions:
         // explicit conflict with the earliest version, both bodies retained.
-        let prior_id = capture_id_of(earliest);
         let record = build("conflict", None, Some(prior_id.clone()), true);
         (CaptureStatus::Conflict, Some(prior_id), record)
     } else {
@@ -817,8 +752,8 @@ pub fn capture(project_dir: &Path, req: CaptureRequest) -> Result<CaptureOutcome
     // new record.
     let mut line = serde_json::to_string(&record)?;
     line.push('\n');
-    let torn_tail = !existing.is_empty() && !existing.ends_with('\n');
-    let line_no = existing.lines().count() + 1;
+    let torn_tail = index.history.torn;
+    let line_no = index.history.lines + 1;
     {
         let mut file_handle = std::fs::OpenOptions::new()
             .create(true)
@@ -831,11 +766,9 @@ pub fn capture(project_dir: &Path, req: CaptureRequest) -> Result<CaptureOutcome
         file_handle.sync_all()?;
     }
 
-    // Per-session durable frontier, written under the still-held capture
-    // lock after the durable append. `session_watermark` reads only this
-    // bounded file — the full-segment scan happens here at capture (the
-    // writer already parsed the segment for dedup) or in explicit recovery.
-    let (frontier_synced, frontier_error) = match sync_frontier(&segment, &file, &parsed, &record) {
+    // Synchronize the frontier under the same lock, including replay repairs.
+    let frontier = index.finish(&segment, &record, line.len());
+    let (frontier_synced, frontier_error) = match sync_frontier(&segment, frontier) {
         Ok(()) => (true, None),
         Err(err) => (false, Some(err.to_string())),
     };
@@ -889,60 +822,57 @@ impl PartialEq for SessionFrontier {
     }
 }
 
-/// The frontier implied by the already-parsed segment rows plus the record
-/// just appended. Replay sightings never move the frontier.
-fn frontier_from_parsed(
-    file: &str,
-    parsed: &[(usize, Value)],
-    appended: Option<&ObservationRecord>,
-) -> SessionFrontier {
-    let mut frontier = SessionFrontier {
-        schema: FRONTIER_SCHEMA_V1.into(),
-        segment: file.to_string(),
-        ..SessionFrontier::default()
-    };
-    let mut fold =
-        |schema: Option<&str>, status: Option<&str>, capture_id: Option<&str>, ts: Option<&str>| {
-            if schema != Some(OBSERVATION_SCHEMA_V2) || status == Some("replay") {
-                return;
-            }
-            frontier.records += 1;
-            frontier.last_capture_id = capture_id.map(str::to_string);
-            frontier.last_ts = ts.map(str::to_string);
-        };
-    for (_, value) in parsed {
-        fold(
-            value.get("schema").and_then(|v| v.as_str()),
-            value
-                .get("capture")
-                .and_then(|c| c.get("status"))
-                .and_then(|s| s.as_str()),
-            value.get("capture_id").and_then(|v| v.as_str()),
-            value.get("ts").and_then(|v| v.as_str()),
+impl SessionFrontier {
+    fn new(file: &str) -> Self {
+        Self {
+            schema: FRONTIER_SCHEMA_V1.into(),
+            segment: file.into(),
+            ..Self::default()
+        }
+    }
+
+    fn advance(&mut self, schema: &str, status: &str, id: Option<&str>, ts: Option<&str>) {
+        if schema == OBSERVATION_SCHEMA_V2 && status != "replay" {
+            self.records += 1;
+            self.last_capture_id = id.map(str::to_string);
+            self.last_ts = ts.map(str::to_string);
+        }
+    }
+
+    fn observe(&mut self, row: &Value) {
+        self.advance(
+            row.get("schema")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            row.pointer("/capture/status")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            row.get("capture_id").and_then(Value::as_str),
+            row.get("ts").and_then(Value::as_str),
         );
     }
-    if let Some(record) = appended {
-        fold(
-            Some(record.schema.as_str()),
-            Some(record.capture.status.as_str()),
-            Some(record.capture_id.as_str()),
-            Some(record.ts.as_str()),
-        );
+}
+
+fn frontier_from_segment(file: &str, text: &str) -> SessionFrontier {
+    let mut frontier = SessionFrontier::new(file);
+    for row in text
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+    {
+        frontier.observe(&row);
     }
     frontier
 }
 
-fn frontier_from_segment(file: &str, text: &str) -> SessionFrontier {
-    let parsed = text
-        .lines()
-        .enumerate()
-        .filter_map(|(idx, line)| {
-            serde_json::from_str(line)
-                .ok()
-                .map(|value| (idx + 1, value))
-        })
-        .collect::<Vec<_>>();
-    frontier_from_parsed(file, &parsed, None)
+fn stream_frontier(segment: &Path, file: &str) -> std::io::Result<SessionFrontier> {
+    use std::io::BufRead;
+    let mut frontier = SessionFrontier::new(file);
+    for line in std::io::BufReader::new(std::fs::File::open(segment)?).lines() {
+        if let Ok(row) = serde_json::from_str(&line?) {
+            frontier.observe(&row);
+        }
+    }
+    Ok(frontier)
 }
 
 /// Rebuild a known frontier from the segment the merge actually retained.
@@ -981,13 +911,7 @@ pub(crate) fn merge_frontier(
 /// Write the session frontier when it changed (a replay sighting that does
 /// not move the frontier skips the write). Atomic replace: a reader never
 /// observes a torn frontier.
-fn sync_frontier(
-    segment: &Path,
-    file: &str,
-    parsed: &[(usize, Value)],
-    appended: &ObservationRecord,
-) -> std::io::Result<()> {
-    let frontier = frontier_from_parsed(file, parsed, Some(appended));
+fn sync_frontier(segment: &Path, mut frontier: SessionFrontier) -> std::io::Result<()> {
     let path = frontier_path(segment);
     let unchanged = std::fs::read_to_string(&path)
         .ok()
@@ -996,7 +920,6 @@ fn sync_frontier(
     if unchanged {
         return Ok(());
     }
-    let mut frontier = frontier;
     frontier.updated_at = local_store::now_rfc3339();
     let value = serde_json::to_value(&frontier).map_err(std::io::Error::other)?;
     safe_io::atomic_replace_json(&path, &value)
@@ -1105,32 +1028,12 @@ pub fn seal_session(
     if !segment.is_file() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(&segment).unwrap_or_default();
-    let mut records = 0u64;
-    let mut last_capture_id: Option<String> = None;
-    let mut last_ts: Option<String> = None;
-    for line in text.lines() {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if value.get("schema").and_then(|v| v.as_str()) != Some(OBSERVATION_SCHEMA_V2) {
-            continue;
-        }
-        if value
-            .get("capture")
-            .and_then(|c| c.get("status"))
-            .and_then(|s| s.as_str())
-            == Some("replay")
-        {
-            continue;
-        }
-        records += 1;
-        last_capture_id = value
-            .get("capture_id")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        last_ts = value.get("ts").and_then(|v| v.as_str()).map(str::to_string);
-    }
+    let SessionFrontier {
+        records,
+        last_capture_id,
+        last_ts,
+        ..
+    } = stream_frontier(&segment, &segment_file(harness, session_id))?;
     let marker = serde_json::json!({
         "schema": "stateroot.observations.seal.v1",
         "sealed_at": local_store::now_rfc3339(),
@@ -2120,12 +2023,11 @@ pub fn recover_session_frontier(
     let segment = segments_dir(project_dir).join(&file);
     let _lock =
         ResourceLock::acquire(segment.with_extension("lock")).map_err(std::io::Error::other)?;
-    let text = match std::fs::read_to_string(&segment) {
-        Ok(text) => text,
+    let mut frontier = match stream_frontier(&segment, &file) {
+        Ok(frontier) => frontier,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    let mut frontier = frontier_from_segment(&file, &text);
     frontier.updated_at = local_store::now_rfc3339();
     let value = serde_json::to_value(&frontier).map_err(std::io::Error::other)?;
     safe_io::atomic_replace_json(&frontier_path(&segment), &value)?;
@@ -3843,9 +3745,55 @@ mod tests {
     }
 
     #[test]
+    fn capture_index_recovers_legacy_appends_restore_and_failed_cache() {
+        let dir = project();
+        let root = dir.path();
+        let mut req = request(&"a".repeat(70_000));
+        req.event_identity = Some(("tool_use_id".into(), "original".into()));
+        let first = capture(root, req.clone()).unwrap();
+        let original = std::fs::read(&first.segment).unwrap();
+        let second = capture(root, req.clone()).unwrap();
+        assert_eq!(second.status, CaptureStatus::Replay);
+        let index = local_store::root(root).join("local/capture-index");
+        assert!(index.read_dir().unwrap().next().is_some());
+        let mut other = request("legacy");
+        other.event_identity = Some(("tool_use_id".into(), "new".into()));
+        let lineage = crate::roots::lineage_refname(root);
+        plant_segment_line(
+            root,
+            &planted_record("legacy", "new", "legacy", Some(&lineage)),
+        );
+        let replay = capture(root, other.clone()).unwrap();
+        assert_eq!(replay.related.as_deref(), Some("legacy"));
+        assert_eq!(replay.line_no, 4);
+        std::fs::write(&first.segment, &original).unwrap();
+        let fresh = capture(root, other.clone()).unwrap();
+        assert_eq!(fresh.status, CaptureStatus::Captured);
+        assert_eq!(fresh.line_no, 2);
+        std::fs::remove_dir_all(&index).unwrap();
+        std::fs::write(&index, b"unavailable").unwrap();
+        let fallback = capture(root, other).unwrap();
+        assert_eq!(fallback.related, Some(fresh.record.capture_id));
+        assert_eq!(fallback.status, CaptureStatus::Replay);
+        assert_eq!(
+            recover_session_frontier(root, "cursor", "s-1")
+                .unwrap()
+                .unwrap()
+                .records,
+            2
+        );
+        let mut invalid = original;
+        invalid[1] = 0xff;
+        std::fs::write(&first.segment, invalid).unwrap();
+        assert!(capture(root, req).is_err());
+    }
+
+    #[test]
     fn conflicting_version_replay_references_the_retained_version() {
         let dir = project();
-        let mut original = request("body-x");
+        // First append crosses the index threshold. The conflict builds the
+        // index, then replays must find both old and newly indexed versions.
+        let mut original = request(&"body-x".repeat(12_000));
         original.event_identity = Some(("tool_use_id".into(), "tu-v".into()));
         let first = capture(dir.path(), original.clone()).expect("original");
         assert_eq!(first.status, CaptureStatus::Captured);

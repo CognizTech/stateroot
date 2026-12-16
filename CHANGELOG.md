@@ -5,6 +5,13 @@ StateRoot is pre-1.0 and milestones land as minor versions.
 
 ## Unreleased
 
+## v0.2.21 — 2026-12-17
+
+- Capture reuses a local index for large sessions. Each hook keeps the full
+  observation history and replay checks. StateRoot rebuilds the index from
+  the journal after a restore or an older client writes to the session.
+- The editor extension refreshes changed project data in the background.
+
 ## v0.2.20 — 2026-12-15
 
 - OpenCode setup installs native hooks and MCP configuration. OpenCode receives

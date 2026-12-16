@@ -299,6 +299,10 @@ async function verifySelfUpdate(run: Run, binary: string, before: string): Promi
   if (result.includes("auto-update is disabled")) return before;
   const release = result.match(/^release:\s+v?(\d+\.\d+\.\d+)\s+\(production\)/m);
   const after = (await run(["--version"], binary)).trim();
+  if (before.endsWith("-dev.local") && after === before &&
+      result.trim() === "This development build stays installed until you choose a release with --tag.") {
+    return after;
+  }
   if (release) {
     const actual = after.match(/\b(\d+)\.(\d+)\.(\d+)\b/);
     const expected = release[1].split(".").map(Number);

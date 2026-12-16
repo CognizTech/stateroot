@@ -1,6 +1,5 @@
 import * as fs from "fs";
 import * as path from "path";
-import * as vscode from "vscode";
 import {
   parseContinuityAdvisory,
   parseContinuityProjection,
@@ -17,16 +16,6 @@ export function readJson<T = Record<string, unknown>>(file: string): T | undefin
   } catch {
     return undefined;
   }
-}
-
-export function projectRoot(): string | undefined {
-  for (const folder of vscode.workspace.workspaceFolders ?? []) {
-    const dir = folder.uri.fsPath;
-    if (fs.existsSync(path.join(dir, STORE, "manifest.json"))) {
-      return dir;
-    }
-  }
-  return undefined;
 }
 
 export interface PlanMeta {
@@ -118,7 +107,7 @@ export function todoCounts(items: TodoItem[]): { done: number; total: number } {
   return { done, total };
 }
 
-export function listTodoRecords(root: string): TodoRecord[] {
+export function listTodoRecords(root: string, read = readJson): TodoRecord[] {
   const dir = path.join(root, STORE, "todos");
   let harnesses: string[] = [];
   try {
@@ -139,7 +128,7 @@ export function listTodoRecords(root: string): TodoRecord[] {
       continue;
     }
     for (const name of names) {
-      const rec = readJson<TodoRecord>(path.join(harnessDir, name));
+      const rec = read<TodoRecord>(path.join(harnessDir, name));
       if (!rec?.harness || !Array.isArray(rec.items)) {
         continue;
       }
@@ -207,7 +196,7 @@ export function planBoundIndex(records: TodoRecord[]): Map<string, TodoRecord> {
   return map;
 }
 
-export function listPlans(root: string): PlanMeta[] {
+export function listPlans(root: string, read = readJson): PlanMeta[] {
   const dir = path.join(root, STORE, "plans");
   let names: string[] = [];
   try {
@@ -217,7 +206,7 @@ export function listPlans(root: string): PlanMeta[] {
   }
   const plans: PlanMeta[] = [];
   for (const name of names) {
-    const meta = readJson<PlanMeta>(path.join(dir, name));
+    const meta = read<PlanMeta>(path.join(dir, name));
     if (meta?.id) {
       plans.push(meta);
     }
@@ -264,7 +253,7 @@ export function planExcerpt(root: string, id: string, maxLines = 40): string {
   }
 }
 
-export function listDelegations(root: string): DelegationRecord[] {
+export function listDelegations(root: string, read = readJson): DelegationRecord[] {
   const dir = path.join(root, STORE, "delegations");
   let names: string[] = [];
   try {
@@ -274,7 +263,7 @@ export function listDelegations(root: string): DelegationRecord[] {
   }
   const rows: DelegationRecord[] = [];
   for (const name of names) {
-    const rec = readJson<DelegationRecord>(path.join(dir, name));
+    const rec = read<DelegationRecord>(path.join(dir, name));
     if (rec?.id) {
       rows.push({ ...rec, file: name });
     }
@@ -283,7 +272,7 @@ export function listDelegations(root: string): DelegationRecord[] {
   return rows;
 }
 
-export function listRoots(root: string): RootManifest[] {
+export function listRoots(root: string, read = readJson): RootManifest[] {
   const dir = path.join(root, STORE, "roots");
   let names: string[] = [];
   try {
@@ -293,7 +282,7 @@ export function listRoots(root: string): RootManifest[] {
   }
   const rows: RootManifest[] = [];
   for (const name of names) {
-    const rec = readJson<RootManifest>(path.join(dir, name));
+    const rec = read<RootManifest>(path.join(dir, name));
     if (rec?.id) {
       rows.push(rec);
     }
@@ -324,26 +313,43 @@ export function readContinuityAdvisory(root: string): ContinuityAdvisory | undef
   );
 }
 
-export function readLatestActivity(root: string, roots?: RootManifest[]): LatestActivity | undefined {
-  let best: LatestActivity | undefined;
+// Only the most recent timestamped record participates in the freshness
+// comparison. Read backwards through arbitrary-size records, including UTF-8
+// split across chunks, without loading the lifetime journal on each checkpoint.
+function latestCheckpoint(file: string): LatestActivity | undefined {
+  let fd: number | undefined;
   try {
-    const lines = fs
-      .readFileSync(path.join(root, STORE, "memories", "episodic.jsonl"), "utf8")
-      .split(/\r?\n/);
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-      const line = lines[index].trim();
-      if (!line) {
-        continue;
-      }
-      const record = JSON.parse(line) as LatestActivity;
-      if (typeof record.ts === "string" && record.ts) {
-        best = { ts: record.ts, harness: record.harness, kind: "checkpoint" };
-        break;
+    fd = fs.openSync(file, "r");
+    let end = fs.fstatSync(fd).size;
+    const parts: Buffer[] = [];
+    while (end > 0) {
+      const bytes = Buffer.allocUnsafe(Math.min(8192, end));
+      end -= bytes.length;
+      if (fs.readSync(fd, bytes, 0, bytes.length, end) !== bytes.length) return;
+      let right = bytes.length;
+      for (let i = right - 1; i >= -1; i--) {
+        if (i >= 0 && bytes[i] !== 10) continue;
+        parts.push(bytes.subarray(i + 1, right));
+        if (i === -1 && end) break;
+        right = i;
+        const line = Buffer.concat(parts.reverse()).toString("utf8").trim();
+        parts.length = 0;
+        if (!line) continue;
+        const record = JSON.parse(line) as LatestActivity;
+        if (typeof record.ts === "string" && record.ts) {
+          return { ts: record.ts, harness: record.harness, kind: "checkpoint" };
+        }
       }
     }
   } catch {
-    // A missing or partially-written local journal means no checkpoint signal.
+    // Missing or partially-written journal: fall back to root freshness.
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
+}
+
+export function readLatestActivity(root: string, roots?: RootManifest[]): LatestActivity | undefined {
+  let best = latestCheckpoint(path.join(root, STORE, "memories", "episodic.jsonl"));
   const latestRoot = (roots ?? listRoots(root))[0];
   if (latestRoot?.created_at) {
     const candidate: LatestActivity = {
@@ -610,22 +616,21 @@ export function listWikiPages(root: string): WikiPage[] {
 }
 
 function walkWiki(dir: string, prefix: string, rows: WikiPage[]): void {
-  let names: string[] = [];
+  let entries: fs.Dirent[];
   try {
-    names = fs.readdirSync(dir);
+    entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch {
     return;
   }
-  for (const name of names) {
+  for (const entry of entries) {
+    const name = entry.name;
     const full = path.join(dir, name);
-    let stat: fs.Stats;
-    try {
-      stat = fs.statSync(full);
-    } catch {
-      continue;
+    let directory = entry.isDirectory();
+    if (entry.isSymbolicLink()) {
+      try { directory = fs.statSync(full).isDirectory(); } catch { continue; }
     }
     const rel = prefix ? `${prefix}/${name}` : name;
-    if (stat.isDirectory()) {
+    if (directory) {
       walkWiki(full, rel, rows);
       continue;
     }

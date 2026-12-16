@@ -339,7 +339,8 @@ test("sidebar badge mirrors the deduped attention count and clears at zero", () 
   const provider = new SidebarProvider({ fsPath: "/ext" }, () => {});
   const posted = [];
   const view = {
-    badge: undefined,
+    badge: undefined, visible: false,
+    onDidChangeVisibility: () => {}, onDidDispose: () => {},
     webview: {
       options: undefined,
       html: "",
@@ -351,6 +352,8 @@ test("sidebar badge mirrors the deduped attention count and clears at zero", () 
 
   const three = controlState();
   provider.post(three);
+  assert.equal(posted.length, 0, "hidden panels update badges without sending the project");
+  view.visible = true;
   assert.deepEqual(view.badge, { value: 3, tooltip: "3 items need attention" });
 
   provider.post({ ...three, inbox: three.inbox.slice(0, 1) });
@@ -361,4 +364,5 @@ test("sidebar badge mirrors the deduped attention count and clears at zero", () 
 
   provider.post({ initialized: false });
   assert.equal(view.badge, undefined, "no project means no badge");
+  assert.equal(posted.length, 3);
 });

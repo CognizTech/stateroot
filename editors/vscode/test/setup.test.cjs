@@ -558,3 +558,17 @@ test('malformed typed doctor output is not proof of health (C2)', async () => {
   assert.deepEqual(f.calls.filter((c) => c.startsWith('install')), ['install --json'],
     'malformed readiness falls through to the single repair pass');
 });
+
+test('a pinned development CLI keeps its integrations across editor updates', async () => {
+  const f = fixture();
+  const run = f.options.run;
+  f.options.run = async (args, binary) => {
+    if (args[0] === '--version') return 'stateroot 0.2.19-dev.local';
+    if (args[0] === 'self-update') return 'This development build stays installed until you choose a release with --tag.';
+    return run(args, binary);
+  };
+  await ensureSetup(f.options);
+  assert.equal(f.reports.at(-1).phase, 'ready');
+  assert.equal(f.store[SETUP_KEY].version, 'stateroot 0.2.19-dev.local');
+  assert.ok(f.calls.includes('install --json'));
+});

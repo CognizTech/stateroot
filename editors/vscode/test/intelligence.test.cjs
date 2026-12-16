@@ -133,7 +133,7 @@ test("historical real CLI graph preserves original assignment and prerequisites"
 
 test("structured inventory readers agree with a real CLI", { skip: !process.env.STATEROOT_CLI_TEST_BINARY }, () => {
   const binary = process.env.STATEROOT_CLI_TEST_BINARY;
-  const cwd = path.resolve(__dirname, "../../..");
+  const cwd = process.env.STATEROOT_I7_FIXTURE || path.resolve(__dirname, "../../..");
   const testHome = fs.mkdtempSync(path.join(os.tmpdir(), "stateroot-intelligence-"));
   const env = { ...process.env, STATEROOT_TEST_HOME: testHome, STATEROOT_NO_AUTO_UPDATE: "1" };
   const calls = {
@@ -179,8 +179,10 @@ test("structured inventory readers agree with a real CLI", { skip: !process.env.
     assert.equal(sync.status, 0, `rules sync: ${sync.stderr}`);
     const listed = spawnSync(binary, ["rules", "list", "--json"], { cwd: project, env, encoding: "utf8", timeout: 90000 });
     assert.equal(listed.status, 0, `rules list: ${listed.stderr}`);
-    const sameSlug = parseInventory("rules", listed.stdout).rules.filter(row => row.slug === "codex-agents");
-    assert.deepEqual(sameSlug.map(row => row.scope), ["user", "project"], "equal slugs retain distinct scope and provenance");
+    const rules = parseInventory("rules", listed.stdout).rules.filter(row => row.origin === "codex");
+    assert.deepEqual(rules.map(row => [row.scope, row.slug, path.basename(row.path)]), [
+      ["user", "codex-agents", "AGENTS.md"], ["project", "codex-agents-project", "AGENTS.md"],
+    ], "same-named inputs retain both scopes and the CLI-qualified slug");
 
     const cursorSkills = path.join(testHome, ".cursor", "skills", "portable-example");
     fs.mkdirSync(cursorSkills, { recursive: true });

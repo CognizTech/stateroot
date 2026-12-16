@@ -8,6 +8,8 @@ const zlib = require("node:zlib");
 
 const REQUIRED = [
   "extension/out/extension.js",
+  "extension/out/storeWorker.js",
+  "extension/out/storeReader.js",
   "extension/assets/install.sh",
   "extension/assets/install.ps1",
   "extension/package.json",

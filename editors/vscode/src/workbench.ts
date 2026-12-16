@@ -27,6 +27,9 @@ export class WorkbenchPanel {
     );
     panel.webview.onDidReceiveMessage((msg) => this.onMessage(msg));
     panel.webview.html = workbenchHtml(nonce());
+    panel.onDidChangeViewState(() => {
+      if (panel.visible) this.onMessage({ type: "visible" });
+    });
     panel.onDidDispose(() => {
       this.panel = undefined;
     });
@@ -38,10 +41,10 @@ export class WorkbenchPanel {
   }
 
   post(state: Snapshot | { initialized: false }): void {
-    this.panel?.webview.postMessage(state);
+    if (this.panel?.visible) void this.panel.webview.postMessage(state);
   }
 
   get visible(): boolean {
-    return !!this.panel;
+    return !!this.panel?.visible;
   }
 }

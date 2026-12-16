@@ -14,6 +14,10 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 
   resolveWebviewView(webviewView: vscode.WebviewView): void {
     this.view = webviewView;
+    webviewView.onDidChangeVisibility(() => {
+      if (webviewView.visible) this.onMessage({ type: "visible" });
+    });
+    webviewView.onDidDispose(() => { if (this.view === webviewView) this.view = undefined; });
     webviewView.webview.options = { enableScripts: true, localResourceRoots: [this.extensionUri] };
     webviewView.webview.html = glanceHtml(nonce());
     webviewView.webview.onDidReceiveMessage((msg) => this.onMessage(msg));
@@ -26,6 +30,6 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         ? { value: needs, tooltip: `${needs} ${needs === 1 ? "item needs" : "items need"} attention` }
         : undefined;
     }
-    this.view?.webview.postMessage(state);
+    if (this.view?.visible) void this.view.webview.postMessage(state);
   }
 }

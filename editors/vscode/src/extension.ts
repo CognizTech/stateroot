@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { isDeepStrictEqual } from "util";
 import * as path from "path";
 import * as fs from "fs";
 import { spawnSync } from "child_process";
@@ -33,7 +34,6 @@ import {
   memoryFilePath,
   memoryNeedle,
   planBodyPath,
-  projectRoot,
   shortHash,
   STORE,
   wikiPagePath,
@@ -43,7 +43,9 @@ import { snapshot, type Snapshot } from "./snapshot";
 import { readParallelWork, type LineageProjection } from "./parallelWork";
 import { isStaleIntegrationCli, parseMergeAttempt, type MergeAttempt } from "./mergeAttempt";
 import { WorkbenchPanel } from "./workbench";
-import { singleFlight } from "./refresh";
+import { singleFlight, StoreRefresh } from "./refresh";
+import { projectRoot } from "./project";
+import { selectedPlan, storeChange, type StoreState } from "./storeReader";
 import { terminalPathUpdater } from "./terminalPath";
 import { MARKER_KEY, previousVersion } from "./installPing";
 import {
@@ -99,7 +101,24 @@ export function activate(context: vscode.ExtensionContext) {
   let planGraphRoot: string | undefined;
   const selectedForks = new Set<string>();
   let poll: NodeJS.Timeout | undefined;
-  let storePoll: NodeJS.Timeout | undefined;
+  let store: StoreState | undefined;
+  const reader = new StoreRefresh((root, patch) => {
+    if (projectRoot() !== root) return;
+    if (patch.root) store = patch as StoreState;
+    else if (store?.root === root) Object.assign(store, patch);
+    else return;
+    push();
+    if (!patch.root && (patch.roots || patch.storeDelegations)) void refreshLive();
+  }, error => output.appendLine("Store refresh: " + error.message));
+  const reconcile = (changes?: string[]) => {
+    const root = projectRoot();
+    if (root) reader.request(root, selectedPlanId, changes);
+    else {
+      reader.reset();
+      store = undefined;
+      push();
+    }
+  };
   let cliAvailable = true;
   let setup: SetupState = { phase: "checking", detail: "Checking StateRoot setup…" };
   let setupPending: Promise<void> | undefined;
@@ -116,7 +135,8 @@ export function activate(context: vscode.ExtensionContext) {
 
   const currentSnapshot = (): Snapshot | { initialized: false } => {
     const root = projectRoot();
-    const attempt = root ? context.globalState.get<MergeAttempt>(attemptKey(root)) : undefined;
+    if (!root || store?.root !== root) return { initialized: false };
+    const attempt = context.globalState.get<MergeAttempt>(attemptKey(root));
     return snapshot({
       selectedPlanId,
       harnesses: delegationTargets?.root === root ? delegationTargets?.report.available : undefined,
@@ -139,7 +159,7 @@ export function activate(context: vscode.ExtensionContext) {
       thisHarness: THIS_HARNESS,
       selectedLearningId,
       selectedMemoryIndex,
-    });
+    }, store);
   };
 
   const push = () => {
@@ -148,7 +168,20 @@ export function activate(context: vscode.ExtensionContext) {
       cliAvailable = probed;
     }
     if (cliAvailable) updateTerminalPath(cliPath());
+    const root = projectRoot();
+    if (root && store?.root !== root) {
+      reader.request(root, selectedPlanId, []);
+      if (setup.phase === "ready") {
+        status.text = "$(sync~spin) StateRoot";
+        status.tooltip = "Reading project state…";
+        status.show();
+        return;
+      }
+    } else if (root && store && selectedPlan(store.plans, selectedPlanId) !== store.selected) {
+      reader.request(root, selectedPlanId, []);
+    }
     const state = currentSnapshot();
+    syncPoll(state);
     sidebar.post({ ...state, setup });
     workbench.post(state);
     updateStatus(state);
@@ -182,7 +215,6 @@ export function activate(context: vscode.ExtensionContext) {
     status.tooltip = "StateRoot — open workbench";
     status.command = "stateroot.openWorkbench";
     status.show();
-    syncPoll(state);
   };
 
   const syncPoll = (state: Snapshot | { initialized: false }) => {
@@ -212,6 +244,10 @@ export function activate(context: vscode.ExtensionContext) {
       readParallelWork(root, output, offset),
     ]);
     if (projectRoot() !== root || request !== lineageRequest) return;
+    const report = text === undefined ? undefined : parseDelegateList(text);
+    if (liveRoot === root && lineageUnavailable === !currentLineage && !lineageLoadError &&
+        (!report || isDeepStrictEqual(liveDelegations, report)) &&
+        (!currentLineage || isDeepStrictEqual(lineage, currentLineage))) return;
     if (liveRoot !== root) {
       liveDelegations = undefined;
       lineage = undefined;
@@ -220,7 +256,7 @@ export function activate(context: vscode.ExtensionContext) {
     }
     liveRoot = root;
     lineageUnavailable = !currentLineage;
-    if (text !== undefined) liveDelegations = parseDelegateList(text);
+    if (report) liveDelegations = report;
     if (currentLineage) {
       if (offset && lineage?.pagination && currentLineage.pagination?.history !== lineage.pagination.history) {
         const latest = await readParallelWork(root, output);
@@ -326,6 +362,7 @@ export function activate(context: vscode.ExtensionContext) {
       return;
     }
     await fn(root);
+    reconcile();
   };
 
   const inspectPeers = singleFlight(() => withProject(async (root) => {
@@ -406,7 +443,8 @@ export function activate(context: vscode.ExtensionContext) {
       void loadLineagePage(Number(msg.offset));
       return;
     }
-    if (type === "ready") {
+    if (type === "ready" || type === "visible") {
+      reconcile();
       push();
       return;
     }
@@ -1153,6 +1191,7 @@ export function activate(context: vscode.ExtensionContext) {
       push();
     }),
     vscode.commands.registerCommand("stateroot.refresh", () => {
+      reconcile(["*", "manual"]);
       void refreshLive();
       if (selectedTab === "intelligence") void refreshIntelligence();
       if (["plans", "work", "crew"].includes(selectedTab)) void refreshPlanGraph();
@@ -1246,31 +1285,42 @@ export function activate(context: vscode.ExtensionContext) {
 
   const watcher = vscode.workspace.createFileSystemWatcher(`**/${STORE}/**`);
   let timer: NodeJS.Timeout | undefined;
-  const debounced = () => {
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      void refreshLive();
-    }, 400);
+  const changed = new Set<string>();
+  const debounced = (uri: vscode.Uri) => {
+    for (const folder of vscode.workspace.workspaceFolders ?? []) {
+      const change = storeChange(folder.uri.fsPath, uri.fsPath);
+      if (!change) continue;
+      changed.add(change);
+      if (timer) return;
+      // A busy agent must not keep postponing the trailing refresh.
+      timer = setTimeout(() => {
+        timer = undefined;
+        const batch = [...changed];
+        changed.clear();
+        reconcile(batch);
+        if (batch.some(p => /^(forks|manifest\.json|\*)(\/|$)/.test(p))) void refreshLive();
+      }, 400);
+      return;
+    }
   };
   watcher.onDidCreate(debounced);
   watcher.onDidChange(debounced);
   watcher.onDidDelete(debounced);
-  context.subscriptions.push(watcher, status, output, {
-    dispose: () => {
-      if (poll) {
-        clearInterval(poll);
-      }
-      if (storePoll) {
-        clearInterval(storePoll);
-      }
-    },
-  });
-
-  // Workspace watchers can miss writes under hidden/ignored directories,
-  // especially when Windows and WSL are on opposite sides of the workspace.
-  // Keep the read-only StateRoot view eventually consistent without invoking
-  // the CLI or requiring a manual refresh.
-  storePoll = setInterval(push, 3000);
+  // Watch events can be dropped on remote, ignored and Windows-mounted files.
+  // Reconcile metadata off-thread even for a hidden view (status and badges).
+  const fallback = setInterval(() => {
+    if (store || projectRoot()) reconcile();
+  }, 60_000);
+  context.subscriptions.push(watcher, reader, status, output,
+    vscode.workspace.onDidChangeWorkspaceFolders(() => { reconcile(); void refreshLive(); }),
+    vscode.window.onDidChangeWindowState(state => { if (state.focused) reconcile(); }),
+    { dispose: () => {
+      if (poll) clearInterval(poll);
+      clearInterval(fallback);
+      clearTimeout(timer);
+    } },
+  );
+  reconcile();
   const FIRST_COHORT_KEY = "stateroot.firstProfileClass";
   /** The cohort assigned at first sight persists across every retry — a
    * failed recovery must never rewrite it (e.g. unknown_first_seen must not

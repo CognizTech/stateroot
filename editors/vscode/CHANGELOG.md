@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.33
+
+- Refresh changed records in the background, keep hidden views quiet and recover from missed file events. The status bar, attention count and active delegations stay live.
+- Recognize a pinned local CLI during extension setup.
+
 ## 0.2.32
 
 - Recheck a merge attempt from Workbench after an agent stages or reconciles it. If the CLI cannot read the current status, the saved attempt stays visible and Workbench hides its merge commands.
