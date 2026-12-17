@@ -135,6 +135,82 @@ fn write_frames(path: &Path, manifest: &format::BundleManifest, frames: &[(u8, S
 }
 
 #[test]
+fn append_encoding_reuses_exact_prefixes_and_preserves_legacy_exchange() {
+    let temp = tempfile::tempdir().unwrap();
+    let donor = temp.path().join("donor");
+    std::fs::create_dir(&donor).unwrap();
+    local_store::init_skeleton(&donor, "append-fixture", "donor", "local").unwrap();
+    let log = ".stateroot/spool/segments/codex__native.jsonl";
+    let mut body = b"{\"observed\":\"retained\",\"data\":\"".to_vec();
+    body.extend(std::iter::repeat_n(b'x', 80 * 1024));
+    body.extend_from_slice(b"\"}\r\n");
+    let original = body.clone();
+    write(&donor, log, &body);
+    write(&donor, "input.txt", b"original");
+    let (first, _) = roots::create_root(&donor, "test", "original", None).unwrap();
+    let repo = Repository::open(&donor).unwrap();
+    let blob_at = |root: &str| {
+        repo.find_commit(git2::Oid::from_str(root).unwrap())
+            .unwrap()
+            .tree()
+            .unwrap()
+            .get_path(Path::new(log))
+            .unwrap()
+            .id()
+    };
+    let mut base = blob_at(&first.id);
+    let mut latest = first.id.clone();
+    let mut incremental = 0;
+    for index in 0..6 {
+        let next = format!("{{\"observed\":{index}}}\n");
+        body.extend_from_slice(next.as_bytes());
+        write(&donor, log, &body);
+        write(&donor, "input.txt", next.as_bytes());
+        let (root, _) = roots::create_root(&donor, "test", "append", None).unwrap();
+        latest = root.id;
+        let tip = blob_at(&latest);
+        let mut suffix = Vec::new();
+        let append = write_blob_append(&repo, base, tip, &mut suffix)
+            .unwrap()
+            .unwrap();
+        assert_eq!(append.base_oid, base.to_string());
+        assert_eq!(append.oid, tip.to_string());
+        assert_eq!(append.bytes - append.base_bytes, next.len() as u64);
+        assert_eq!(suffix, next.as_bytes());
+        incremental += suffix.len();
+        let mut reconstructed = repo.find_blob(base).unwrap().content().to_vec();
+        reconstructed.extend(suffix);
+        assert_eq!(
+            git2::Oid::hash_object(git2::ObjectType::Blob, &reconstructed).unwrap(),
+            tip
+        );
+        assert_eq!(reconstructed, body);
+        base = tip;
+    }
+    assert_eq!(incremental, body.len() - original.len());
+
+    // An edit to an earlier byte (including a repaired or interrupted tail)
+    // must use a full object. Even a late mismatch writes no suffix bytes.
+    let mut rewritten = body.clone();
+    *rewritten.last_mut().unwrap() = b' ';
+    rewritten.push(b'\n');
+    let mut suffix = Vec::new();
+    assert!(
+        write_blob_append(&repo, base, repo.blob(&rewritten).unwrap(), &mut suffix)
+            .unwrap()
+            .is_none()
+    );
+    assert!(suffix.is_empty());
+
+    for (root, expected) in [(&first.id, &original), (&latest, &body)] {
+        let bundle = export(&donor, root);
+        let target = temp.path().join(root);
+        assert_eq!(materialize(&target, &bundle).unwrap().root_oid, *root);
+        assert_eq!(std::fs::read(target.join(log)).unwrap(), *expected);
+    }
+}
+
+#[test]
 fn independent_roundtrip_preserves_evidence_bytes_and_ancestry() {
     let (_temp, _home, donor, p0, root_a, _plan, observation) = fixture();
     let bundle = export(&donor, &root_a);

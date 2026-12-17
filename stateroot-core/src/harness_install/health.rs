@@ -774,7 +774,7 @@ fn instructions_component(home: &Path, quirk: &HarnessQuirk) -> ComponentHealth 
     }
 }
 
-fn mcp_component(home: &Path, quirk: &HarnessQuirk) -> ComponentHealth {
+pub fn mcp_component(home: &Path, quirk: &HarnessQuirk) -> ComponentHealth {
     let Some(target) = quirk.mcp else {
         return ComponentHealth::not_applicable();
     };

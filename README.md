@@ -178,7 +178,21 @@ Installs to `~/.local/bin`. Intel Macs can [build from source](https://stateroot
 
 ### Install from the Gitee mirror
 
-Open [Gitee Releases](https://gitee.com/cogniz-tech/stateroot/releases) and choose the latest stable release. Download and extract the StateRoot ZIP for your platform.
+For Linux, WSL, and Apple Silicon Macs, run this command with `unzip` available.
+
+```bash
+curl -fsSL https://gitee.com/cogniz-tech/stateroot/raw/main/install.sh | sh -s -- --gitee
+```
+
+On Windows x64, run this in PowerShell.
+
+```powershell
+& ([scriptblock]::Create((irm https://gitee.com/cogniz-tech/stateroot/raw/main/install.ps1))) -Gitee
+```
+
+These commands install the latest stable CLI from Gitee and verify its SHA-256 checksum. Open a new terminal to pick up PATH changes, then follow the Quickstart to configure your agents.
+
+For manual installation, open [Gitee Releases](https://gitee.com/cogniz-tech/stateroot/releases), choose the latest stable release, and extract the ZIP for your platform.
 
 | Platform | ZIP filename ends in | File inside |
 | --- | --- | --- |
@@ -196,7 +210,7 @@ install -m 755 ./stateroot-linux-x64 "$HOME/.local/bin/stateroot"
 
 On Linux and macOS, use the binary filename from the table and add `~/.local/bin` to your `PATH`. Each ZIP includes `checksums.txt`. On Linux, verify the extracted file with `sha256sum -c checksums.txt`. On macOS, use `shasum -a 256 -c checksums.txt`.
 
-The mirror also provides a `-vscode.zip` archive. Extract its VSIX and choose **Extensions → Install from VSIX…** in VS Code or Cursor. To update via Gitee, repeat the CLI installation with the newer release archive.
+The mirror also provides a `-vscode.zip` archive. Extract its VSIX and choose **Extensions → Install from VSIX…** in VS Code or Cursor. To update via Gitee, rerun the install command or install the newer archive.
 
 ```bash
 stateroot --version

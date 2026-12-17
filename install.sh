@@ -3,6 +3,8 @@
 #
 #   curl -fsSL https://github.com/CognizTech/stateroot/releases/latest/download/install.sh | sh
 #
+#   curl -fsSL https://gitee.com/cogniz-tech/stateroot/raw/main/install.sh | sh -s -- --gitee
+#
 # Downloads the platform binary + checksums.txt from the latest release,
 # verifies sha256 (fail closed), installs to ~/.local/bin.
 #
@@ -96,9 +98,9 @@ fetch() {
             ;;
         *)
             if command -v curl >/dev/null 2>&1; then
-                fetch_with_curl "$1" "$2" || fail "download failed: $1 (check connectivity to GitHub and retry)"
+                fetch_with_curl "$1" "$2" || fail "download failed: $1 (check connectivity and retry)"
             elif command -v wget >/dev/null 2>&1; then
-                wget -q --timeout=60 --tries=3 "$1" -O "$2" || fail "download failed: $1 (check connectivity to GitHub and retry)"
+                wget -q --timeout=60 --tries=3 "$1" -O "$2" || fail "download failed: $1 (check connectivity and retry)"
             else
                 fail "need curl or wget"
             fi
@@ -106,9 +108,27 @@ fetch() {
     esac
 }
 
-log "fetching $ASSET (+ checksums.txt) from $BASE"
-fetch "$BASE/$ASSET" "$WORK/$ASSET"
-fetch "$BASE/checksums.txt" "$WORK/checksums.txt"
+if [ "${1:-}" = "--gitee" ] && [ -z "${STATEROOT_INSTALL_BASE:-}" ]; then
+    command -v unzip >/dev/null 2>&1 || fail "need unzip to install from Gitee"
+    GITEE_REPO="cogniz-tech/stateroot"
+    fetch "https://gitee.com/api/v5/repos/$GITEE_REPO/releases/latest" "$WORK/release.json"
+    TAG="$(tr -d '\r\n' < "$WORK/release.json" |
+        sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p')"
+    [ -n "$TAG" ] || fail "Gitee did not return a stable release tag"
+    log "fetching $ASSET (+ checksums.txt) from Gitee $TAG"
+    fetch "https://gitee.com/$GITEE_REPO/releases/download/$TAG/stateroot-$TAG-$TARGET.zip" "$WORK/release.zip"
+    for NAME in "$ASSET" checksums.txt; do
+        unzip -p "$WORK/release.zip" "$NAME" > "$WORK/$NAME" ||
+            fail "Gitee archive is missing $NAME or could not be read"
+    done
+    # Install the CLI directly from the mirror. Editor reconciliation during
+    # global integration can contact GitHub, so leave that step to setup.
+    STATEROOT_SKIP_INTEGRATION=1
+else
+    log "fetching $ASSET (+ checksums.txt) from $BASE"
+    fetch "$BASE/$ASSET" "$WORK/$ASSET"
+    fetch "$BASE/checksums.txt" "$WORK/checksums.txt"
+fi
 
 # --- verify (fail closed) --------------------------------------------------
 EXPECTED="$(grep " $ASSET\$" "$WORK/checksums.txt" | awk '{print $1}')"

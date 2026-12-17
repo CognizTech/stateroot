@@ -4,6 +4,40 @@
 
 After upgrading the CLI, run `stateroot install` (machine hooks/plugins) **and** `stateroot skill install` (project stubs) so identity injection stays current.
 
+## Portable plugins
+
+The repository's `agent-plugin/` is a setup skill. For an initialized project,
+build a local package from the exact checkout being used. Supply a new output
+directory outside any project. The parent directory must exist.
+
+```sh
+stateroot plugin build --harness copilot --out "$HOME/stateroot-copilot-demo"
+stateroot plugin build --harness codex --format 1.0 --out "$HOME/stateroot-codex-demo"
+```
+
+Load it only in that workspace. The MCP server is pinned to the chosen
+checkout even if the client runs it from a different folder. Avoid globally
+enabling a project-bound package. Use `--no-mcp` when the host already has a
+server registered outside the detected native config. Ensure the host can
+resolve the intended StateRoot CLI on PATH. Never distribute the generated
+package. It includes local paths. Rebuild in a fresh directory and switch the
+client registration after moving a checkout or changing its native setup.
+Disabling or removing this package leaves the CLI, native hooks, and project
+history intact.
+
+1.1 clients can use `copilot`, `codex`, `cursor`, `antigravity` or `kiro` as the
+harness. Check the actual host version. Older clients such as Codex CLI 0.178
+use `--format 1.0` for skill and MCP discovery alongside native hooks. The
+generated event list excludes events owned by native StateRoot hooks. Keep
+native integration for compaction, interruption recovery, idle wake, and
+session archives. Kiro has a portable route only.
+
+Portable session IDs identify the root conversation. A tool can belong to
+a subagent. A prompt can come from a programmatic caller. Do not infer human
+authorization from a prompt hook or count a returned tool result as success.
+Inspect pending peer messages via the addressed inbox. Stop can request one
+follow-up at a normal response boundary. It cannot start an idle conversation.
+
 ## Identity delivery
 
 Claude Code and Codex have different hook output limits. A fitting digest

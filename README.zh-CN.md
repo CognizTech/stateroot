@@ -178,7 +178,21 @@ curl -sSfL https://github.com/CognizTech/stateroot/releases/latest/download/inst
 
 ### 从 Gitee 镜像安装
 
-打开 [Gitee 发布页](https://gitee.com/cogniz-tech/stateroot/releases)，选择最新稳定版，下载对应平台的 StateRoot ZIP 压缩包并解压。
+Linux、WSL 和 Apple Silicon Mac 用户请在安装了 `unzip` 的终端中运行以下命令。
+
+```bash
+curl -fsSL https://gitee.com/cogniz-tech/stateroot/raw/main/install.sh | sh -s -- --gitee
+```
+
+Windows x64 用户请在 PowerShell 中运行以下命令。
+
+```powershell
+& ([scriptblock]::Create((irm https://gitee.com/cogniz-tech/stateroot/raw/main/install.ps1))) -Gitee
+```
+
+上述命令从 Gitee 安装最新稳定版 CLI，并验证 SHA-256 校验值。打开新终端以加载 PATH 更新，然后按快速入门配置智能体。
+
+如需手动安装，请打开 [Gitee 发布页](https://gitee.com/cogniz-tech/stateroot/releases)，选择最新稳定版，下载并解压对应平台的 ZIP 压缩包。
 
 | 平台 | ZIP 文件名后缀 | 解压后的文件 |
 | --- | --- | --- |
@@ -196,7 +210,7 @@ install -m 755 ./stateroot-linux-x64 "$HOME/.local/bin/stateroot"
 
 Linux 和 macOS 用户请使用表中对应的二进制文件名，并将 `~/.local/bin` 加入 `PATH`。每个 ZIP 均包含 `checksums.txt`。在 Linux 上运行 `sha256sum -c checksums.txt` 校验解压后的文件，在 macOS 上运行 `shasum -a 256 -c checksums.txt`。
 
-镜像还提供 `-vscode.zip` 压缩包。解压后，在 VS Code 或 Cursor 的扩展面板中选择**从 VSIX 安装…**。通过 Gitee 更新 CLI 时，下载新版压缩包后按上述步骤安装即可。
+镜像还提供 `-vscode.zip` 压缩包。解压后，在 VS Code 或 Cursor 的扩展面板中选择**从 VSIX 安装…**。通过 Gitee 更新 CLI 时，可以重新运行安装命令，也可以手动安装新版压缩包。
 
 ```bash
 stateroot --version

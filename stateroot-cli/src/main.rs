@@ -75,6 +75,11 @@ async fn main() -> anyhow::Result<()> {
             return commands::delegate::targets(json);
         }
     }
+    // Plugin processes start inside the package, not in the user's project.
+    // Resolve the bound checkout before any active-harness or update effects.
+    if let Command::Plugin(action) = &cli.command {
+        return commands::plugin::run(action, cli.project.as_deref()).await;
+    }
     if let Some(project) = &cli.project {
         std::env::set_current_dir(project)
             .map_err(|err| anyhow::anyhow!("cannot select project {}: {err}", project.display()))?;
@@ -146,7 +151,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     match cli.command {
-        Command::Dot(_) => unreachable!("dot dispatched before host context"),
+        Command::Plugin(_) | Command::Dot(_) => unreachable!("dot dispatched before host context"),
         Command::Init(args) => commands::init::run(&ctx, args).await?,
         Command::Remove(args) => {
             commands::remove::run(&ctx, args.yes, args.dry_run, args.full).await?

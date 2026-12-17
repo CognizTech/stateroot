@@ -746,6 +746,7 @@ fn resume_identity_only(
     match quirk.injection {
         Injection::None => Ok(0),
         Injection::StdoutJson
+        | Injection::PortableJson
         | Injection::CursorJson
         | Injection::ContextJson
         | Injection::AntigravityJson
@@ -759,6 +760,9 @@ fn resume_identity_only(
 }
 
 fn identity_event_prints(quirk: &registry::HarnessQuirk, canonical: &str) -> bool {
+    if quirk.injection == Injection::PortableJson {
+        return matches!(canonical, "session_start" | "user_prompt_submit");
+    }
     let policy = quirk.delivery();
     match canonical {
         "session_start" => policy.session_start_prints,
@@ -996,6 +1000,9 @@ fn hook_now() -> chrono::DateTime<chrono::Utc> {
 }
 
 fn identity_event_marks(quirk: &registry::HarnessQuirk, canonical: &str) -> bool {
+    if quirk.injection == Injection::PortableJson {
+        return matches!(canonical, "session_start" | "user_prompt_submit");
+    }
     let policy = quirk.delivery();
     match canonical {
         "session_start" => policy.session_start_marks,
@@ -1006,6 +1013,11 @@ fn identity_event_marks(quirk: &registry::HarnessQuirk, canonical: &str) -> bool
 }
 
 fn peer_event_delivers(quirk: &registry::HarnessQuirk, event: &str) -> bool {
+    // Prompts and tool calls can be addressed to a subagent sharing the
+    // root ID. Only SessionStart is a guaranteed root context here.
+    if quirk.injection == Injection::PortableJson {
+        return event == "session_start";
+    }
     quirk.delivery().tier == registry::DeliveryTier::Automatic
         && (identity_event_marks(quirk, event)
             || (matches!(quirk.id, "claude-code" | "codex") && event == "post_tool_use"))
@@ -1617,7 +1629,7 @@ fn print_hook_injection(quirk: &registry::HarnessQuirk, canonical: &str, digest:
             });
             println!("{envelope}");
         }
-        Injection::CursorJson => {
+        Injection::CursorJson | Injection::PortableJson => {
             let envelope = json!({ "additional_context": digest });
             println!("{envelope}");
         }
@@ -1664,7 +1676,7 @@ fn reconcile_boundary(ctx: &Ctx, project_dir: &Path) {
     }
 }
 
-async fn resume_output(
+pub(super) async fn resume_output(
     ctx: &Ctx,
     quirk: &registry::HarnessQuirk,
     canonical: &str,
@@ -1842,12 +1854,28 @@ fn session_start_maintenance(ctx: &Ctx, project_dir: &Path) {
 // capture
 // ---------------------------------------------------------------------
 
+#[cfg(test)]
 fn capture_file_local_only(project_dir: &Path, payload: &Value) -> Result<bool, String> {
+    capture_paths_local_only(project_dir, payload, &[])
+}
+
+fn capture_paths_local_only(
+    project_dir: &Path,
+    payload: &Value,
+    profile_paths: &[&str],
+) -> Result<bool, String> {
     let policy = project_dir.join(stateroot_core::sync_engine::ignore::CAPTURE_IGNORE);
     match std::fs::metadata(&policy) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(format!("capture declaration unavailable: {error}")),
         Ok(_) => {}
+    }
+    for path in profile_paths {
+        let file = stateroot_core::path_identity::resolve_existing_file(Path::new(path))
+            .ok_or_else(|| "profile path cannot be verified".to_string())?;
+        if stateroot_core::sync_engine::ignore::capture_file_excluded(project_dir, &file)? {
+            return Ok(true);
+        }
     }
     let input = payload
         .get("tool_input")
@@ -1875,7 +1903,17 @@ fn capture_observation(
     project_dir: &Path,
     payload: &Value,
 ) -> anyhow::Result<u8> {
-    let local_only = match capture_file_local_only(project_dir, payload) {
+    capture_with_paths(quirk, canonical, project_dir, payload, &[])
+}
+
+pub(super) fn capture_with_paths(
+    quirk: &registry::HarnessQuirk,
+    canonical: &str,
+    project_dir: &Path,
+    payload: &Value,
+    paths: &[&str],
+) -> anyhow::Result<u8> {
+    let local_only = match capture_paths_local_only(project_dir, payload, paths) {
         Ok(value) => value,
         Err(_) => {
             hook_note(
@@ -2121,7 +2159,7 @@ fn infer_kind_hint(canonical: &str, text: &str) -> Option<&'static str> {
 // checkpoint
 // ---------------------------------------------------------------------
 
-async fn checkpoint_from_spool(
+pub(super) async fn checkpoint_from_spool(
     ctx: &Ctx,
     quirk: &registry::HarnessQuirk,
     canonical: &str,

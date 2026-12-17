@@ -1372,6 +1372,19 @@
       }
     },
     {
+      "id": "kiro",
+      "display": "Kiro",
+      "aliases": ["kiro"],
+      "framing": "Checkout-bound Agent Plugins integration. No native session or delegation adapter.",
+      "tier": "C",
+      "detect": [],
+      "detect_cmds": [],
+      "builtin_policy": "none",
+      "delegation": {"mode": "handoff_only", "command": null, "pty": false, "print_mode": false, "handoff_only": true},
+      "reload": "reload plugin",
+      "capabilities": ["skills", "mcp", "portable_hooks"]
+    },
+    {
       "id": "dot",
       "display": "ChatGPT Dot",
       "aliases": [

@@ -1,3 +1,4 @@
+mod blob_append;
 mod closure;
 mod destination;
 mod existing_checkout;
@@ -10,6 +11,7 @@ use std::path::Path;
 
 pub const BUNDLE_MAGIC: &[u8; 8] = format::BUNDLE_MAGIC;
 pub const BUNDLE_SCHEMA: &str = format::BUNDLE_SCHEMA;
+pub use blob_append::{write_blob_append, BlobAppend};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExchangeError {

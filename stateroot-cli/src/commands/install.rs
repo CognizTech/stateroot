@@ -60,7 +60,7 @@ pub fn render_project_agents_block() -> String {
 
 /// The embedded skill bundle, converted once into the core `SkillBundle`
 /// shape (paths relative to the bundle root).
-fn bundle() -> &'static SkillBundle {
+pub(super) fn bundle() -> &'static SkillBundle {
     static BUNDLE: OnceLock<SkillBundle> = OnceLock::new();
     BUNDLE.get_or_init(|| {
         let mut files = Vec::new();

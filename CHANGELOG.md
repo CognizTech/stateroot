@@ -5,6 +5,15 @@ StateRoot is pre-1.0 and milestones land as minor versions.
 
 ## Unreleased
 
+## v0.2.22 — 2026-12-17
+
+- Added a self-contained Agent Plugins setup package and checkout-bound portable
+  hooks and MCP integration. Native integrations remain available.
+- Added direct Gitee installation commands for Windows, Linux and Apple Silicon.
+- Reduced redundant snapshot work from growing observation segments and added
+  a reusable encoding for verified append-only Git blobs.
+- Added checks for consistent release branches and tags across both mirrors.
+
 ## v0.2.21 — 2026-12-17
 
 - Capture reuses a local index for large sessions. Each hook keeps the full

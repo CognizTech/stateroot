@@ -833,3 +833,182 @@ fn antigravity_failed_post_tool_use_retains_full_evidence_before_checkpoint() {
         "successful result retained"
     );
 }
+
+/// Exercise the exact commands emitted into an Agent Plugins package from the
+/// plugin directory (distinct from both the project and the user's home).
+#[test]
+fn portable_checkout_capture_replay_and_native_coexistence() {
+    let (config, home) = homes();
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("checkout with spaces");
+    let other = work.path().join("other");
+    let package = work.path().join("package");
+    init_project(config.path(), home.path(), &root);
+    init_project(config.path(), home.path(), &other);
+    let build = || {
+        let mut cmd = stateroot(config.path(), home.path(), &root);
+        cmd.args(["plugin", "build", "--harness", "copilot", "--out"])
+            .arg(&package);
+        cmd
+    };
+    build().assert().success();
+    build().assert().failure();
+    let read = |name: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(package.join(name)).unwrap()).unwrap()
+    };
+    let hooks = read("hooks.json");
+    assert!(hooks["hooks"].get("PreToolUse").is_none());
+    let call = |handler: &Value, input: String| {
+        let args = handler["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap());
+        let result = stateroot(config.path(), home.path(), &package)
+            .args(args)
+            .write_stdin(input)
+            .assert()
+            .success();
+        String::from_utf8(result.get_output().stdout.clone()).unwrap()
+    };
+    let event = |name: &str, mut body: Value| {
+        body["hook_event_name"] = json!(name);
+        body["session_id"] = json!("session-1");
+        if body.get("cwd").is_none() {
+            body["cwd"] = json!(root);
+        }
+        call(&hooks["hooks"][name][0], body.to_string())
+    };
+    let context: Value = serde_json::from_str(&event("SessionStart", json!({}))).unwrap();
+    assert!(context["additional_context"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert_eq!(context.as_object().unwrap().len(), 1);
+    let shell = json!({"tool_use_id":"id-1","tool_name":"shell","tool_input":{"cmd":"synthetic"},
+        "tool_result":"error","tool_profile":{"name":"shell","input":{"command":"synthetic"},"result":{"exit_code":1,"output":"failure"}}});
+    assert!(event("PostToolUse", shell.clone()).is_empty());
+    event("PostToolUse", shell.clone());
+    let mut second = shell.clone();
+    second["tool_use_id"] = json!("id-2");
+    event("PostToolUse", second.clone());
+    second["cwd"] = json!(other);
+    event("PostToolUse", second.clone());
+    second["cwd"] = json!("relative");
+    event("PostToolUse", second);
+    event("PostToolUse", json!({}));
+    use stateroot_core::observations::health;
+    assert_eq!(health(&root).records, 2);
+    assert_eq!(health(&root).replays, 1);
+    assert_eq!(health(&other).records, 0);
+    let file = root.join("local.txt");
+    std::fs::write(&file, "fixture").unwrap();
+    std::fs::write(root.join(".staterootcaptureignore"), "local.txt\n").unwrap();
+    event(
+        "PostToolUse",
+        json!({"tool_use_id":"id-3","tool_name":"read","tool_input":{"resource":"opaque"},
+        "tool_result":"excluded-fixture","tool_profile":{"name":"file.read","input":{"path":file},"result":{"content":[{"type":"text","text":"excluded-fixture"}]}}}),
+    );
+    assert_eq!(health(&root).local_only, 1);
+
+    // The installed native operation wins even if added after plugin creation.
+    let native = home.path().join(".copilot/hooks/stateroot.json");
+    std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+    std::fs::write(&native,json!({"hooks":{"PostToolUse":[{"type":"command","command":"stateroot hook post_tool_use --harness vscode-copilot"}]}}).to_string()).unwrap();
+    let mut same = shell.clone();
+    same["tool_use_id"] = json!("id-4");
+    let mut native_payload = same.clone();
+    native_payload
+        .as_object_mut()
+        .unwrap()
+        .remove("tool_profile");
+    native_payload["session_id"] = json!("session-1");
+    native_payload["cwd"] = json!(root);
+    stateroot(config.path(), home.path(), &root)
+        .args(["hook", "PostToolUse", "--harness", "vscode-copilot"])
+        .write_stdin(native_payload.to_string())
+        .assert()
+        .success();
+    event("PostToolUse", same);
+    assert_eq!(health(&root).records, 4);
+    assert_eq!(health(&root).conflicts, 0);
+
+    // A continuation request must not consume the peer exchange.
+    let mail = stateroot_core::peers::Mailbox::open(&root).unwrap();
+    let recipient = mail
+        .session_peer("vscode-copilot", "session-1")
+        .unwrap()
+        .unwrap();
+    let sender = mail.join("codex", "source").unwrap();
+    let message = mail
+        .ask(
+            &sender,
+            &recipient.address,
+            "check this",
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+    let follow: Value =
+        serde_json::from_str(&event("Stop", json!({"continuation_active":false}))).unwrap();
+    assert_eq!(follow["decision"], "continue");
+    assert!(follow["reason"].as_str().unwrap().contains(&message.thread));
+    assert!(event("Stop", json!({"continuation_active":true})).is_empty());
+    assert_eq!(mail.inbox(&recipient, 1).unwrap().len(), 1);
+    stateroot(config.path(), home.path(), &root)
+        .args(["snap", "--reason", "portable test"])
+        .assert()
+        .success();
+    let tip = stateroot_core::roots::latest_root(&root).unwrap().unwrap();
+    let input = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"root_inspect","arguments":{}}});
+    let reply = call(
+        &read("mcp.json")["mcpServers"]["stateroot"],
+        format!("{input}\n"),
+    );
+    assert!(reply.contains(&tip), "{reply}");
+    std::fs::remove_dir_all(&package).unwrap();
+    assert_eq!(health(&root).records, 4);
+    assert!(native.is_file());
+}
+
+#[test]
+fn portable_compatibility_package_and_checkout_replacement() {
+    let (cfg, home) = homes();
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("app");
+    let output = temp.path().join("plug");
+    init_project(cfg.path(), home.path(), &project);
+    let make = |dest: &Path| {
+        stateroot(cfg.path(), home.path(), &project)
+            .args([
+                "plugin",
+                "build",
+                "--harness",
+                "codex",
+                "--format",
+                "1.0",
+                "--out",
+            ])
+            .arg(dest)
+            .assert()
+    };
+    make(&project.join("in-repo")).failure();
+    make(&output).success();
+    assert!(!output.join("hooks.json").exists());
+    assert!(output.join("skills/stateroot/SKILL.md").is_file());
+    let config: Value =
+        serde_json::from_slice(&std::fs::read(output.join("mcp.json")).unwrap()).unwrap();
+    assert_eq!(
+        config["$schema"],
+        "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
+    );
+    let args = config["mcpServers"]["stateroot"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap());
+    std::fs::rename(&project, temp.path().join("old")).unwrap();
+    init_project(cfg.path(), home.path(), &project);
+    stateroot(cfg.path(), home.path(), &output)
+        .args(args)
+        .assert()
+        .failure();
+}

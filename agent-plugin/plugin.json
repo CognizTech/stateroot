@@ -1,15 +1,15 @@
 {
-  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-  "name": "stateroot",
-  "version": "0.1.3",
-  "description": "Persistent, federated meta-harness for AI agents: shared persona, memory, plans, skills, sessions, and provable project-state lineage across Claude Code, Codex, Cursor, Kimi, OpenClaw, Pi, and DeepSeek Harness. MCP stdio bridge plus bootstrap skill; lifecycle capture still requires `stateroot install` hooks.",
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "stateroot-setup",
+  "version": "0.2.0",
+  "description": "Set up StateRoot for shared project continuity, plans, handoffs and parallel work across agents.",
   "author": {
     "name": "CognizTech",
     "url": "https://github.com/CognizTech"
   },
-  "homepage": "https://github.com/CognizTech/stateroot",
+  "homepage": "https://stateroot.dev",
   "repository": "https://github.com/CognizTech/stateroot",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "keywords": [
     "stateroot",
     "handoff",
@@ -19,17 +19,5 @@
     "mcp",
     "hooks"
   ],
-  "mcpServers": {
-    "stateroot": {
-      "command": "stateroot",
-      "args": ["mcp-stdio"]
-    }
-  },
-  "skills": [
-    "../skill"
-  ],
-  "notes": {
-    "hooks": "Run `stateroot install` for harness-native lifecycle hooks. Agent Plugins transport does not replace automatic capture or cross-harness projection.",
-    "session_skill": "Embedded session protocol ships inside the CLI at stateroot-cli/assets/stateroot-skill/ and is installed per harness by `stateroot init` / `stateroot install`."
-  }
+  "displayName": "StateRoot Setup"
 }

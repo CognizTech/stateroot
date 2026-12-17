@@ -79,6 +79,10 @@ jobs:
         with:
           node-version: 20
 
+      - name: Check portable setup package
+        if: matrix.shard == 'core' && runner.os == 'Linux'
+        run: python3 packaging/agent-plugin/build.py --check
+
       - name: DSH plugin behavior
         if: matrix.shard == 'core'
         run: node --test stateroot-core/src/harness_install/dsh/hooks.test.mjs

@@ -1,13 +1,13 @@
 # Install verified StateRoot release assets
 
-Use the [StateRoot v0.2.17 release](https://github.com/CognizTech/stateroot/releases/tag/v0.2.17). This skill pins the exact bytes independently of the download. Refresh the tag and pins together when publishing a new bootstrap skill.
+Use the [StateRoot v0.2.21 release](https://github.com/CognizTech/stateroot/releases/tag/v0.2.21). This skill pins the exact bytes independently of the download. Refresh the tag and pins together when publishing a new bootstrap skill.
 
 | Platform | Release asset | Expected SHA-256 |
 | --- | --- | --- |
-| Linux x64 | `stateroot-linux-x64` | `90e927f3c8db75e200ad05f936cd74b24977a05c964f9ed08c0adf52df223303` |
-| Linux ARM64 | `stateroot-linux-arm64` | `ed2599b4ae2095a7a2648b631f0429d94fcfe8d813cfd4230de6990bde4e2209` |
-| macOS Apple Silicon | `stateroot-macos-aarch64` | `58e7ed774f2dfc0278096672e9ede44d0183a8668e6076f2efdb3009113146c7` |
-| Windows x64 | `StateRootSetup-x64.msi` | `cb26ede2247165430cf3db1bba751738768ae8fd766d0317c883a7eb52eee37f` |
+| Linux x64 | `stateroot-linux-x64` | `f03d8a56be2a2076285e801d264dd0df631e0cef7ccddb4669566886b8122061` |
+| Linux ARM64 | `stateroot-linux-arm64` | `4e2a999de517393439d079aa3601004af45d24923edac5eb3a5cfa2f0873c3ac` |
+| macOS Apple Silicon | `stateroot-macos-aarch64` | `e76ab0f5817c52f2bb75ba807604b3d572183f177a6e0ff863f4c3893fb7a071` |
+| Windows x64 | `StateRootSetup-x64.msi` | `6027bd6c742dfe98b6acf6065ea16b8df3cfca7b265cbabfa98a47b7f426e3f9` |
 
 ## Linux and macOS
 
@@ -21,7 +21,7 @@ Set `asset` and `expected` from the matching row and run the following as one sh
   staging=$(mktemp -d)
   file="$staging/$asset"
   curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-    --output "$file" "https://github.com/CognizTech/stateroot/releases/download/v0.2.17/$asset"
+    --output "$file" "https://github.com/CognizTech/stateroot/releases/download/v0.2.21/$asset"
   if command -v sha256sum >/dev/null 2>&1; then
     digest=$(sha256sum "$file")
   else
@@ -45,8 +45,8 @@ $ErrorActionPreference = 'Stop'
 $staging = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $staging | Out-Null
 $file = Join-Path $staging 'StateRootSetup-x64.msi'
-Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/CognizTech/stateroot/releases/download/v0.2.17/StateRootSetup-x64.msi' -OutFile $file
-$expected = 'cb26ede2247165430cf3db1bba751738768ae8fd766d0317c883a7eb52eee37f'
+Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/CognizTech/stateroot/releases/download/v0.2.21/StateRootSetup-x64.msi' -OutFile $file
+$expected = '6027bd6c742dfe98b6acf6065ea16b8df3cfca7b265cbabfa98a47b7f426e3f9'
 if ((Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash -ine $expected) {
     throw 'StateRoot checksum mismatch. Installation stopped.'
 }
@@ -60,7 +60,7 @@ Open a new terminal to pick up the installed binary.
 
 ## Intel Mac
 
-Check out the pinned [source commit](https://github.com/CognizTech/stateroot/commit/74c677e463055bc8e3afce3f8ac8de370f6d57dd) in a separate directory. Check that `git rev-parse HEAD` returns that commit, then run `cargo build --release --locked -p stateroot-cli`. This path requires Git, the release's Rust toolchain, and a C toolchain. Install the resulting `target/release/stateroot` into `~/.local/bin`.
+Check out the pinned [source commit](https://github.com/CognizTech/stateroot/commit/0f6ef44a030a1e38f4cab443dc074c5957e9a1be) in a separate directory. Check that `git rev-parse HEAD` returns that commit, then run `cargo build --release --locked -p stateroot-cli`. This path requires Git, the release's Rust toolchain, and a C toolchain. Install the resulting `target/release/stateroot` into `~/.local/bin`.
 
 ## Verify and setup
 

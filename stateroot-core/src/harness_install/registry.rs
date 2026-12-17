@@ -290,6 +290,8 @@ pub enum Injection {
     StdoutJson,
     /// Cursor native hooks: `{ "additional_context": "…" }` on stdout.
     CursorJson,
+    /// Agent Plugins 1.1 additional_context with root-session semantics.
+    PortableJson,
     /// Antigravity native hooks: `{"injectSteps": [{"systemMessage":
     /// {"systemMessage": "…"}}]}` on stdout — the documented SessionStart /
     /// PreInvocation injection envelope (antigravity.google/docs/hooks).

@@ -620,7 +620,7 @@ fn automatic_snapshot_entry_limit() -> u64 {
 
 /// Build the working tree without the automatic scan limits.
 fn build_tree(repo: &Repository, dir: &Path) -> Result<TreeBuild, RootsError> {
-    build_tree_with_budget(repo, dir, None, false)
+    build_tree_with_budget(repo, dir, None, TreeScope::Full)
 }
 
 const PENDING_SNAPSHOT_SCHEMA: &str = "stateroot.automatic-snapshot-skip.v1";
@@ -736,18 +736,24 @@ pub fn retry_pending_snapshot(project_dir: &Path) -> Result<(), RootsError> {
     Ok(())
 }
 
-/// Build the working tree; returns the tree, pin count, bytes, and index
-/// hit/miss counters (proof of the stat-cache contract in tests).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreeScope {
+    Full,
+    ProductPreview,
+    ProductVerification,
+}
+
+/// Build the working tree and report its pin count and blob cache hits.
 fn build_tree_with_budget(
     repo: &Repository,
     dir: &Path,
     mut budget: Option<&mut ScanBudget>,
-    product_only: bool,
+    scope: TreeScope,
 ) -> Result<TreeBuild, RootsError> {
     let rules = IgnoreRules::load(dir);
     let index_written_at = now_stamp();
     let owner = repo.commondir().canonicalize()?;
-    let index = if product_only {
+    let index = if scope == TreeScope::ProductVerification {
         BlobIndex::default()
     } else {
         load_blob_index(dir, &owner)
@@ -890,7 +896,7 @@ fn build_tree_with_budget(
         dir,
         dir,
         &rules,
-        product_only,
+        scope != TreeScope::Full,
         &index,
         &mut next_index,
         &mut budget,
@@ -898,7 +904,10 @@ fn build_tree_with_budget(
         &mut misses,
         &mut pinned,
     );
-    if matches!(&walked, Err(RootsError::SnapshotBudget(_))) && !next_index.entries.is_empty() {
+    if scope != TreeScope::ProductVerification
+        && matches!(&walked, Err(RootsError::SnapshotBudget(_)))
+        && !next_index.entries.is_empty()
+    {
         // Progress is only a cache. A retry still walks the entire current
         // tree. Carry forward unvisited blobs only if their original index
         // already considered them older than its own write timestamp.
@@ -915,7 +924,7 @@ fn build_tree_with_budget(
         Some(oid) => oid,
         None => repo.treebuilder(None)?.write()?,
     };
-    if !product_only {
+    if scope == TreeScope::Full {
         write_blob_index(dir, &next_index);
     }
     Ok(TreeBuild {
@@ -1257,9 +1266,9 @@ fn snap_if_changed_with_scan(
     lineage_refname_checked(project_dir)?;
     let repo = ensure_repo(project_dir)?;
     let started = Instant::now();
-    let scan = || {
+    let scan = |scope| {
         let mut budget = time_limit.map(|limit| ScanBudget::new(started, limit));
-        build_tree_with_budget(&repo, project_dir, budget.as_mut(), false)
+        build_tree_with_budget(&repo, project_dir, budget.as_mut(), scope)
     };
     // A racing snap can publish a tree built before another racer finished
     // writing.  CAS makes the roots a chain, but does not by itself make the
@@ -1267,7 +1276,20 @@ fn snap_if_changed_with_scan(
     // publish and append one reconciled root when real project files moved.
     const RECONCILE_RETRIES: usize = 8;
     for attempt in 0..=RECONCILE_RETRIES {
-        let build = scan()?;
+        // Establish that a snapshot is warranted before staging growing
+        // internal logs. Staging an unchanged checkpoint would leave an
+        // unreferenced whole-file blob for every capture since the last scan.
+        if let Some(parent) = latest_oid_for(&repo, project_dir)? {
+            let preview = scan(TreeScope::ProductPreview)?;
+            if !project_files_changed(&repo, parent, preview.tree)?
+                && latest_oid_for(&repo, project_dir)? == Some(parent)
+            {
+                return Ok(SnapOutcome::Unchanged {
+                    root: parent.to_string(),
+                });
+            }
+        }
+        let build = scan(TreeScope::Full)?;
         if let Some(parent) = latest_oid_for(&repo, project_dir)? {
             if !project_files_changed(&repo, parent, build.tree)? {
                 return Ok(SnapOutcome::Unchanged {
@@ -1285,7 +1307,7 @@ fn snap_if_changed_with_scan(
             snap_ctx,
         )?;
         let published = git2::Oid::from_str(&manifest.id)?;
-        let observed = scan()?;
+        let observed = scan(TreeScope::ProductPreview)?;
         if project_files_changed(&repo, published, observed.tree)? {
             if attempt < RECONCILE_RETRIES {
                 continue;
@@ -1320,9 +1342,11 @@ fn project_files_changed(
 /// the input a command checked. Uses the same declared exclusions as roots.
 pub fn current_product_tree(project: &Path) -> Result<String, RootsError> {
     let repo = ensure_repo(project)?;
-    Ok(build_tree_with_budget(&repo, project, None, true)?
-        .tree
-        .to_string())
+    Ok(
+        build_tree_with_budget(&repo, project, None, TreeScope::ProductVerification)?
+            .tree
+            .to_string(),
+    )
 }
 
 /// Read-only, bounded comparison against an already captured eligible tree.
@@ -7231,7 +7255,8 @@ mod tests {
         let repo = ensure_repo(&dir).unwrap();
         build_tree(&repo, &dir).unwrap();
         let cache = std::fs::read(blob_index_path(&dir)).unwrap();
-        let measured = build_tree_with_budget(&repo, &dir, None, true).unwrap();
+        let measured =
+            build_tree_with_budget(&repo, &dir, None, TreeScope::ProductVerification).unwrap();
         assert_eq!(
             measured.index_misses, 1,
             "only eligible source bytes were read"
@@ -8151,6 +8176,21 @@ mod tests {
         // `.stateroot/` bookkeeping (outside local/) is pinned into trees but
         // is NOT work — it must not fabricate a root.
         write(&dir, ".stateroot/plans/plan-x.md", "# plan\n");
+        let segment = ".stateroot/spool/segments/codex__fixture.jsonl";
+        let repo = ensure_repo(&dir).unwrap();
+        for text in [
+            "first captured event\n",
+            "first captured event\nsecond captured event\n",
+        ] {
+            write(&dir, segment, text);
+            let abandoned_blob =
+                git2::Oid::hash_object(git2::ObjectType::Blob, text.as_bytes()).unwrap();
+            assert!(matches!(
+                snap_if_changed(&dir, "cli", "capture only", None).unwrap(),
+                SnapOutcome::Unchanged { root } if root == first.id
+            ));
+            assert!(!repo.odb().unwrap().exists(abandoned_blob));
+        }
         let outcome = snap_if_changed(&dir, "cli", "auto: stop", None).expect("auto2");
         assert!(
             matches!(outcome, SnapOutcome::Unchanged { .. }),
@@ -8183,6 +8223,11 @@ mod tests {
                     .get_path(Path::new(".stateroot/plans/.plan-x.md.123.4.tmp"))
                     .is_err());
                 assert!(tree.get_path(Path::new("src/.plan-x.md.123.4.tmp")).is_ok());
+                let captured = tree.get_path(Path::new(segment)).unwrap();
+                assert_eq!(
+                    repo.find_blob(captured.id()).unwrap().content(),
+                    b"first captured event\nsecond captured event\n"
+                );
                 assert_eq!(latest_root(&dir).unwrap(), Some(m.id));
             }
             SnapOutcome::Unchanged { .. } => panic!("expected a new root for real work"),

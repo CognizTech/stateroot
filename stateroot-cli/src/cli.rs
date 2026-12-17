@@ -130,6 +130,9 @@ pub enum Command {
     },
     /// Harness session hook (SessionStart/UserPromptSubmit/PreCompact/Stop).
     Hook(HookArgs),
+    /// Build or run a checkout-bound Agent Plugins 1.1 integration.
+    #[command(subcommand)]
+    Plugin(crate::commands::plugin::Action),
     /// Install stateroot integration for detected harnesses (global).
     Install {
         /// Machine-readable integration health on stdout (human progress on

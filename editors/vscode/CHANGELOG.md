@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.34
+
+- Updated the bundled CLI installers to support Gitee downloads.
+
 ## 0.2.33
 
 - Refresh changed records in the background, keep hidden views quiet and recover from missed file events. The status bar, attention count and active delegations stay live.

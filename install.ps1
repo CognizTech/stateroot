@@ -2,6 +2,8 @@
 #
 #   irm https://github.com/CognizTech/stateroot/releases/latest/download/install.ps1 | iex
 #
+#   & ([scriptblock]::Create((irm https://gitee.com/cogniz-tech/stateroot/raw/main/install.ps1))) -Gitee
+#
 # Downloads the windows-x64 binary + checksums.txt from the latest release,
 # verifies sha256 (fail closed), installs to %LOCALAPPDATA%\Programs\stateroot
 # and adds it to the user PATH (setx-style via [Environment]).
@@ -9,11 +11,15 @@
 # Pre-public testing:
 #   $env:STATEROOT_INSTALL_BASE = "file:///C:/path/to/assets"; .\install.ps1
 #Requires -Version 5.1
+param([switch]$Gitee)
+
 $ErrorActionPreference = 'Stop'
 
 $Repo  = if ($env:STATEROOT_INSTALL_REPO) { $env:STATEROOT_INSTALL_REPO } else { 'CognizTech/stateroot' }
 $Base  = if ($env:STATEROOT_INSTALL_BASE) { $env:STATEROOT_INSTALL_BASE } else { "https://github.com/$Repo/releases/latest/download" }
 $Asset = 'stateroot-windows-x64.exe'
+$FromGitee = $Gitee -and -not $env:STATEROOT_INSTALL_BASE
+$SkipIntegration = $FromGitee -or $env:STATEROOT_SKIP_INTEGRATION -eq '1'
 
 function Log($msg)  { Write-Host "stateroot-install: $msg" }
 function Fail($msg) { Write-Host "stateroot-install: ERROR: $msg" -ForegroundColor Red; exit 1 }
@@ -38,9 +44,33 @@ try {
         }
     }
 
-    Log "fetching $Asset (+ checksums.txt) from $Base"
-    Fetch "$Base/$Asset" (Join-Path $Work $Asset)
-    Fetch "$Base/checksums.txt" (Join-Path $Work 'checksums.txt')
+    if ($FromGitee) {
+        $GiteeRepo = 'cogniz-tech/stateroot'
+        $ReleaseJson = Join-Path $Work 'release.json'
+        Fetch "https://gitee.com/api/v5/repos/$GiteeRepo/releases/latest" $ReleaseJson
+        $Tag = (Get-Content -Raw $ReleaseJson | ConvertFrom-Json).tag_name
+        if ($Tag -isnot [string] -or $Tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+\z') {
+            Fail 'Gitee did not return a stable release tag'
+        }
+        Log "fetching $Asset (+ checksums.txt) from Gitee $Tag"
+        $ZipPath = Join-Path $Work 'release.zip'
+        Fetch "https://gitee.com/$GiteeRepo/releases/download/$Tag/stateroot-$Tag-windows-x64-portable.zip" $ZipPath
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $Zip = [IO.Compression.ZipFile]::OpenRead($ZipPath)
+        try {
+            foreach ($Name in @($Asset, 'checksums.txt')) {
+                $Entry = $Zip.GetEntry($Name)
+                if (-not $Entry) { throw "Gitee archive is missing $Name" }
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($Entry, (Join-Path $Work $Name))
+            }
+        } finally {
+            $Zip.Dispose()
+        }
+    } else {
+        Log "fetching $Asset (+ checksums.txt) from $Base"
+        Fetch "$Base/$Asset" (Join-Path $Work $Asset)
+        Fetch "$Base/checksums.txt" (Join-Path $Work 'checksums.txt')
+    }
 
     # --- verify (fail closed) ---
     $lines = Get-Content (Join-Path $Work 'checksums.txt')
@@ -79,7 +109,7 @@ try {
 
     Log 'configuring harness integrations (global persona, hooks, MCP)'
     $IntegrationOk = $false
-    if ($env:STATEROOT_SKIP_INTEGRATION -eq '1') {
+    if ($SkipIntegration) {
         Log 'CLI-only installation; run stateroot install when ready to configure harness integrations'
         $IntegrationOk = $true
     } else {
@@ -121,7 +151,9 @@ try {
     Write-Host 'Quickstart:'
     Write-Host '  1. cd your-project; stateroot init'
     Write-Host '  2. work in any harness (Claude, Codex, Cursor, Kimi, OpenClaw, Hermes)'
-    if ($IntegrationOk) {
+    if ($SkipIntegration) {
+        Write-Host '  3. run stateroot install when ready to configure global persona + hooks'
+    } elseif ($IntegrationOk) {
         Write-Host '  3. persona + hooks are already configured globally from this install'
     } else {
         Write-Host '  3. setup incomplete - run stateroot install to retry agent integration'

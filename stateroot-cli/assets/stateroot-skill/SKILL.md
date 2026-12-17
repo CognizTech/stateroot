@@ -44,6 +44,12 @@ Distinguish product capability from this machine's current inventory. For exact 
 
 Keep the existing evidence limits in the answer: readiness is not authorization, discovery/projection is not observed use, root restoration is not native-session recovery, and Codex recovery has a qualified version/platform/configuration envelope. The local service contains no AI agent. Do not infer released cloud synchronization or an automatic code-audit engine from local federation or the audit procedure. For a specific request, explain only the relevant groups rather than repeating the entire catalog.
 
+For Agent Plugins clients, see [portable setup](references/harnesses.md#portable-plugins).
+Use `stateroot plugin build` only with a CLI that exposes that command. Keep a
+generated package on its bound machine, checkout and client. A portable Stop
+can request follow-up while a response is ending. Check the exact exchange
+before treating it as received or answered.
+
 ## Hard Rules
 
 ### 0) Shared rules (constitution)

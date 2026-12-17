@@ -78,13 +78,21 @@ pub const TOOL_DEFS: &[(&str, &str, &str)] = &[
 
 /// Run the stdio server until stdin closes.
 pub async fn run(ctx: &Ctx) -> anyhow::Result<()> {
+    serve(ctx, None).await
+}
+
+/// Portable invocation pins both the workspace and client for the lifetime of
+/// the process. An MCP clientInfo string cannot rebind a package.
+pub(super) async fn serve(ctx: &Ctx, route: Option<&super::plugin::Route>) -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     let home = stateroot_core::harness_install::home_dir().map_err(|e| anyhow::anyhow!(e))?;
     stateroot_core::hot_apex::ensure_migrated(&ctx.cwd, &home);
     let _ = stateroot_core::wiki::ensure_layout(&ctx.cwd);
     let _ = stateroot_core::memory_index::rebuild(&ctx.cwd, &home);
-    let mut caller_harness = "statesmith".to_string();
+    let mut caller_harness = route
+        .map_or("statesmith", |r| r.harness.as_str())
+        .to_string();
     let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
     let mut line = String::new();
@@ -117,7 +125,9 @@ pub async fn run(ctx: &Ctx) -> anyhow::Result<()> {
                     .pointer("/params/clientInfo/name")
                     .and_then(|v| v.as_str())
                 {
-                    caller_harness = stateroot_core::skill_federation::normalize_harness(name);
+                    if route.is_none() {
+                        caller_harness = stateroot_core::skill_federation::normalize_harness(name);
+                    }
                 }
                 Some(ok(
                     id,
@@ -131,6 +141,9 @@ pub async fn run(ctx: &Ctx) -> anyhow::Result<()> {
             "ping" => Some(ok(id, json!({}))),
             "tools/list" => Some(ok(id, json!({"tools": tool_list()}))),
             "tools/call" => {
+                if let Some(route) = route {
+                    route.resolve(None)?;
+                }
                 let name = request
                     .pointer("/params/name")
                     .and_then(|v| v.as_str())
