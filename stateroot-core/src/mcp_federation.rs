@@ -21,6 +21,9 @@ use crate::harness_install::{
 };
 use crate::skill_federation::{load_registry, normalize_harness, McpConfigTarget};
 
+mod activation;
+pub use activation::{mcp_mode_full, optimize_installed, restore_proxies};
+
 const SCHEMA_VERSION: &str = "stateroot.mcp_federation.v1";
 const PROJECTIONS_SCHEMA: &str = "stateroot.mcp_projections.v1";
 // Product bridge keys (canonical only — no legacy variants per owner
@@ -116,6 +119,9 @@ fn server_transport(server: &CanonicalMcpServer) -> TransportHint {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DiscoveredMcpServer {
     pub name: String,
+    /// Configured launch form only. A small catalog may remain full at runtime.
+    #[serde(default)]
+    pub compact_launcher: bool,
     pub entry: Value,
     pub entry_digest: String,
     pub origin_harness: String,
@@ -371,9 +377,15 @@ fn load_store(path: &Path) -> CanonicalMcpStore {
             schema_version: SCHEMA_VERSION.into(),
             servers: BTreeMap::new(),
         });
-    // Backfill transport_hint for stores written before classification existed.
-    for server in store.servers.values_mut() {
-        if server.transport_hint.is_none() {
+    // Older clients may pull a wrapped entry on a shared machine. Repair its
+    // identity in memory before comparing any existing declarations.
+    for (name, server) in &mut store.servers {
+        if let Some(original) = activation::native(name, &server.entry) {
+            server.entry = original;
+            server.entry_digest = entry_digest(&server.entry);
+            server.identity_key = identity_key(name, &server.entry_digest);
+            server.transport_hint = Some(classify_mcp_transport(&server.entry));
+        } else if server.transport_hint.is_none() {
             server.transport_hint = Some(classify_mcp_transport(&server.entry));
         }
     }
@@ -520,6 +532,11 @@ pub fn discover_all(
             if is_reserved_mcp_key(&name) {
                 continue;
             }
+            let original = activation::native(&name, &entry);
+            let compact_launcher = original.is_some();
+            if let Some(original) = original {
+                entry = original;
+            }
             // Native framing can add an explicit HTTP transport to a URL-only
             // pool entry. Recognize our exact ledger-bound projection instead
             // of reimporting that framing as a conflicting foreign revision.
@@ -542,6 +559,7 @@ pub fn discover_all(
             let transport_hint = classify_mcp_transport(&entry);
             found.push(DiscoveredMcpServer {
                 name,
+                compact_launcher,
                 entry,
                 entry_digest: digest,
                 origin_harness: harness.clone(),
@@ -723,21 +741,42 @@ fn project_store(
             let projected_digest = entry_digest(&projected_entry);
             let key = ledger_key(scope, harness, path, name);
             let managed_digest = ledger.entries.get(&key).cloned();
-            match existing.get(name) {
+            // Keep both canonical and ledger digests independent of how a
+            // client launches its server. Never wrap an operator's Cordis block.
+            let current_entry = existing.get(name);
+            let owned = target.shape != "cordis"
+                || current_entry.is_none()
+                || harness_install::dsh::pooled_mcp_owned(path, name);
+            let original = current_entry.and_then(|v| activation::native(name, v));
+            let compact = owned && !is_cloud_projection_harness(harness) && !mcp_mode_full();
+            let wrapper = if compact {
+                activation::wrap(name, &server.entry)
+            } else {
+                None
+            };
+            let launch = wrapper.as_ref().unwrap_or(&server.entry);
+            match original.as_ref().or(current_entry) {
                 Some(current) if entry_digest(current) == projected_digest => {
+                    let change = owned && wrapper.is_some() != original.is_some();
                     if !dry_run {
+                        if change {
+                            write_server(path, &target.shape, name, launch)?;
+                        }
                         ledger.entries.insert(key, projected_digest.clone());
                     }
                     actions.push(SyncAction {
-                        action: "unchanged".into(),
+                        action: match (change, dry_run) {
+                            (true, true) => "would_update",
+                            (true, false) => "updated",
+                            _ => "unchanged",
+                        }
+                        .into(),
                         name: name.clone(),
                         detail: format!("{harness} → {}", path.display()),
                     });
                 }
                 Some(current) => {
                     let current_digest = entry_digest(current);
-                    let owned = target.shape != "cordis"
-                        || harness_install::dsh::pooled_mcp_owned(path, name);
                     if owned && managed_digest.as_deref() == Some(current_digest.as_str()) {
                         if dry_run {
                             actions.push(SyncAction {
@@ -746,7 +785,7 @@ fn project_store(
                                 detail: format!("{harness} → {}", path.display()),
                             });
                         } else {
-                            write_server(path, &target.shape, name, &server.entry)?;
+                            write_server(path, &target.shape, name, launch)?;
                             ledger.entries.insert(key, projected_digest.clone());
                             actions.push(SyncAction {
                                 action: "updated".into(),
@@ -773,7 +812,7 @@ fn project_store(
                             detail: format!("{harness} → {}", path.display()),
                         });
                     } else {
-                        write_server(path, &target.shape, name, &server.entry)?;
+                        write_server(path, &target.shape, name, launch)?;
                         ledger.entries.insert(key, projected_digest.clone());
                         actions.push(SyncAction {
                             action: "projected".into(),
@@ -1071,6 +1110,8 @@ pub fn status_report(home: Option<&Path>, project_dir: Option<&Path>) -> Result<
 
     Ok(json!({
         "discovered": discovered.len(),
+        "catalog_mode": if mcp_mode_full() {"full"} else {"auto"},
+        "compact_launchers": discovered.iter().filter(|s| s.compact_launcher).count(),
         "global_canonical": global.servers.len(),
         "project_canonical": project.servers.len(),
         "cloud_eligible": cloud_eligible_count,
@@ -1227,13 +1268,16 @@ mod tests {
         assert!(text.starts_with(operator));
         let servers = read_cordis_patch_servers(&patch).unwrap();
         assert_eq!(
-            servers["github"],
+            activation::native("github", &servers["github"]).unwrap(),
             json!({"command": "npx", "args": ["github-mcp"]})
         );
         assert_eq!(servers["remote"]["type"], "streamable-http");
         assert_eq!(servers["remote"]["headers"]["X-Test"], "value");
         let cursor = read_servers(&home.join(".cursor/mcp.json"), "mcpServers").unwrap();
-        assert_eq!(cursor["native"], json!({"command": "native-cli"}));
+        assert_eq!(
+            activation::native("native", &cursor["native"]).unwrap(),
+            json!({"command": "native-cli"})
+        );
         // Projection framing must not create a new pool collision next pass.
         let again = sync(Some(home), None, &options).unwrap();
         assert!(!again.iter().any(|a| a.action == "collision"));
@@ -1251,7 +1295,11 @@ mod tests {
             .iter()
             .any(|a| a.action == "updated" && a.detail.starts_with("dsh")));
         assert_eq!(
-            read_cordis_patch_servers(&patch).unwrap()["github"]["args"],
+            activation::native(
+                "github",
+                &read_cordis_patch_servers(&patch).unwrap()["github"]
+            )
+            .unwrap()["args"],
             json!(["new-version"])
         );
         // Exact marker lines keep a new `git` entry separate from `github`.
@@ -1261,13 +1309,19 @@ mod tests {
         pool.servers.insert("git".into(), short);
         project_store(&pool, &mut ledger, home, None, "global", false, Some(&[])).unwrap();
         let servers = read_cordis_patch_servers(&patch).unwrap();
-        assert_eq!(servers["git"]["args"], json!(["short-name"]));
-        assert_eq!(servers["github"]["args"], json!(["new-version"]));
+        assert_eq!(
+            activation::native("git", &servers["git"]).unwrap()["args"],
+            json!(["short-name"])
+        );
+        assert_eq!(
+            activation::native("github", &servers["github"]).unwrap()["args"],
+            json!(["new-version"])
+        );
 
         // Native edits defeat the old ownership digest; never overwrite them.
         let edited = fs::read_to_string(&patch)
             .unwrap()
-            .replace("command: npx", "command: operator-edit");
+            .replace("npx", "operator-edit");
         fs::write(&patch, &edited).unwrap();
         let conflicts =
             project_store(&pool, &mut ledger, home, None, "global", false, Some(&[])).unwrap();
@@ -1491,7 +1545,14 @@ mod tests {
             "{actions:#?}"
         );
         let claude = read_servers(&home.join(".claude.json"), "mcpServers").unwrap();
-        assert_eq!(claude["shared"]["command"], json!("b"));
+        let cursor = read_servers(&home.join(".cursor/mcp.json"), "mcpServers").unwrap();
+        // The original source can switch to the compact launch form. A
+        // conflicting destination must remain untouched, including argv.
+        assert_eq!(
+            activation::native("shared", &claude["shared"]).unwrap(),
+            json!({"command":"b"})
+        );
+        assert_eq!(cursor["shared"], json!({"command":"a"}));
     }
 
     #[test]
@@ -1549,7 +1610,10 @@ mod tests {
             "{actions:#?}"
         );
         let hermes = read_servers(&home.join(".hermes/config.yaml"), "mcp_servers").unwrap();
-        assert_eq!(hermes["browser"]["command"], json!("browser-mcp"));
+        assert_eq!(
+            activation::native("browser", &hermes["browser"]).unwrap(),
+            json!({"command":"browser-mcp"})
+        );
     }
 
     /// R2.5: `remove` drops a server from the canonical store + ledger so a

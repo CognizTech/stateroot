@@ -243,6 +243,18 @@ pub(crate) fn write_server(path: &Path, name: &str, entry: &Value) -> Result<boo
             "OpenCode MCP requires a command or URL".into(),
         ));
     };
+    // Switching the stdio launcher must preserve native options that have no
+    // canonical equivalent, including per-server timeouts and client policy.
+    if let Some(current) = servers(&before).and_then(|m| m.get(name)) {
+        if current["type"] == "local"
+            && value["type"] == "local"
+            && (current["command"][1] == "mcp-proxy" || value["command"][1] == "mcp-proxy")
+        {
+            let mut preserved = current.clone();
+            preserved["command"] = value["command"].take();
+            value = preserved;
+        }
+    }
     for (key, native) in [
         ("headers", "headers"),
         ("env", "environment"),

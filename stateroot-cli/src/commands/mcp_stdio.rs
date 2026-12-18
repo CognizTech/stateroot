@@ -5,7 +5,7 @@
 
 use serde_json::{json, Value};
 
-use super::Ctx;
+use super::{mcp_catalog::Catalog, Ctx};
 
 /// Tool definitions shared by `tools/list` and `stateroot mcp tools`.
 pub const TOOL_DEFS: &[(&str, &str, &str)] = &[
@@ -89,24 +89,28 @@ pub(super) async fn serve(ctx: &Ctx, route: Option<&super::plugin::Route>) -> an
     let home = stateroot_core::harness_install::home_dir().map_err(|e| anyhow::anyhow!(e))?;
     stateroot_core::hot_apex::ensure_migrated(&ctx.cwd, &home);
     let _ = stateroot_core::wiki::ensure_layout(&ctx.cwd);
-    let _ = stateroot_core::memory_index::rebuild(&ctx.cwd, &home);
+    // Search already refreshes stale sources. Listing tools must not rebuild
+    // every project's full-text index at connection time.
     let mut caller_harness = route
         .map_or("statesmith", |r| r.harness.as_str())
         .to_string();
-    let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut reader = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
-    let mut line = String::new();
+    let mut catalog = Catalog::new(&ctx.cwd);
+    // Our own catalog is static. Clients may reuse a cached listing on
+    // reconnect, including before their first tools/list on this connection.
+    let mut advertised = tool_list();
+    catalog.project(&mut advertised);
     loop {
-        line.clear();
-        let read = reader.read_line(&mut line).await?;
-        if read == 0 {
-            break;
-        }
+        let line = tokio::select! {
+            read = reader.next_line() => match read? {Some(line)=>line,None=>break},
+            _ = catalog.usage.due() => {catalog.usage.flush_quietly();continue;}
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let request: Value = match serde_json::from_str(trimmed) {
+        let mut request: Value = match serde_json::from_str(trimmed) {
             Ok(value) => value,
             Err(err) => {
                 let fallback = error_fallback(Value::Null, -32700, &format!("parse error: {err}"));
@@ -139,11 +143,19 @@ pub(super) async fn serve(ctx: &Ctx, route: Option<&super::plugin::Route>) -> an
                 ))
             }
             "ping" => Some(ok(id, json!({}))),
-            "tools/list" => Some(ok(id, json!({"tools": tool_list()}))),
+            "tools/list" => Some(ok(id, json!({"tools": advertised}))),
             "tools/call" => {
                 if let Some(route) = route {
                     route.resolve(None)?;
                 }
+                let call = match catalog.begin(&ctx.cwd, "stateroot", &mut request) {
+                    Ok(call) => call,
+                    Err(reply) => {
+                        stdout.write_all(format!("{reply}\n").as_bytes()).await?;
+                        stdout.flush().await?;
+                        continue;
+                    }
+                };
                 let name = request
                     .pointer("/params/name")
                     .and_then(|v| v.as_str())
@@ -153,15 +165,11 @@ pub(super) async fn serve(ctx: &Ctx, route: Option<&super::plugin::Route>) -> an
                     .cloned()
                     .unwrap_or(json!({}));
                 let external = caller_harness != "statesmith" && caller_harness != "cli";
-                Some(call_tool(
-                    ctx,
-                    &home,
-                    &caller_harness,
-                    external,
-                    id,
-                    name,
-                    &args,
-                ))
+                let mut reply = call_tool(ctx, &home, &caller_harness, external, id, name, &args);
+                if let Some(call) = call {
+                    call.finish(&mut catalog.usage, "stateroot", &caller_harness, &mut reply);
+                }
+                Some(reply)
             }
             _ if is_notification => None,
             _ => Some(error_fallback(
@@ -190,7 +198,7 @@ fn error_fallback(id: Value, code: i64, message: &str) -> Value {
     })
 }
 
-fn tool_list() -> Vec<Value> {
+pub(super) fn tool_list() -> Vec<Value> {
     TOOL_DEFS
         .iter()
         .map(|(name, description, schema)| {
@@ -203,7 +211,7 @@ fn tool_list() -> Vec<Value> {
         .collect()
 }
 
-fn call_tool(
+pub(super) fn call_tool(
     ctx: &Ctx,
     home: &std::path::Path,
     caller: &str,

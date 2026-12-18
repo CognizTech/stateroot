@@ -180,6 +180,15 @@ pub enum Command {
     },
     /// Local stdio MCP server (line-delimited JSON-RPC; W8 tools, local stores).
     McpStdio,
+    /// Transparent stdio adapter installed by local MCP federation.
+    #[command(hide = true)]
+    McpProxy {
+        server: String,
+        #[arg(long)]
+        no_args: bool,
+        #[arg(last = true, required = true)]
+        command: Vec<OsString>,
+    },
     /// Canonical soul, overlay, projections (all local).
     Soul(SoulArgs),
     /// Local proposals (optional audit log — not a blocking gate).
@@ -1086,6 +1095,26 @@ pub struct McpArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum McpAction {
+    /// Evaluate a bounded Rhai program on local tools. Read source from stdin.
+    Run {
+        /// Save a successful procedure in this checkout for other harnesses.
+        #[arg(long, conflicts_with = "reuse")]
+        save: Option<String>,
+        /// Revalidate and run a previously saved procedure.
+        #[arg(long)]
+        reuse: Option<String>,
+        /// JSON input, available as data and never saved with the program.
+        #[arg(long)]
+        data: Option<String>,
+        /// Connect a named global stdio server from the calling harness (repeatable).
+        #[arg(long = "server")]
+        servers: Vec<String>,
+    },
+    /// List reusable programs and their source-bound tool references.
+    Procedures {
+        /// Inspect a single saved program, including its source.
+        name: Option<String>,
+    },
     /// Scan MCP servers across registered harness configs.
     Scan {
         #[arg(long)]
@@ -1112,10 +1141,15 @@ pub enum McpAction {
         #[arg(long)]
         json: bool,
     },
-    /// List the local stdio MCP server's tool surface.
+    /// Browse tools, or fetch one original definition by exact name.
     Tools {
         #[arg(long)]
         json: bool,
+        /// Inspect a global stdio MCP server on the selected --actor.
+        #[arg(long)]
+        server: Option<String>,
+        #[arg(long)]
+        tool: Option<String>,
     },
     /// Remove a server from the canonical store(s) and projection ledger.
     Remove {

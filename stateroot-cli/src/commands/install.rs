@@ -185,6 +185,10 @@ pub async fn install(ctx: &Ctx, json_out: bool) -> Result<()> {
     )
     .await;
 
+    if let Err(error) = stateroot_core::mcp_federation::optimize_installed(&home, &installed) {
+        note!("warning: MCP optimization incomplete: {error}");
+    }
+
     match seed_product_skill(&home) {
         Ok(action) => line!("  product skill: {} — {}", action.action, action.detail),
         Err(err) => note!("warning: product skill seed failed ({err:#})"),

@@ -50,6 +50,15 @@ generated package on its bound machine, checkout and client. A portable Stop
 can request follow-up while a response is ending. Check the exact exchange
 before treating it as received or answered.
 
+### Using federated tools efficiently
+
+Keep the native tool name and arguments. When a server offers `sr_schema`,
+ask it for the exact `tool` before guessing parameters, or omit the name to
+see previous use across harnesses. Use the advertised `sr_code` field to
+reduce large results locally. For multi-step work, check `stateroot mcp
+procedures` for an applicable proven program before writing another one.
+See [Code Mode and reuse](references/protocol.md#code-mode-and-reuse).
+
 ## Hard Rules
 
 ### 0) Shared rules (constitution)

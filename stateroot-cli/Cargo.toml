@@ -40,7 +40,8 @@ base64.workspace = true
 reqwest.workspace = true
 git2.workspace = true
 async-trait.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "time"] }
+rhai = { version = "1.27", features = ["serde", "no_module", "no_time", "no_custom_syntax", "no_function"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

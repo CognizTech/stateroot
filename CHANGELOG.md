@@ -5,6 +5,19 @@ StateRoot is pre-1.0 and milestones land as minor versions.
 
 ## Unreleased
 
+## v0.2.23 — 2026-12-18
+
+- StateRoot now offers smaller tool catalogs for eligible local MCP servers,
+  even when the agent has native tool search turned off. Agents can look up
+  full definitions by name. Existing tool names and native controls stay in place.
+- Added local Code Mode for combining tool calls and filtering large results.
+  Agents can reuse saved procedures in the same checkout across harnesses.
+  StateRoot checks the current tool definitions before running a saved procedure.
+- Catalog changes stop stale calls. StateRoot keeps result filters local during
+  reconnects and batches repeated usage updates to reduce disk writes.
+- Run `stateroot install` and reconnect existing sessions to refresh integrations.
+  For full catalogs, set `STATEROOT_MCP_MODE=full` and run `stateroot mcp sync`.
+
 ## v0.2.22 — 2026-12-17
 
 - Added a self-contained Agent Plugins setup package and checkout-bound portable

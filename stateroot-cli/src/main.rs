@@ -20,8 +20,21 @@ use cli::{
 };
 use commands::Ctx;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // One bridge per stdio server. Do not multiply the machine's CPU count
+    // by the number of connected servers in idle Tokio worker threads.
+    let bridge = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "mcp-proxy" || arg == "mcp-stdio");
+    let mut runtime = if bridge {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    runtime.enable_all().build()?.block_on(dispatch())
+}
+
+async fn dispatch() -> anyhow::Result<()> {
     let default_level = if cfg!(debug_assertions) {
         "stateroot=info,warn"
     } else {
@@ -92,6 +105,12 @@ async fn main() -> anyhow::Result<()> {
         if let Some(id) = args.continuation.as_deref() {
             return commands::hook_context::read_page(&ctx, id, args.page.unwrap_or(1) as usize);
         }
+    }
+    if let Command::McpProxy {
+        server, command, ..
+    } = &cli.command
+    {
+        return commands::mcp_proxy::run(&ctx, server, command).await;
     }
     let actor = cli
         .actor
@@ -725,6 +744,7 @@ async fn main() -> anyhow::Result<()> {
                 dependencies,
             } => commands::wiki::compile(&ctx, force, dependencies.as_deref()).await?,
         },
+        Command::McpProxy { .. } => unreachable!("stdio proxy dispatched before telemetry"),
         Command::McpStdio => commands::mcp_stdio::run(&ctx).await?,
         Command::Skill(args) => match args.action {
             SkillAction::Install => commands::skill::install(&ctx)?,
@@ -764,6 +784,17 @@ async fn main() -> anyhow::Result<()> {
             RulesAction::Sync => commands::rules::sync(&ctx)?,
         },
         Command::Mcp(args) => match args.action {
+            McpAction::Run {
+                save,
+                reuse,
+                data,
+                servers,
+            } => {
+                commands::mcp_code::run(&ctx, actor.as_deref(), save, reuse, data, &servers).await?
+            }
+            McpAction::Procedures { name } => {
+                commands::mcp_code::procedures(&ctx, name.as_deref())?
+            }
             McpAction::Scan { json } => commands::mcp::scan(&ctx, json)?,
             McpAction::Sync {
                 dry_run,
@@ -772,7 +803,9 @@ async fn main() -> anyhow::Result<()> {
             } => commands::mcp::sync(&ctx, dry_run, pull, push)?,
             McpAction::Status { json } => commands::mcp::status(&ctx, json)?,
             McpAction::Doctor { json } => commands::mcp::doctor(&ctx, json)?,
-            McpAction::Tools { json } => commands::mcp::tools(&ctx, json)?,
+            McpAction::Tools { json, server, tool } => {
+                commands::mcp::tools(actor.as_deref(), json, server, tool).await?
+            }
             McpAction::Remove { name } => commands::mcp::remove(&ctx, &name)?,
             McpAction::AcceptTheirs { name, from } => {
                 commands::mcp::accept_theirs(&ctx, &name, from.as_deref())?

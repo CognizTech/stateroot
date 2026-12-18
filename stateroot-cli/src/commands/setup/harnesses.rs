@@ -286,6 +286,11 @@ impl WizardSection for HarnessesSection {
         }
 
         if !ctx.dry_run {
+            if let Err(error) =
+                stateroot_core::mcp_federation::optimize_installed(&ctx.home, &installed)
+            {
+                actions.push(format!("warning: MCP optimization incomplete: {error}"));
+            }
             let mut config = ctx.core.config.clone();
             config.installed_harnesses = installed.clone();
             stateroot_core::config::save_config(&ctx.core.config_dir, &config)?;

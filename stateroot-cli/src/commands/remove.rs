@@ -493,6 +493,9 @@ pub async fn run(ctx: &Ctx, yes: bool, dry_run: bool, full: bool) -> anyhow::Res
                 worktrees.display()
             );
         }
+        let home = stateroot_core::harness_install::home_dir()?;
+        stateroot_core::mcp_federation::restore_proxies(&home, Some(&plan.project_dir))
+            .map_err(anyhow::Error::msg)?;
         std::fs::remove_dir_all(&root)?;
         println!("  deleted {}", root.display());
     }

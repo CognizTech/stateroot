@@ -15,9 +15,15 @@ use support::{init_project, stateroot};
 
 /// Spawn the stdio server as a child; returns (stdin, stdout lines, child).
 fn mcp_client(config_home: &Path, user_home: &Path, cwd: &Path) -> McpClient {
+    mcp_mode(config_home, user_home, cwd, "auto")
+}
+
+fn mcp_mode(config_home: &Path, user_home: &Path, cwd: &Path, mode: &str) -> McpClient {
     let bin = assert_cmd::cargo::cargo_bin("stateroot");
     let mut child = ProcCommand::new(bin)
         .arg("mcp-stdio")
+        .env("STATEROOT_MCP_MODE", mode)
+        .env("ENABLE_TOOL_SEARCH", "false")
         .env("STATEROOT_HOME", config_home)
         .env("STATEROOT_TEST_HOME", user_home)
         .env("STATEROOT_TEST_CMD_PROBES", "")
@@ -137,6 +143,94 @@ impl McpClient {
 impl Drop for McpClient {
     fn drop(&mut self) {
         let _ = self.child.kill();
+    }
+}
+
+#[test]
+fn eager_clients_keep_named_calls_and_reuse_checked_procedures() {
+    let config = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let (config, home, project) = (config.path(), home.path(), project.path());
+    init_project(config, home, project);
+    let mut full = mcp_mode(config, home, project, "full");
+    let mut compact = mcp_client(config, home, project);
+    let mut catalogs = Vec::new();
+    for client in [&mut full, &mut compact] {
+        client.call(
+            "initialize",
+            json!({"clientInfo":{"name":"claude-code","version":"1"}}),
+        );
+        catalogs.push(client.call("tools/list", json!({}))["result"]["tools"].clone());
+    }
+    assert!(catalogs[1].to_string().len() < catalogs[0].to_string().len());
+    for original in catalogs[0].as_array().unwrap() {
+        let tool = &original["name"];
+        assert!(catalogs[1]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == *tool));
+        let exact = compact.call(
+            "tools/call",
+            json!({"name":"sr_schema","arguments":{"tool":tool}}),
+        );
+        assert_eq!(McpClient::tool_text(&exact), *original);
+    }
+    let graph = compact.call("tools/call", json!({"name":"plan_graph","arguments":{}}));
+    let count = McpClient::tool_text(&graph)["nodes"]
+        .as_array()
+        .unwrap()
+        .len();
+    let reduced = compact.call(
+        "tools/call",
+        json!({"name":"plan_graph","arguments":{"sr_code":"data.nodes.len()"}}),
+    );
+    assert_eq!(McpClient::tool_text(&reduced), count);
+    let missing = compact.call(
+        "tools/call",
+        json!({"name":"plan_inspect","arguments":{"id":"missing","sr_code":"42"}}),
+    );
+    assert_eq!(missing["result"]["isError"], true);
+    let mut next = mcp_client(config, home, project);
+    next.call(
+        "initialize",
+        json!({"clientInfo":{"name":"cursor","version":"1"}}),
+    );
+    next.call("tools/list", json!({}));
+    let history = next.call("tools/call", json!({"name":"sr_schema","arguments":{}}));
+    assert!(McpClient::tool_text(&history)
+        .to_string()
+        .contains("plan_graph"));
+    let script = r#"let a=tool("plan_graph", #{}); let b=tool("handoff_list", #{limit:1}); [a.nodes.len(), b.total, data]"#;
+    let result = stateroot(config, home, project)
+        .args([
+            "--actor", "claude", "mcp", "run", "--save", "brief", "--data", "7",
+        ])
+        .write_stdin(script)
+        .assert()
+        .success();
+    let a: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(a[0], count);
+    assert_eq!(a[2], 7);
+    let reused = stateroot(config, home, project)
+        .args([
+            "--actor", "cursor", "mcp", "run", "--reuse", "brief", "--data", "8",
+        ])
+        .assert()
+        .success();
+    let b: Value = serde_json::from_slice(&reused.get_output().stdout).unwrap();
+    assert_eq!(b, json!([count, a[1], 8]));
+    for bad in [
+        r#"tool("memory_save", #{content:"forbidden"})"#,
+        "loop {}",
+        "eval(\"1\")",
+    ] {
+        stateroot(config, home, project)
+            .args(["mcp", "run"])
+            .write_stdin(bad)
+            .assert()
+            .failure();
     }
 }
 

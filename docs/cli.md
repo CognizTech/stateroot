@@ -150,6 +150,29 @@ while preserving the JSON error or mutation result in `content`. Recall returns
 no-match or index failure. Usable fallback hits remain successful results with
 degradation diagnostics; no hits plus an index error also sets `isError`.
 
+### Compact MCP catalogs and local Code Mode
+
+Setup, install and MCP sync automatically adapt eligible local stdio launches.
+Reconnect existing clients after an update. Use `stateroot mcp scan` to see
+the launcher for each registration. HTTP, SSE and paginated catalogs stay
+native. Small catalogs stay full when the compact form would take more space.
+Set `STATEROOT_MCP_MODE=full` in the launching environment and run
+`stateroot mcp sync` to restore native launches. Unset it and sync to resume
+automatic selection.
+
+Where advertised, call `sr_schema` with `{"tool":"plan_graph"}` for the full
+definition, or omit the tool name to inspect prior usage. An optional
+`sr_code` argument filters the result locally with Rhai. For example,
+`{"sr_code":"data.ready.len()"}` returns the number of ready plans from
+`plan_graph`. Refresh the tool list after a catalog change.
+
+`stateroot mcp run` reads a Rhai program from stdin. `--save NAME` retains
+successful program source and tool references in this checkout. Pass runtime
+values separately with `--data` as JSON. Inspect saved source with
+`stateroot mcp procedures NAME` before `stateroot mcp run --reuse NAME`.
+For an authorized global stdio server, supply `--actor HARNESS --server NAME`
+on each run. Earlier calls can take effect even if the program later stops.
+
 `skill list` and `skill scan --json` expose the full discovered catalog,
 including native/reference-only and incompatible capabilities. The native
 agent chooses applicability. An empty catalog, missing package and an agent

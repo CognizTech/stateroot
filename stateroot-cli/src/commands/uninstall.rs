@@ -44,7 +44,24 @@ fn remove_path(path: &Path) -> bool {
 }
 
 fn remove_harness_registrations(ctx: &Ctx, home: &Path) -> Result<()> {
-    let _ = ctx;
+    // Restore delegated launchers before removing the executable they use.
+    // Only harness configuration is touched, not project store contents.
+    let mut restored =
+        stateroot_core::mcp_federation::restore_proxies(home, None).map_err(anyhow::Error::msg)?;
+    let registry =
+        stateroot_core::config::load_registry(&ctx.config_dir).map_err(|e| anyhow::anyhow!(e))?;
+    for path in registry
+        .projects
+        .keys()
+        .map(Path::new)
+        .filter(|p| p.is_dir())
+    {
+        restored += stateroot_core::mcp_federation::restore_proxies(home, Some(path))
+            .map_err(anyhow::Error::msg)?;
+    }
+    if restored > 0 {
+        println!("  restored {restored} native MCP launchers");
+    }
     // Every registered adapter (not just detected ones — leftovers from
     // older installs must go too). These paths are shared with the legacy
     // monorepo CLI, so its registrations are removed as well.

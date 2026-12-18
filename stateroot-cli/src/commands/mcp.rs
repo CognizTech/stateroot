@@ -27,13 +27,18 @@ pub fn scan(ctx: &Ctx, json: bool) -> Result<()> {
             "local-only"
         };
         println!(
-            "  {} @ {} ({}) transport={} ({}) digest={}",
+            "  {} @ {} ({}) transport={} ({}) digest={} launcher={}",
             server.name,
             server.origin_harness,
             server.scope,
             server.transport_hint.as_str(),
             cloud,
-            &server.entry_digest[..8.min(server.entry_digest.len())]
+            &server.entry_digest[..8.min(server.entry_digest.len())],
+            if server.compact_launcher {
+                "compact"
+            } else {
+                "native"
+            }
         );
     }
     Ok(())
@@ -83,7 +88,7 @@ pub fn status(ctx: &Ctx, json: bool) -> Result<()> {
         return Ok(());
     }
     println!(
-        "discovered={} global_canonical={} project_canonical={} cloud_eligible={}",
+        "discovered={} global_canonical={} project_canonical={} cloud_eligible={} catalog={} compact_launchers={}",
         report
             .get("discovered")
             .and_then(|v| v.as_u64())
@@ -99,7 +104,9 @@ pub fn status(ctx: &Ctx, json: bool) -> Result<()> {
         report
             .get("cloud_eligible")
             .and_then(|v| v.as_u64())
-            .unwrap_or(0)
+            .unwrap_or(0),
+        report["catalog_mode"].as_str().unwrap_or("unknown"),
+        report["compact_launchers"]
     );
     if let Some(servers) = report.get("servers") {
         for scope in ["global", "project"] {
@@ -148,19 +155,39 @@ pub fn accept_theirs(ctx: &Ctx, name: &str, from: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// `stateroot mcp tools` — the local stdio MCP server's tool surface (M4).
-pub fn tools(ctx: &Ctx, json: bool) -> Result<()> {
-    let _ = ctx;
+/// Keep the default inventory offline and compatible with the workbench.
+pub async fn tools(
+    actor: Option<&str>,
+    json: bool,
+    server: Option<String>,
+    tool: Option<String>,
+) -> Result<()> {
+    let defs = if let Some(server) = server {
+        let mut defs = std::collections::BTreeMap::new();
+        super::mcp_client::connect(&[server], actor, &mut defs).await?;
+        defs.into_values().collect()
+    } else {
+        super::mcp_stdio::tool_list()
+    };
+    if let Some(name) = tool {
+        let def = defs
+            .into_iter()
+            .find(|d| d["name"] == name)
+            .ok_or_else(|| anyhow!("unknown tool {name}"))?;
+        println!("{def}");
+        return Ok(());
+    }
     if json {
-        let rows: Vec<_> = super::mcp_stdio::TOOL_DEFS
+        let rows: Vec<_> = defs
             .iter()
-            .map(|(name, description, _)| serde_json::json!({"name": name, "description": description}))
+            .map(|d| serde_json::json!({"name": d["name"], "description": d["description"]}))
             .collect();
         println!("{}", serde_json::to_string(&rows)?);
         return Ok(());
     }
-    println!("local MCP tools (via `stateroot mcp-stdio`):");
-    for (name, description, _) in super::mcp_stdio::TOOL_DEFS {
+    for def in defs {
+        let name = def["name"].as_str().unwrap_or_default();
+        let description = def["description"].as_str().unwrap_or_default();
         let first = description.split('.').next().unwrap_or(description);
         println!("  {name} — {first}.");
     }

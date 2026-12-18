@@ -137,6 +137,62 @@ when they answer a question from the task. Repeating a page reads the same
 capture, even after a new handoff. Treat a missing or changed capture as
 incomplete and obtain the current full context through the usual resume path.
 
+## Code Mode and reuse
+
+StateRoot automatically offers a smaller catalog when it saves space. This
+works even with native tool search disabled. The server and tool names stay
+the same. Call that server's `sr_schema` with `{"tool":"plan_graph"}` for the
+original definition. Omit `tool` for prior outcomes on this checkout. A
+changed schema invalidates previous matches. Use the original interface if
+the helper is absent. Existing connections pick up changes on reconnect.
+For shell access use `stateroot mcp tools --tool NAME` for a local schema.
+Add `--actor HARNESS --server SERVER` to inspect an external stdio tool.
+Omit `--tool` to browse the server. `mcp scan` distinguishes compact
+launchers from native ones. HTTP, SSE, paginated catalogs and clients with
+their own private registrations retain native delivery.
+
+If `sr_code` is advertised, supply a short Rhai expression alongside the
+normal arguments. For example, call `plan_graph` with
+`{"sr_code":"data.ready.len()"}`. The filter sees the structured result,
+decoded single text block, or content array as `data`. It has no tool or
+shell access. Tool errors pass through. If a filter fails on a completed
+operation, inspect the original result and do not repeat a write.
+If StateRoot asks for a fresh catalog before dispatch, refresh `tools/list`
+and check the current definition before trying again. Code Mode stops on a
+catalog change. Check previously attempted calls before resuming a program.
+Usage history publishes new outcomes immediately. Repeated counts can lag
+briefly while a connection is open.
+
+For several calls in one step, send Rhai source to `stateroot mcp run`
+on stdin. Use named StateRoot readers directly. Example for another harness
+to reuse in this checkout:
+
+```sh
+stateroot --actor codex mcp run --save progress <<'RHAI'
+let graph = tool("plan_graph", #{});
+let handoffs = tool("handoff_list", #{limit:1});
+#{plans:graph.nodes.len(), ready:graph.ready.len(), handoffs:handoffs.total}
+RHAI
+stateroot mcp procedures
+stateroot --actor cursor mcp run --reuse progress
+```
+
+Use your actual harness for `--actor`. For an explicit, authorized global
+stdio connection add `--server NAME` on each run and call
+`tool("NAME/tool_name", #{...})`. Use the native harness for protected,
+interactive or remote connections. Check effects before replaying a
+procedure with `stateroot mcp procedures NAME`. A failed script does not
+roll back earlier calls. Scripts can
+make up to 32 calls. Use `--data` for JSON input. Only the explicitly saved
+program source and tool references persist with the procedure, so keep
+variable inputs out of its source. Carry the procedure name and necessary
+bindings in the existing continuation when transferring work.
+
+Use `stateroot mcp sync --dry-run` to check projections. For compatibility
+set `STATEROOT_MCP_MODE=full` in the launching environment and run
+`stateroot mcp sync` to restore native launches. Unset it and sync to
+resume automatic optimization.
+
 ## Progressive Skill reuse and source-linked authoring
 
 Without shell access, local MCP `skill_inspect` reads package identity and
