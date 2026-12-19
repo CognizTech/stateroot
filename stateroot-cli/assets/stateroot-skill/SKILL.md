@@ -52,6 +52,9 @@ before treating it as received or answered.
 
 ### Using federated tools efficiently
 
+StateRoot supplies its own tool descriptions and complete input schemas up
+front. Call them directly. Use `sr_schema` without arguments for usage history.
+
 Keep the native tool name and arguments. When a server offers `sr_schema`,
 ask it for the exact `tool` before guessing parameters, or omit the name to
 see previous use across harnesses. Use the advertised `sr_code` field to

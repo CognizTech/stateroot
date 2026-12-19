@@ -139,7 +139,9 @@ incomplete and obtain the current full context through the usual resume path.
 
 ## Code Mode and reuse
 
-StateRoot automatically offers a smaller catalog when it saves space. This
+StateRoot always provides its own complete tool definitions, including on
+portable bridges. It requests eager loading from clients that support it.
+Eligible third-party servers offer a smaller catalog when it saves space. This
 works even with native tool search disabled. The server and tool names stay
 the same. Call that server's `sr_schema` with `{"tool":"plan_graph"}` for the
 original definition. Omit `tool` for prior outcomes on this checkout. A

@@ -898,6 +898,7 @@ fn constrained_handoffs_keep_work_inline_and_continue_the_exact_capture() {
         project.path().canonicalize().unwrap()
     );
     assert!(claude.encode_utf16().count() <= 10_000);
+    assert!(claude.contains("stateroot skill show stateroot"));
     assert!(claude.contains("Check the merge direction"));
     assert!(contains_marid(&claude));
     assert!(claude.contains("Before acting, read required pages"));

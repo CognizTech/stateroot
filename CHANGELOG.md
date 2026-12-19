@@ -5,6 +5,15 @@ StateRoot is pre-1.0 and milestones land as minor versions.
 
 ## Unreleased
 
+## v0.2.24 — 2026-12-19
+
+- Restored complete descriptions and input schemas for StateRoot's own MCP
+  tools at connection time. StateRoot requests eager loading on clients that
+  support it. Code Mode and compact third-party catalogs remain available.
+- Pinned the built-in StateRoot skill in the resume list and added a direct
+  reference to the skill in startup context and harness instructions.
+- After updating, reconnect existing sessions to refresh their tool catalogs.
+
 ## v0.2.23 — 2026-12-18
 
 - StateRoot now offers smaller tool catalogs for eligible local MCP servers,

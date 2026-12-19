@@ -1527,6 +1527,7 @@ fn assemble_hook_context(
     }
     let mut full = identity.to_string();
     for section in [
+        super::resume::PRODUCT_SKILL_HINT,
         &scope,
         &checkpoint,
         &assignment,
@@ -1551,7 +1552,7 @@ fn assemble_hook_context(
     let recorded_plan = &work[plan_start..plan_end];
     let active_plan = recorded_plan.starts_with("## Active Plan");
     let mut working = vec![
-        identity.to_string(),
+        format!("{}\n\n{identity}", super::resume::PRODUCT_SKILL_HINT),
         scope,
         checkpoint,
         work[..plan_start].to_string(),

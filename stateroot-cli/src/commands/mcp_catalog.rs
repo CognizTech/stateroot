@@ -46,6 +46,15 @@ fn response(id: &Value, text: String, failed: bool) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":{"isError":failed,"content":[{"type":"text","text":text}]}})
 }
 
+fn lookup_tool() -> Value {
+    json!({
+        "name":LOOKUP,
+        "description":"Get full schema by exact tool name, or omit for prior usage. Optional sr_code filters a successful result with Rhai (data = JSON).",
+        "inputSchema":{"type":"object","properties":{"tool":{"type":"string"}}},
+        "annotations":{"readOnlyHint":true}
+    })
+}
+
 fn can_filter(def: &Value) -> bool {
     let schema = &def["inputSchema"];
     simple(schema)
@@ -115,6 +124,27 @@ impl Catalog {
         self.native = true;
     }
 
+    /// The product bridge owns its definitions. Keep every description and
+    /// schema constraint intact, even on hosts that load all tools eagerly.
+    pub fn advertise_stateroot(&mut self, tools: &mut Vec<Value>) {
+        self.passthrough();
+        if enabled() {
+            self.definitions = tools.clone();
+            self.native = false;
+            for tool in tools.iter_mut() {
+                if can_filter(tool) {
+                    tool["inputSchema"]["properties"][FILTER] = json!({"type":"string"});
+                }
+            }
+            tools.push(lookup_tool());
+        }
+        // Transport hint only. Keep it out of stored procedure/schema digests.
+        for tool in tools {
+            tool["_meta"]["anthropic/alwaysLoad"] = json!(true);
+        }
+    }
+
+    /// Only external server catalogs may be shortened.
     pub fn project(&mut self, tools: &mut Vec<Value>) {
         self.passthrough();
         if !enabled()
@@ -126,12 +156,7 @@ impl Catalog {
             return;
         }
         let mut compact: Vec<_> = tools.iter().map(thin).collect();
-        compact.push(json!({
-            "name":LOOKUP,
-            "description":"Get full schema by exact tool name, or omit for prior usage. Optional sr_code filters a successful result with Rhai (data = JSON).",
-            "inputSchema":{"type":"object","properties":{"tool":{"type":"string"}}},
-            "annotations":{"readOnlyHint":true}
-        }));
+        compact.push(lookup_tool());
         // A small catalog may cost less in its original form.
         if serde_json::to_vec(&compact).unwrap().len() < serde_json::to_vec(&tools).unwrap().len() {
             self.definitions = std::mem::replace(tools, compact);

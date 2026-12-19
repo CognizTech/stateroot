@@ -100,7 +100,7 @@ pub(super) async fn serve(ctx: &Ctx, route: Option<&super::plugin::Route>) -> an
     // Our own catalog is static. Clients may reuse a cached listing on
     // reconnect, including before their first tools/list on this connection.
     let mut advertised = tool_list();
-    catalog.project(&mut advertised);
+    catalog.advertise_stateroot(&mut advertised);
     loop {
         let line = tokio::select! {
             read = reader.next_line() => match read? {Some(line)=>line,None=>break},

@@ -30,7 +30,8 @@ fn skill_route(skill: &stateroot_core::skill_federation::DiscoveredSkill) -> Str
 
 /// Dedupe the federated skill list for the digest: the same package
 /// discovered from several scopes lists once (key: slug + route +
-/// description), discovery order preserved.
+/// description). Pin the built-in Skill before the display cap, preserving
+/// the relative discovery order of all other packages.
 fn dedup_skills(
     skills: &[stateroot_core::skill_federation::DiscoveredSkill],
 ) -> Vec<&stateroot_core::skill_federation::DiscoveredSkill> {
@@ -46,8 +47,17 @@ fn dedup_skills(
             out.push(skill);
         }
     }
+    if let Some(index) = out
+        .iter()
+        .position(|s| s.slug == "stateroot" && s.ownership_class == "statesmith_authored")
+    {
+        out[..=index].rotate_right(1);
+    }
     out
 }
+
+pub(crate) const PRODUCT_SKILL_HINT: &str =
+    "For StateRoot workflows, use the `stateroot` skill or `stateroot skill show stateroot`.";
 
 /// Render a handoff packet (`stateroot.handoff.v1`) as digest markdown,
 /// actionables-first: Next Actions → Open Questions / Failed Approaches →
@@ -1155,6 +1165,8 @@ skipping duplicate. If this session has no digest in context, pass --force to re
     };
     out.push_str(&format!("# StateRoot Resume — {name}\n\n"));
     out.push_str(&context_project_section(&ctx.cwd));
+    out.push_str(PRODUCT_SKILL_HINT);
+    out.push_str("\n\n");
     if handoff_corrupt {
         out.push_str(
             "**STATE DEGRADED — the current handoff is unreadable.** Run `stateroot handoff repair` (corrupt bytes are quarantined machine-locally; the newest valid history packet is restored when one exists). Everything below predates the corruption.\n\n",
@@ -1924,5 +1936,22 @@ mod tests {
         // No duplicates → identity.
         let unique = vec![skill("a", "claude", "active", "claude", "A")];
         assert_eq!(dedup_skills(&unique).len(), 1);
+        let mut many: Vec<_> = (0..45)
+            .map(|n| skill(&format!("a-{n}"), "codex", "active", "codex", "A"))
+            .collect();
+        let mut product = skill(
+            "stateroot",
+            "statesmith",
+            "active",
+            "statesmith",
+            "StateRoot",
+        );
+        product.ownership_class = "statesmith_authored".into();
+        many.push(product);
+        let pinned = dedup_skills(&many);
+        assert_eq!(pinned.len(), 46);
+        assert_eq!(pinned[0].slug, "stateroot");
+        assert_eq!(pinned[1].slug, "a-0");
+        assert_eq!(pinned[45].slug, "a-44");
     }
 }

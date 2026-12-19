@@ -154,40 +154,50 @@ fn eager_clients_keep_named_calls_and_reuse_checked_procedures() {
     let (config, home, project) = (config.path(), home.path(), project.path());
     init_project(config, home, project);
     let mut full = mcp_mode(config, home, project, "full");
-    let mut compact = mcp_client(config, home, project);
+    let mut automatic = mcp_client(config, home, project);
     let mut catalogs = Vec::new();
-    for client in [&mut full, &mut compact] {
+    for client in [&mut full, &mut automatic] {
         client.call(
             "initialize",
             json!({"clientInfo":{"name":"claude-code","version":"1"}}),
         );
         catalogs.push(client.call("tools/list", json!({}))["result"]["tools"].clone());
     }
-    assert!(catalogs[1].to_string().len() < catalogs[0].to_string().len());
+    let direct = catalogs[1].as_array().unwrap();
+    assert_eq!(direct.len(), catalogs[0].as_array().unwrap().len() + 1);
+    assert!(direct
+        .iter()
+        .all(|t| t["_meta"]["anthropic/alwaysLoad"] == true
+            && t["description"].as_str().is_some_and(|d| !d.is_empty())));
     for original in catalogs[0].as_array().unwrap() {
         let tool = &original["name"];
-        assert!(catalogs[1]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["name"] == *tool));
-        let exact = compact.call(
+        let mut advertised = direct.iter().find(|t| t["name"] == *tool).unwrap().clone();
+        assert_eq!(
+            advertised["inputSchema"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("sr_code"),
+            Some(json!({"type":"string"}))
+        );
+        assert_eq!(&advertised, original, "lost definition for {tool}");
+        let exact = automatic.call(
             "tools/call",
             json!({"name":"sr_schema","arguments":{"tool":tool}}),
         );
-        assert_eq!(McpClient::tool_text(&exact), *original);
+        advertised.as_object_mut().unwrap().remove("_meta");
+        assert_eq!(McpClient::tool_text(&exact), advertised);
     }
-    let graph = compact.call("tools/call", json!({"name":"plan_graph","arguments":{}}));
+    let graph = automatic.call("tools/call", json!({"name":"plan_graph","arguments":{}}));
     let count = McpClient::tool_text(&graph)["nodes"]
         .as_array()
         .unwrap()
         .len();
-    let reduced = compact.call(
+    let reduced = automatic.call(
         "tools/call",
         json!({"name":"plan_graph","arguments":{"sr_code":"data.nodes.len()"}}),
     );
     assert_eq!(McpClient::tool_text(&reduced), count);
-    let missing = compact.call(
+    let missing = automatic.call(
         "tools/call",
         json!({"name":"plan_inspect","arguments":{"id":"missing","sr_code":"42"}}),
     );

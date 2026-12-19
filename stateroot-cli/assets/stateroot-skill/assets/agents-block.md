@@ -1,5 +1,7 @@
 ## StateRoot
 
+For StateRoot workflows, use the `stateroot` skill or `stateroot skill show stateroot`.
+
 This project uses StateRoot for persistent, harness-neutral project state (`.stateroot/`). Follow this protocol mechanically, every session:
 
 1. **Consume the hook digest** on the first usable prompt. Automatic harnesses inject identity without a manual command. Only run `stateroot resume --harness <id>` if no StateRoot digest appeared. Manual resume is the last fallback — except in hook-less sessions (IDE/ACP integrations fire no hooks), where no digest ever arrives: there resume at session start is required, and `stateroot resume --force` after any context compaction re-anchors identity. Run it **unpiped and untruncated** — never `2>&1 | head -100`, `| tail`, or any line limiter. The full digest is the state of record.

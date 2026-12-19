@@ -152,7 +152,9 @@ degradation diagnostics; no hits plus an index error also sets `isError`.
 
 ### Compact MCP catalogs and local Code Mode
 
-Setup, install and MCP sync automatically adapt eligible local stdio launches.
+StateRoot advertises its own complete descriptions and input schemas up front.
+Clients retain control over tool availability and permissions. Setup, install
+and MCP sync automatically adapt eligible third-party stdio launches.
 Reconnect existing clients after an update. Use `stateroot mcp scan` to see
 the launcher for each registration. HTTP, SSE and paginated catalogs stay
 native. Small catalogs stay full when the compact form would take more space.
@@ -1518,7 +1520,8 @@ active plan, next actions, handoff fields) stays fully inline.
   and USER.md retain their separate full-injection contract.
 - **Federated Skills** — the same package discovered from several scopes
   lists once (deduped by slug + route + description); the header count and
-  the 40-line cap apply to the deduped list.
+  the 40-line cap apply to the deduped list. The built-in StateRoot skill
+  appears first when installed.
 - **Work-since-handoff overlay** — the observed conversation tail is the
   last 8 entries, each ≤ 400 chars with an ellipsis when cut (same bound in
   resume and hooks).
