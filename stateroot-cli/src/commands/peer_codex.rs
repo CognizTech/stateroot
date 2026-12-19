@@ -353,21 +353,12 @@ async fn bind_loaded_thread(thread: Value, socket: PathBuf) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn host(codex: &Path, args: &[OsString]) -> Result<()> {
-    // Only the editor's normal stdio app-server invocation is redirected.
-    let app_server = args.iter().position(|arg| arg == "app-server");
-    if !app_server.is_some_and(|i| {
-        args[i + 1..]
-            .iter()
-            .all(|arg| arg == "--analytics-default-enabled" || arg == "--stdio")
-    }) {
-        return Err(std::process::Command::new(codex).args(args).exec().into());
-    }
+pub(crate) async fn start_server(
+    mut command: Command,
+) -> Result<(tempfile::TempDir, PathBuf, tokio::process::Child)> {
     let dir = tempfile::Builder::new().prefix("sr-codex-").tempdir()?;
     let socket = dir.path().join("control.sock");
-    let mut command = Command::new(codex);
     command
-        .args(args.iter().filter(|arg| *arg != "--stdio"))
         .arg("--listen")
         .arg(format!("unix://{}", socket.display()))
         .stdin(Stdio::null())
@@ -386,6 +377,22 @@ pub(crate) async fn host(codex: &Path, args: &[OsString]) -> Result<()> {
         );
         sleep(Duration::from_millis(25)).await;
     }
+    Ok((dir, socket, server))
+}
+
+pub(crate) async fn host(codex: &Path, args: &[OsString]) -> Result<()> {
+    // Only the editor's normal stdio app-server invocation is redirected.
+    let app_server = args.iter().position(|arg| arg == "app-server");
+    if !app_server.is_some_and(|i| {
+        args[i + 1..]
+            .iter()
+            .all(|arg| arg == "--analytics-default-enabled" || arg == "--stdio")
+    }) {
+        return Err(std::process::Command::new(codex).args(args).exec().into());
+    }
+    let mut command = Command::new(codex);
+    command.args(args.iter().filter(|arg| *arg != "--stdio"));
+    let (_dir, socket, mut server) = start_server(command).await?;
     let mut ws = timeout(RPC_TIMEOUT, connect(&socket)).await??;
     let (input, mut lines) = mpsc::channel(32);
     std::thread::spawn(move || {

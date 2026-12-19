@@ -1920,3 +1920,132 @@ fn claude_rewake_requires_exact_native_transcript_evidence() {
     hook("SessionStart", None).assert().success();
     hook("FileChanged", Some(signal)).assert().code(2);
 }
+
+#[cfg(unix)]
+#[test]
+fn independent_peer_binds_the_new_conversation_once_on_the_selected_fork() {
+    use serde_json::Value;
+    use std::os::unix::fs::PermissionsExt;
+    let (config, user) = homes();
+    let base = tempfile::tempdir().unwrap();
+    let trunk = base.path().join("project");
+    let fork = base.path().join("peer work");
+    let bin = base.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    init_project(config.path(), user.path(), &trunk);
+    let program = bin.join("claude");
+    // Use an actual receiving hook. The harness gets a fixed startup
+    // instruction. Only the targeted inbox should carry the original text.
+    std::fs::write(
+        &program,
+        r#"#!/bin/sh
+set -eu
+test -t 0 && exit 9
+case "$*" in *private-opening*|*bypassPermissions*|*--print*) exit 10;; esac
+echo started >> launches
+# Another hook with the public request ID cannot claim the message.
+STATEROOT_PEER_START="${STATEROOT_PEER_START%%:*}:wrong" "$TEST_CLI" peer join --harness claude --session other-chat > /dev/null
+printf '{"session_id":"%s","hook_event_name":"SessionStart"}' "$SESSION" |
+  "$TEST_CLI" hook session_start --harness claude-code > opening
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cmd = |dir: &Path| {
+        let mut c = stateroot(config.path(), user.path(), dir);
+        c.env(
+            "PATH",
+            std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                .unwrap(),
+        )
+        .env("TEST_CLI", assert_cmd::cargo::cargo_bin("stateroot"))
+        .env("SESSION", "new-independent-chat")
+        .env_remove("STATEROOT_PEER_START");
+        c
+    };
+    let run = |dir: &Path, args: &[&str]| -> Value {
+        let mut c = cmd(dir);
+        let out = c.arg("peer").args(args).arg("--json").assert().success();
+        serde_json::from_slice(&out.get_output().stdout).unwrap()
+    };
+    cmd(&trunk)
+        .args(["snap", "--reason", "base"])
+        .assert()
+        .success();
+    let root = stateroot_core::roots::latest_root(&trunk).unwrap().unwrap();
+    cmd(&trunk)
+        .args(["fork", &root, "--name", "backend", "--worktree"])
+        .arg(&fork)
+        .assert()
+        .success();
+    let sender = run(
+        &trunk,
+        &["join", "--harness", "codex", "--session", "sender"],
+    );
+    let from = sender["peer"]["address"].as_str().unwrap();
+    let previous = run(
+        &fork,
+        &["join", "--harness", "claude", "--session", "old-chat"],
+    );
+    let request = "8135e85a-18d5-4b61-8021-67dc51d2893d";
+    let args = [
+        "create",
+        "--to",
+        "claude",
+        "--as",
+        from,
+        "--request-id",
+        request,
+        "--foreground",
+        "--fork",
+        "backend",
+        "private-opening",
+    ];
+    let first = run(&trunk, &args);
+    assert_eq!(first["state"], "exited");
+    assert_eq!(first["peer"]["fork"], "backend");
+    assert_eq!(first["peer"]["session"], "new-independent-chat");
+    assert_ne!(first["peer"]["address"], previous["peer"]["address"]);
+    assert_eq!(first["delivery_state"], "presented");
+    let opening = std::fs::read_to_string(fork.join("opening")).unwrap();
+    assert_eq!(opening.matches("private-opening").count(), 1);
+    assert_eq!(run(&trunk, &args), first);
+    assert_eq!(
+        std::fs::read_to_string(fork.join("launches")).unwrap(),
+        "started\n"
+    );
+    let thread = first["thread"].as_str().unwrap();
+    let address = first["peer"]["address"].as_str().unwrap();
+    run(&fork, &["reply", thread, "done", "--as", address]);
+    assert_eq!(
+        run(&trunk, &["status", request])["delivery_state"],
+        "answered"
+    );
+    let mut changed = args;
+    *changed.last_mut().unwrap() = "changed";
+    cmd(&trunk).arg("peer").args(changed).assert().failure();
+    let mut stale = args;
+    stale[6] = "1faa217d-74f0-44ef-bbe6-86c8c9cdf93a";
+    cmd(&trunk)
+        .env("SESSION", "old-chat")
+        .arg("peer")
+        .args(stale)
+        .assert()
+        .failure();
+    assert_eq!(run(&trunk, &["status", stale[6]])["state"], "failed");
+    cmd(&trunk).arg("peer").args(stale).assert().failure();
+    assert_eq!(
+        std::fs::read_to_string(fork.join("launches")).unwrap(),
+        "started\nstarted\n"
+    );
+    let inbox = run(
+        &fork,
+        &[
+            "inbox",
+            "--as",
+            previous["peer"]["address"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(inbox, serde_json::json!([]));
+    assert!(!trunk.join("launches").exists());
+}

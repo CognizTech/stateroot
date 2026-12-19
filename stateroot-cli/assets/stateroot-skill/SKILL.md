@@ -30,7 +30,7 @@ For “What can StateRoot do?” or a complete overview, cover these capability 
 | Shared knowledge | Retain facts, scoped preferences, native memories, instruction rules and a compiled wiki; recall indexed and bounded fresh evidence | [Recall](references/protocol.md#raw-evidence-in-recall), [learnings](references/learnings.md) |
 | Skills and tools | Discover complete packages, read exact resources, author evidence-linked procedures and use another harness's native capability through delegation | [Skill reuse](references/protocol.md#progressive-skill-reuse-and-source-linked-authoring) |
 | Plans and dependencies | Record and hand off plans, inspect prerequisites/assignments, identify ready or blocked work and advance existing authorized bindings | [Dependency execution](references/protocol.md#dependency-execution) |
-| Agent-to-agent communication | Coordinate with an existing session across forks, receive its reply, or forward a notice to an exact session in another local project | [Peer messaging](#ask-an-existing-agent-session), [project routing](#route-work-across-local-projects) |
+| Agent-to-agent communication | Start an independent conversation, coordinate with an existing session across forks, receive its reply, or forward a notice to another local project | [New conversation](#start-an-independent-peer), [peer messaging](#ask-an-existing-agent-session), [project routing](#route-work-across-local-projects) |
 | Parallel work | Give agents independent fork worktrees and plan ownership; park/reopen retained work, observe and reconcile delegation | [Fork integration](#integrating-parallel-forks-appointed-coordinator) |
 | Versioned project state | Snapshot uncommitted files and project state, compare roots, restore earlier work and merge fork lineages while preserving ordinary Git branches | [Lineage](references/protocol.md#work-state-lineage-snap--revert--fork) |
 | Evidence and recovery | Inspect receipts, bind command results to source, retain interrupted-work evidence and distinguish unknown/degraded states from success | [Verification](references/protocol.md#verification-and-publication) |
@@ -190,6 +190,21 @@ When your host cannot provide the exact session in those hooks, pass your own
 registered peer address with `--as <address>`. The notice uses normal peer
 delivery, including the Cursor Desktop prompt fallback. Continue independent
 work while the worker runs. Inspect the retained outcome when it returns.
+
+### Start an independent peer
+
+When the user wants a **fresh conversation** that stays open for follow-ups,
+run `stateroot peer create --to <harness> '<opening question>' --as <self> --request-id <uuid> --json`.
+Use a fresh UUID per conversation and reuse it unchanged on an uncertain retry.
+Use `--notify` for a one-way opening or `--fork <name>` for an existing live
+fork. The default shares your checkout. For isolated edits, create the fork
+first. Keep using `delegate` for bounded jobs and `peer ask` for an existing
+conversation. A queued message alone is no reason to start a second agent.
+
+Check `stateroot peer status <uuid> --json` until the new session registers or
+reports a problem. Report the exact peer address, thread and terminal attach
+command when available. Reuse that address for follow-ups. A terminal launch
+does not prove delivery. See [launch requirements](references/protocol.md#independent-peer-conversations).
 
 ### Ask an existing agent session
 

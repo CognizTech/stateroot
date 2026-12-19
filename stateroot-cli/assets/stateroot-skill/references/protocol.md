@@ -137,6 +137,27 @@ when they answer a question from the task. Repeating a page reads the same
 capture, even after a new handoff. Treat a missing or changed capture as
 incomplete and obtain the current full context through the usual resume path.
 
+## Independent peer conversations
+
+`peer create` launches an installed interactive Claude Code, Codex, Command Code,
+Pi, Gemini CLI, CodeBuddy or OpenCode client. The receiving client needs its
+StateRoot integration installed. It keeps its own model, credentials, trust
+prompts and tool permissions. The opening message stays in StateRoot until
+the native conversation identifies itself. Startup can require first-run
+setup in the new terminal. Never guess a recipient from the newest registration.
+
+On Linux, WSL and macOS the detached terminal uses tmux. Give the user the
+reported attach command. Detach with Ctrl+B then D. Windows opens a console.
+`--foreground` uses the caller's terminal and waits for the client to close.
+Exit the native client to finish the session and release the checkout lease.
+Later mail follows the normal harness wake rules. Unix Codex peers created
+this way use a private native app server and require Unix socket support.
+
+Use `peer status <uuid>` to distinguish a pending launch, a registered session,
+and exit or interruption. Inspect the original exchange with `peer show`
+before replacing a failed or interrupted session. Launches stay inside this
+project. A notice to another project still requires its exact existing peer.
+
 ## Code Mode and reuse
 
 StateRoot always provides its own complete tool definitions, including on

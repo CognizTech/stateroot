@@ -15,6 +15,39 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use stateroot_core::skill_federation::{build_launch_argv_from_spec, DelegationSpec};
 
+/// Node-based programs on Windows commonly ship a .cmd shim next to
+/// the extensionless Unix launcher. CreateProcess only tries .exe by default.
+pub(super) fn program(program: &std::ffi::OsStr) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        use std::{env, path::Path};
+        let path = Path::new(program);
+        let mut resolved = path.to_owned();
+        if path.extension().is_none() {
+            let search = env::var_os("PATH").unwrap_or_default();
+            let dirs = if path.components().count() == 1 {
+                env::split_paths(&search)
+                    .filter(|d| d.is_absolute())
+                    .collect::<Vec<_>>()
+            } else {
+                vec![std::path::PathBuf::new()]
+            };
+            if let Some(exe) = dirs
+                .into_iter()
+                .flat_map(|dir| {
+                    ["exe", "com", "cmd", "bat"].map(|ext| dir.join(path).with_extension(ext))
+                })
+                .find(|p| p.is_file())
+            {
+                resolved = exe;
+            }
+        }
+        resolved
+    }
+    #[cfg(not(windows))]
+    program.into()
+}
+
 /// Launch policy layered onto a registry delegation spec.
 #[derive(Debug, Default)]
 pub struct LaunchPolicy {

@@ -199,6 +199,12 @@ impl Mailbox {
         &self.project_id
     }
 
+    /// A launch belongs to the whole local project, including registered
+    /// worktrees. It is separate from the per-session mailbox directories.
+    pub fn launch_path(&self, id: Uuid) -> PathBuf {
+        self.directory.join("launches").join(format!("{id}.json"))
+    }
+
     fn address(&self, harness: &str, session: &str, fork: Option<&str>) -> String {
         Self::project_address(&self.project_id, harness, session, fork)
     }

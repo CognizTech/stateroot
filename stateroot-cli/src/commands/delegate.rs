@@ -266,7 +266,7 @@ fn reassign(ctx: &Ctx, args: &DelegateArgs, id: &str, to: &str, json_out: bool) 
 
 /// Resolve the named harness to (id, command, delegation spec) or a loud
 /// error listing the cli-mode harnesses (delegate fails loudly, unlike init).
-fn resolve(
+pub(super) fn resolve(
     name: &str,
 ) -> Result<(
     String,

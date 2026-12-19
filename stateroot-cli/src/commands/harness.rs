@@ -92,6 +92,15 @@ pub fn run(
         return Ok(());
     }
 
+    with_execution(ctx, |env| {
+        launch(ctx, &id, Command::new(command).args(args).envs(env))
+    })
+}
+
+pub(super) fn with_execution(
+    ctx: &Ctx,
+    run: impl FnOnce(Vec<(String, String)>) -> Result<()>,
+) -> Result<()> {
     // Direct native launches share delegation's qualified lifetime/overrides.
     // Dry-run above is read-only; external native configuration stays native.
     let (storage, _execution_lease) = if stateroot_core::local_store::is_stateroot_dir(&ctx.cwd) {
@@ -116,15 +125,18 @@ pub fn run(
         .as_ref()
         .map(|storage| storage.environment())
         .unwrap_or_default();
-    let result = Command::new(command)
-        .args(args)
-        .envs(environment)
-        .current_dir(&ctx.cwd)
-        .status();
+    let result = run(environment);
     if let Some(storage) = storage {
         let _ = storage.finish();
     }
-    let status = result.with_context(|| format!("launching {id} via `{command}`"))?;
+    result
+}
+
+pub(super) fn launch(ctx: &Ctx, id: &str, command: &mut Command) -> Result<()> {
+    let status = command
+        .current_dir(&ctx.cwd)
+        .status()
+        .with_context(|| format!("launching {id} via {:?}", command.get_program()))?;
     if !status.success() {
         anyhow::bail!("{id} exited with {status}");
     }

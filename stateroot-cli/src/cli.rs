@@ -57,7 +57,7 @@ pub enum Command {
     Import(ImportArgs),
     /// Canonical session store (sync/list/show/purge) and cross-harness transfer.
     Session(SessionArgs),
-    /// Ask another existing project session a question or return its answer
+    /// Start an independent conversation or exchange messages with an existing peer
     Peer(PeerArgs),
     /// Central plan artifacts + lifecycle (record/list/show/approve/activate/done/abandon).
     Plan(PlanArgs),
@@ -291,8 +291,35 @@ pub struct PeerArgs {
     pub action: PeerAction,
 }
 
+#[derive(Debug, Args)]
+pub struct CreatePeer {
+    /// Interactive CLI (claude, codex, commandcode, pi, gemini, codebuddy or opencode)
+    #[arg(long)]
+    pub to: String,
+    /// Opening message, delivered through the new session's own inbox
+    pub message: String,
+    /// Target an existing live fork instead of the sender's checkout
+    #[arg(long)]
+    pub fork: Option<String>,
+    /// Send a one-way notice instead of requesting an answer
+    #[arg(long)]
+    pub notify: bool,
+    /// Retry the same launch and message without opening another chat
+    #[arg(long)]
+    pub request_id: Option<uuid::Uuid>,
+    /// Keep the new conversation in this terminal
+    #[arg(long)]
+    pub foreground: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum PeerAction {
+    /// Start a fresh interactive conversation and send its opening question
+    Create(CreatePeer),
+    /// Inspect an independent conversation's launch and opening exchange
+    Status { request_id: uuid::Uuid },
+    #[command(hide = true)]
+    HostConversation { request_id: uuid::Uuid },
     /// List registered sessions in this project and its forks
     List,
     /// Register the current session, or recover its existing address

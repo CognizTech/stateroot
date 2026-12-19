@@ -259,6 +259,36 @@ publication contract and immediate activation.
 
 ## `stateroot peer`
 
+To ask for a fresh conversation, tell your agent “Start a new Claude Code
+conversation on the backend fork. Ask it to check the API and keep it open
+so I can join.” The conversation gets its own native session ID and mailbox.
+You can keep talking to the same peer after the first answer.
+
+For an agent with a registered sender address, the corresponding commands are
+
+```bash
+stateroot peer create --to claude --fork backend --as "$self" --request-id "$uuid" 'How should the API handle an empty result?' --json
+stateroot peer status "$uuid" --json
+stateroot peer show "$thread"
+```
+
+`--request-id` is an optional UUID. Reuse it with identical inputs to recover
+the same launch. `--notify` makes the opening a one-way notice. Omit `--fork`
+to share the current checkout, or name a materialized fork of this project.
+The new terminal uses the harness's ordinary interactive permissions and
+reserves its checkout for the life of the conversation. Check `delivery_state`
+separately from launch status. The first question arrives through the receiving
+session's StateRoot hooks, and subsequent messages use its exact peer address.
+
+Launch targets are Claude Code, Codex, Command Code, Pi, Gemini CLI, CodeBuddy
+and OpenCode. Install their StateRoot integrations first. Linux, WSL and macOS
+use a detached tmux session. Run the returned attach command to join and
+press Ctrl+B then D to detach. Windows opens a console. Use `--foreground`
+in a dedicated terminal to run there instead. If registration is pending,
+check the terminal for native sign-in or trust prompts. Exit the client
+normally when finished. Unix Codex launches require support for the native
+app server and `--remote unix://PATH`.
+
 Use `peer` to ask a question of an existing agent session on the same project or
 another registered fork. Each agent continues its own assignment. The reply
 returns to the session that asked, even when several sessions use the same harness.

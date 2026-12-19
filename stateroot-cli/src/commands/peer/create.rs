@@ -1,0 +1,422 @@
+//! An interactive peer has a native conversation and no delegation outcome.
+//! The opening message stays local until a hook from this launch supplies a
+//! fresh native ID. Never pick the newest registration or resume a prior chat.
+use crate::commands::{delegate, harness, Ctx};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use stateroot_core::{
+    local_store, path_identity,
+    peers::{DeliveryMode, Mailbox, Peer},
+    roots, safe_io,
+    skill_federation::{build_launch_argv_from_spec, normalize_harness},
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+use uuid::Uuid;
+
+const START: &str = "STATEROOT_PEER_START";
+const PROMPT: &str = "Start an independent StateRoot conversation. Handle the opening peer message from your project context once. If missing, check your own StateRoot peer inbox once. Stay available for follow-ups.";
+
+#[derive(Serialize, Deserialize)]
+struct Launch {
+    from: Peer,
+    harness: String,
+    checkout: PathBuf,
+    fork: Option<String>,
+    notify: bool,
+    foreground: bool,
+    message: String,
+    state: String,
+    // The public retry key alone must never select the receiving conversation.
+    ticket: Option<String>,
+    session: Option<String>,
+    thread: Option<String>,
+    socket: Option<PathBuf>,
+    error: Option<String>,
+}
+
+impl Launch {
+    fn read(mail: &Mailbox, id: Uuid) -> Result<Self> {
+        let bytes = fs::read(mail.launch_path(id))
+            .with_context(|| format!("no readable peer launch {id} in this project"))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn save(&self, mail: &Mailbox, id: Uuid) -> Result<()> {
+        safe_io::atomic_replace_json(&mail.launch_path(id), &serde_json::to_value(self)?)?;
+        Ok(())
+    }
+
+    fn validate(&self, cwd: &Path) -> Result<()> {
+        ensure!(
+            path_identity::same_directory(&self.checkout, cwd)?
+                && local_store::fork_context(cwd).map(|f| f.fork) == self.fork,
+            "peer launch belongs to a different checkout"
+        );
+        if let Some(fork) = &self.fork {
+            roots::validate_fork_execution(&roots::retained_storage_owner(cwd)?, fork, cwd)?;
+        }
+        Ok(())
+    }
+}
+
+fn lock(mail: &Mailbox, id: Uuid) -> Result<safe_io::ResourceLock> {
+    Ok(safe_io::ResourceLock::acquire(
+        mail.launch_path(id).with_extension("lock"),
+    )?)
+}
+
+fn host_guard(mail: &Mailbox, id: Uuid) -> Result<Option<safe_io::ResourceMutationGuard>> {
+    Ok(safe_io::ResourceMutationGuard::acquire(
+        mail.launch_path(id).with_extension("host"),
+    )?)
+}
+
+// Use the registry's executable resolution and interactive skill policy.
+// A delegation's print mode, autonomy flags and exit contract do not apply.
+fn native(id: &str) -> Result<Command> {
+    let prompt_flag = match id {
+        "codex" | "claude" | "pi" | "commandcode" | "codebuddy" => None,
+        "gemini" => Some("--prompt-interactive"),
+        "opencode" => Some("--prompt"),
+        _ => anyhow::bail!(
+            "no independent launch adapter for {id}. Use peer ask for an existing session."
+        ),
+    };
+    let (_, _, spec) = delegate::resolve(id)?;
+    let argv =
+        build_launch_argv_from_spec(&spec, None, &[], false).context("no interactive launcher")?;
+    let mut command = Command::new(crate::commands::harness_cli::program(argv[0].as_ref()));
+    command.args(&argv[1..]).args(prompt_flag);
+    Ok(command)
+}
+
+fn terminal(id: Uuid, dir: &Path) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    #[cfg(unix)]
+    {
+        // Multiple argv entries select direct exec in tmux. A private server
+        // also prevents inheriting a different session's launch environment.
+        let status = Command::new("tmux")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .current_dir(dir)
+            .args([
+                "-L",
+                &socket(id),
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-s",
+                "peer",
+                "--",
+            ])
+            .arg(exe)
+            .args(["peer", "host-conversation", &id.to_string()])
+            .status()
+            .context("starting an independent terminal requires tmux or --foreground")?;
+        ensure!(
+            status.success(),
+            "tmux could not open the peer terminal ({status})"
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new(exe)
+            .current_dir(dir)
+            .args(["peer", "host-conversation", &id.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x00000010) // CREATE_NEW_CONSOLE
+            .spawn()
+            .context("opening independent peer console")?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn socket(id: Uuid) -> String {
+    format!("sr-{}", id.simple())
+}
+
+/// Runs in the new terminal. The ordinary harness launcher owns admission,
+/// build storage and the checkout execution lease for the entire session.
+pub(super) fn host(ctx: &Ctx, mail: &Mailbox, id: Uuid) -> Result<()> {
+    let _live = host_guard(mail, id)?.context("this conversation already has a terminal host")?;
+    let ticket = Uuid::new_v4().simple().to_string();
+    let mut item = {
+        let _guard = lock(mail, id)?;
+        let mut item = Launch::read(mail, id)?;
+        ensure!(item.state == "reserved", "peer launch already started");
+        item.state = "starting".into();
+        item.ticket = Some(ticket.clone());
+        item.save(mail, id)?;
+        item
+    };
+    let run = item.validate(&ctx.cwd).and_then(|()| {
+        harness::with_execution(ctx, |env| {
+            let mut cmd = native(&item.harness)?;
+            cmd.env(START, format!("{id}:{ticket}")).envs(env);
+            // Native agents launched by another agent must not inherit its
+            // thread identity. Keep user-configured settings and credentials.
+            for key in ["CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE"] {
+                cmd.env_remove(key);
+            }
+            #[cfg(windows)]
+            if !item.foreground {
+                cmd.stdin(fs::File::open("CONIN$")?)
+                    .stdout(fs::OpenOptions::new().write(true).open("CONOUT$")?)
+                    .stderr(fs::OpenOptions::new().write(true).open("CONOUT$")?);
+            }
+            #[cfg(unix)]
+            if item.harness == "codex" {
+                // One private native server per new conversation. A pre-existing
+                // daemon would inherit the wrong environment and session owner.
+                cmd.arg("app-server").current_dir(&ctx.cwd);
+                let (_dir, socket, mut server) = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current()
+                        .block_on(crate::commands::peer_codex::start_server(cmd.into()))
+                })?;
+                {
+                    let _guard = lock(mail, id)?;
+                    item.socket = Some(socket.clone());
+                    item.save(mail, id)?;
+                }
+                let mut tui = native("codex")?;
+                tui.env_remove("CODEX_THREAD_ID")
+                    .arg("--remote")
+                    .arg(format!("unix://{}", socket.display()))
+                    .arg(PROMPT);
+                let result = harness::launch(ctx, &item.harness, &mut tui);
+                let _ = server.start_kill();
+                return result;
+            }
+            #[cfg(windows)]
+            if item.harness == "codex" {
+                cmd.arg("--no-daemon");
+            }
+            harness::launch(ctx, &item.harness, cmd.arg(PROMPT))
+        })
+    });
+    let _guard = lock(mail, id)?;
+    item = Launch::read(mail, id)?;
+    item.ticket = None;
+    item.state = if run.is_ok() && item.thread.is_some() {
+        "exited"
+    } else {
+        "failed"
+    }
+    .into();
+    item.error = run.as_ref().err().map(|e| format!("{e:#}"));
+    if item.thread.is_none() && item.error.is_none() {
+        item.error =
+            Some("harness exited before registration; check StateRoot hook installation".into());
+    }
+    item.save(mail, id)?;
+    run?;
+    ensure!(item.thread.is_some(), "harness exited before registration");
+    Ok(())
+}
+
+/// Invoked by a real hook or the managed receiver's own peer join.
+pub(crate) fn register(mail: &Mailbox, dir: &Path, harness: &str, session: &str) -> Result<Peer> {
+    let launch = std::env::var(START).ok();
+    let Some((id, ticket)) = launch
+        .as_deref()
+        .and_then(|v| v.split_once(':'))
+        .and_then(|(key, ticket)| Some((Uuid::parse_str(key).ok()?, ticket)))
+    else {
+        return Ok(mail.join(harness, session)?);
+    };
+    // Once bound, subsequent hooks only need the ordinary peer registration.
+    if !mail.launch_path(id).is_file() || Launch::read(mail, id)?.state != "starting" {
+        return Ok(mail.join(harness, session)?);
+    }
+    let _guard = lock(mail, id)?;
+    let mut item = Launch::read(mail, id)?;
+    if item.state != "starting"
+        || item.ticket.as_deref() != Some(ticket)
+        || item.harness != normalize_harness(harness)
+    {
+        return Ok(mail.join(harness, session)?);
+    }
+    item.validate(dir)?;
+    ensure!(
+        host_guard(mail, id)?.is_none(),
+        "this launch no longer has a terminal host"
+    );
+    if let Some(expected) = &item.session {
+        ensure!(
+            expected == session,
+            "launch already bound to another native conversation"
+        );
+    } else {
+        ensure!(
+            !mail
+                .peers()?
+                .iter()
+                .any(|p| p.harness == item.harness && p.session == session),
+            "refusing to deliver a new conversation to an existing session"
+        );
+        item.session = Some(session.into());
+        item.save(mail, id)?;
+    }
+    let target = mail.join(harness, session)?;
+    if let Some(socket) = &item.socket {
+        mail.bind_codex_socket(&target.address, socket)?;
+    }
+    let source = Mailbox::open(&mail.checkout(&item.from)?)?;
+    let msg = source.start(
+        &item.from,
+        &target.address,
+        &item.message,
+        id,
+        DeliveryMode::Followup,
+        item.notify,
+    )?;
+    item.thread = Some(msg.thread);
+    // The exchange now owns the only copy of the opening text.
+    item.message.clear();
+    item.ticket = None;
+    item.state = "registered".into();
+    item.save(mail, id)?;
+    Ok(target)
+}
+
+pub(super) fn status(mail: &Mailbox, id: Uuid) -> Result<(Value, String)> {
+    let mut item = Launch::read(mail, id)?;
+    if matches!(item.state.as_str(), "starting" | "registered") && host_guard(mail, id)?.is_some() {
+        item = Launch::read(mail, id)?;
+        if matches!(item.state.as_str(), "starting" | "registered") {
+            item.state = "interrupted".into();
+            item.error = Some("The terminal host exited without recording a final status. Check the native conversation before creating another.".into());
+        }
+    }
+    let mut data = json!({"request_id":id.to_string(),"state":item.state,"harness":item.harness,
+        "fork":item.fork,"checkout":item.checkout,"thread":item.thread,"error":item.error});
+    let mut text = format!("Peer launch {id} {} ({})", item.state, item.harness);
+    if let Some(thread) = &item.thread {
+        let exchange = mail.thread(thread)?;
+        let peer = mail.resolve_recipient(&exchange.question.message.to)?;
+        let delivery = if exchange.reply.is_some() {
+            "answered"
+        } else {
+            exchange.question.state
+        };
+        text.push_str(&format!(
+            "\nPeer {} · session {}\nExchange {} ({})",
+            peer.address, peer.session, thread, delivery
+        ));
+        data["peer"] = json!(peer);
+        data["delivery_state"] = json!(delivery);
+    }
+    if let Some(err) = item.error {
+        text.push_str(&format!("\n{err}"));
+    } else if item.thread.is_none() {
+        text.push_str(&format!(
+            "\nWaiting for native registration. Inspect with stateroot peer status {id}"
+        ));
+    }
+    #[cfg(unix)]
+    if !item.foreground && matches!(item.state.as_str(), "reserved" | "starting" | "registered") {
+        let attach = format!("tmux -L {} attach -t peer", socket(id));
+        text.push_str(&format!("\nJoin the terminal with {attach}"));
+        data["attach"] = json!(attach);
+    }
+    Ok((data, text))
+}
+
+pub(super) async fn start(
+    ctx: &Ctx,
+    mail: &Mailbox,
+    from: Peer,
+    args: crate::cli::CreatePeer,
+) -> Result<(Value, String)> {
+    let id = args.request_id.unwrap_or_else(Uuid::now_v7);
+    ensure!(!args.message.trim().is_empty(), "a peer message needs text");
+    let target = normalize_harness(&args.to);
+    let fork = args.fork.or_else(|| from.fork.clone());
+    let path = mail.launch_path(id);
+    let checkout = {
+        let _guard = lock(mail, id)?;
+        if path.try_exists()? {
+            let prior = Launch::read(mail, id)?;
+            let original = match &prior.thread {
+                Some(thread) => mail.thread(thread)?.question.message.text,
+                None => prior.message,
+            };
+            ensure!(
+                prior.from.address == from.address
+                    && prior.harness == target
+                    && original == args.message
+                    && prior.notify == args.notify
+                    && prior.fork == fork
+                    && prior.foreground == args.foreground,
+                "this request id belongs to another peer launch"
+            );
+            return status(mail, id);
+        }
+        native(&target)?;
+        let dir = if fork == from.fork {
+            ctx.cwd.clone()
+        } else {
+            let owner = roots::retained_storage_owner(&ctx.cwd)?;
+            roots::registered_worktree_path(&owner, fork.as_deref().unwrap())
+                .context("unknown fork or no live worktree")?
+        };
+        let item = Launch {
+            from,
+            harness: target,
+            checkout: dir.clone(),
+            fork,
+            notify: args.notify,
+            foreground: args.foreground,
+            message: args.message,
+            state: "reserved".into(),
+            ticket: None,
+            session: None,
+            thread: None,
+            socket: None,
+            error: None,
+        };
+        item.validate(&dir)?;
+        ensure!(
+            Mailbox::open(&dir)?.project_id() == mail.project_id(),
+            "peer launch crosses project boundary"
+        );
+        item.save(mail, id)?;
+        dir
+    };
+    if args.foreground {
+        let mut target = ctx.clone();
+        target.cwd = checkout;
+        host(&target, mail, id)?;
+    } else {
+        if let Err(error) = terminal(id, &checkout) {
+            let _guard = lock(mail, id)?;
+            let mut item = Launch::read(mail, id)?;
+            if item.state == "reserved" {
+                item.error = Some(format!("{error:#}"));
+                item.state = "failed".into();
+                item.save(mail, id)?;
+            }
+            return Err(error.context(format!("launch {id}")));
+        }
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let current = Launch::read(mail, id)?;
+            if current.thread.is_some() || current.state == "failed" {
+                break;
+            }
+        }
+    }
+    status(mail, id)
+}

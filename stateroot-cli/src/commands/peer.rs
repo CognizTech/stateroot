@@ -6,6 +6,8 @@ use stateroot_core::peers::{DeliveryMode, Kind, Mailbox, Message, Peer};
 use std::io::{BufRead, Write};
 use std::path::Path;
 
+pub(super) mod create;
+
 const WAKE_NOT_CONFIRMED: &str = "Queued for the receiving session. No native wake was confirmed.";
 
 fn hook_delivery_detail(harness: &str) -> Option<&'static str> {
@@ -31,7 +33,7 @@ pub(super) fn observed(
         return Ok(None);
     };
     let mail = Mailbox::open(project)?;
-    let peer = mail.join(harness, id)?;
+    let peer = create::register(&mail, project, harness, id)?;
     Ok(Some((mail, peer)))
 }
 
@@ -383,6 +385,21 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
             }
             Ok(())
         }
+        PeerAction::HostConversation { request_id } => create::host(ctx, &mail, request_id),
+        PeerAction::Create(params) => {
+            let (data, text) = create::start(ctx, &mail, own()?, params).await?;
+            let failed = matches!(data["state"].as_str(), Some("failed" | "interrupted"));
+            print(data, text)?;
+            ensure!(
+                !failed,
+                "independent peer launch did not finish successfully"
+            );
+            Ok(())
+        }
+        PeerAction::Status { request_id } => {
+            let (data, text) = create::status(&mail, request_id)?;
+            print(data, text)
+        }
         PeerAction::List => {
             let peers = mail.peers()?;
             let rows = peers
@@ -404,7 +421,7 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                 actor.is_none_or(|actor| actor == harness),
                 "actor and peer harness differ"
             );
-            let peer = mail.join(&harness, &session)?;
+            let peer = create::register(&mail, &ctx.cwd, &harness, &session)?;
             print(
                 json!({"peer":peer,"inbox_directory":mail.pending_dir(&peer)?,"receive_modes":true,"receive_thread":true,"receive_attempts":true}),
                 format!(

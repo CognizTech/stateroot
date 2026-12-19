@@ -330,7 +330,7 @@ pub(super) async fn hook(payload: &Value, cwd_waiter: bool) -> Result<u8> {
         return Ok(0);
     };
     let mail = Mailbox::open(&root)?;
-    let peer = mail.join("claude-code", session)?;
+    let peer = super::peer::create::register(&mail, &root, "claude-code", session)?;
     let dir = receiver_dir(&mail, &peer)?;
     let signal = dir.join(SIGNAL);
     let watch = dir.join(WATCH);

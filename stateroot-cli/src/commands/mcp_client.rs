@@ -18,39 +18,15 @@ pub(super) struct Client {
     invalidated: bool,
 }
 
-/// Node-based MCP servers on Windows commonly ship a .cmd shim next to
-/// the extensionless Unix launcher. CreateProcess only tries .exe by default.
 pub(super) fn command(program: &std::ffi::OsStr) -> Command {
+    let cmd = Command::new(super::harness_cli::program(program));
     #[cfg(windows)]
-    {
-        use std::{env, path::Path};
-        let path = Path::new(program);
-        let mut resolved = path.to_owned();
-        if path.extension().is_none() {
-            let search = env::var_os("PATH").unwrap_or_default();
-            let dirs = if path.components().count() == 1 {
-                env::split_paths(&search)
-                    .filter(|d| d.is_absolute())
-                    .collect::<Vec<_>>()
-            } else {
-                vec![std::path::PathBuf::new()]
-            };
-            if let Some(exe) = dirs
-                .into_iter()
-                .flat_map(|dir| {
-                    ["exe", "com", "cmd", "bat"].map(|ext| dir.join(path).with_extension(ext))
-                })
-                .find(|p| p.is_file())
-            {
-                resolved = exe;
-            }
-        }
-        let mut cmd = Command::new(resolved);
-        cmd.creation_flags(0x08000000);
-        cmd
-    }
-    #[cfg(not(windows))]
-    Command::new(program)
+    let cmd = {
+        let mut hidden = cmd;
+        hidden.creation_flags(0x08000000);
+        hidden
+    };
+    cmd
 }
 
 impl Client {
