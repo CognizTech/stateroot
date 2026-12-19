@@ -1008,19 +1008,40 @@ async fn scan_all_projects(ctx: &Ctx) -> usize {
         if !stateroot_core::local_store::is_stateroot_dir(&dir) {
             continue; // corrupt record: directory without a stateroot store
         }
-        // Per-project lock: skip while another reconciler holds this project.
-        let lock = stateroot_core::local_store::root(&dir).join("local/locks/continuity.lock");
-        let Some(_project_guard) = stateroot_core::fs_lock::FileLock::acquire(&lock) else {
-            continue;
+        // A killed service cannot drop a create-new sentinel. Use a kernel
+        // guard so recovery after a crash never depends on removing a file.
+        let locks = stateroot_core::local_store::root(&dir).join("local/locks");
+        let guard = std::fs::create_dir_all(&locks)
+            .and_then(|()| safe_io::ResourceMutationGuard::acquire(locks.join("continuity")));
+        let _project_guard = match guard {
+            Ok(Some(guard)) => guard,
+            Ok(None) => continue,
+            Err(error) => {
+                log_line(
+                    &log_path(&ctx.config_dir),
+                    &format!("continuity lock {}: {error}", dir.display()),
+                );
+                continue;
+            }
         };
         // Resume abandoned boundary work even when the project receives no
         // further hooks. Busy and blocked owners are diagnosed without spawning.
         super::drain_finalize::kick(&dir);
         match continuity::reconcile(&dir, &ctx.config_dir, &ctx.config.continuity) {
-            Ok(_) => {
+            Ok(assessment) => {
                 scanned += 1;
                 let mut project_ctx = ctx.clone();
                 project_ctx.cwd = dir.clone();
+                for scheduled in assessment.live_schedules {
+                    if let Err(error) =
+                        super::obligation::dispatch::reconcile(&project_ctx, &scheduled)
+                    {
+                        log_line(
+                            &log_path(&ctx.config_dir),
+                            &format!("schedule {}: {error:#}", scheduled.id),
+                        );
+                    }
+                }
                 for outcome in super::plan::advance_authorized(&project_ctx) {
                     if outcome["status"] == "unavailable" {
                         log_line(

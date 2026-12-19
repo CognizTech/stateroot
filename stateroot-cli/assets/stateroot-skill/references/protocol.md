@@ -137,6 +137,14 @@ when they answer a question from the task. Repeating a page reads the same
 capture, even after a new handoff. Treat a missing or changed capture as
 incomplete and obtain the current full context through the usual resume path.
 
+## Scheduled work
+
+Schedule definitions, dispatch history and completion evidence belong to the project. Automatic execution belongs to the creating installation. A copied schedule alone cannot start work. Check the local service and the job's `armed_here` separately. The service must be running. Expect a delay up to a sweep under normal conditions. A missed series catches up once and keeps its original cadence. Five-field cron defaults to UTC. Supply the user's IANA zone explicitly for local calendar time.
+
+An assignment opens a dedicated peer. Recurrences reuse that live conversation while available. Use `--fresh` for a new one every time. A named `--session` or `--peer` stays pinned even if unavailable. Choose the exact existing conversation, never guess from recency. Use `--fork <name>` for a live worktree, or create the schedule from it. Management commands find the owning project from that fork. The opening includes the task, run ID and evidence command. Follow the normal native delivery limits below. A pending admission, offline receiver or trust prompt may delay work. Inspect `delivery` for the peer, thread, terminal and wake details. Avoid creating a duplicate schedule to work around a queue.
+
+`schedule native [--source openclaw|hermes|codex] --json` checks the user's local sources on demand. Native jobs stay with their scheduler. On an explicit move request use `schedule move <openclaw|hermes> <native-id> --assign <harness> --preview`. Confirm the intended project, task, cadence, timezone and destination against the user's request, then repeat without `--preview`. Move only supported prompt jobs. This preserves prompt and timing with the selected receiver's native configuration. StateRoot pauses the original and verifies it before arming the project job. Leave the original paused. If interrupted inspect both records before retrying. Codex automation files are read-only here.
+
 ## Independent peer conversations
 
 `peer create` launches an installed interactive Claude Code, Codex, Command Code,

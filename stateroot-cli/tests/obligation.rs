@@ -412,3 +412,239 @@ fn obligation_add_binds_plan_and_projection_updates() {
 
     let _ = Command::new("true");
 }
+
+#[test]
+fn scheduled_work_survives_service_restart_and_stays_with_the_exact_session() {
+    use stateroot_core::{obligations, peers::Mailbox};
+    let (config, user) = homes();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    init_project(config.path(), user.path(), project);
+    let mailbox = Mailbox::open(project).unwrap();
+    let other = mailbox.join("claude", "other").unwrap();
+    let target = mailbox.join("claude", "target").unwrap();
+    let cli = || stateroot(config.path(), user.path(), project);
+    let create = |args: &[&str]| {
+        let out = cli()
+            .args([
+                "schedule",
+                "add",
+                "--actor",
+                "codex",
+                "--due",
+                "2025-01-01T00:00:00Z",
+                "--json",
+            ])
+            .args(args)
+            .assert()
+            .success();
+        serde_json::from_slice::<obligations::Obligation>(&out.get_output().stdout).unwrap()
+    };
+    let req = [
+        "--task",
+        "review",
+        "--assign",
+        "claude-code",
+        "--session",
+        "target",
+        "--every",
+        "1h",
+        "--operation-id",
+        "review",
+    ];
+    let review = create(&req);
+    assert_eq!(create(&req).id, review.id);
+    assert_eq!(review.created_by, "codex");
+    let mut changed = req;
+    changed[5] = "other";
+    cli()
+        .args(["schedule", "add", "--due", "2025-01-01T00:00:00Z"])
+        .args(changed)
+        .assert()
+        .failure();
+    let skipped = create(&["--task", "cancelled", "--peer", &other.address]);
+    cli()
+        .args([
+            "schedule",
+            "cancel",
+            &skipped.id,
+            "--reason",
+            "done elsewhere",
+        ])
+        .assert()
+        .success();
+    let later = create(&["--task", "later", "--peer", &other.address]);
+    cli()
+        .args([
+            "schedule",
+            "snooze",
+            &later.id,
+            "--until",
+            "2099-05-10T08:00:00Z",
+        ])
+        .assert()
+        .success();
+    cli()
+        .args([
+            "obligation",
+            "add",
+            "--task",
+            "legacy",
+            "--assign",
+            "claude",
+            "--due",
+            "2024-01-01T00:00:00Z",
+        ])
+        .assert()
+        .success();
+    let mut altered = review.clone();
+    altered.task = "replacement".into();
+    assert!(!obligations::schedule::armed(
+        project,
+        config.path(),
+        &altered
+    ));
+    assert!(!obligations::schedule::armed(project, user.path(), &review));
+
+    // Wait for the actual service to handle two distinct due tasks rather
+    // than sleeping for a particular number of milliseconds on a CI host.
+    for pass in 0..2 {
+        let probe = create(&["--task", &format!("scan {pass}"), "--peer", &target.address]);
+        let mut service = Command::new(assert_cmd::cargo::cargo_bin("stateroot"))
+            .current_dir(project)
+            .env("STATEROOT_HOME", config.path())
+            .env("STATEROOT_TEST_HOME", user.path())
+            .env("STATEROOT_TEST_CMD_PROBES", "")
+            .args(["service", "run"])
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let observed = loop {
+            let loaded = obligations::list(project);
+            if [probe.id.as_str(), review.id.as_str()].iter().all(|id| {
+                loaded
+                    .iter()
+                    .any(|o| o.id == *id && o.last_run.as_ref().is_some_and(|r| r.thread.is_some()))
+            }) {
+                break true;
+            }
+            if service.try_wait().unwrap().is_some() || std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let _ = service.kill();
+        let _ = service.wait();
+        assert!(observed, "service scan {pass} did not complete");
+    }
+    let inbox = mailbox.inbox(&target, 20).unwrap();
+    assert_eq!(inbox.len(), 3);
+    assert_eq!(
+        inbox.iter().filter(|m| m.text.contains("review")).count(),
+        1
+    );
+    assert!(mailbox.inbox(&other, 20).unwrap().is_empty());
+    let current = obligations::load(project, &review.id).unwrap();
+    assert!(current.due_at > review.due_at);
+    let run = current.last_run.as_ref().unwrap();
+    assert_eq!(run.state, "queued");
+    assert!(run.evidence.is_none());
+    for bad in ["wrong", ""] {
+        cli()
+            .args([
+                "schedule",
+                "done",
+                &review.id,
+                "--run",
+                bad,
+                "--evidence",
+                "stale",
+            ])
+            .assert()
+            .failure();
+    }
+    cli()
+        .args([
+            "schedule",
+            "done",
+            &review.id,
+            "--run",
+            &run.id,
+            "--evidence",
+            "verified",
+        ])
+        .assert()
+        .success();
+    let recorded = obligations::load(project, &review.id).unwrap();
+    assert!(!recorded.state().is_terminal());
+    assert_eq!(
+        recorded.last_run.unwrap().evidence.as_deref(),
+        Some("verified")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn native_schedule_move_requires_a_confirmed_pause_and_replays_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let (config, home) = homes();
+    let dir = tempfile::tempdir().unwrap();
+    init_project(config.path(), home.path(), dir.path());
+    let mail = stateroot_core::peers::Mailbox::open(dir.path()).unwrap();
+    let target = mail.join("commandcode", "recipient").unwrap();
+    let cli = || {
+        let mut c = stateroot(config.path(), home.path(), dir.path());
+        c.env("PATH", home.path());
+        c
+    };
+    let binary = home.path().join("openclaw");
+    std::fs::write(&binary,r#"#!/bin/sh
+set -eu
+if [ "$2" = disable ]; then
+    [ "$3" = daily ] || exit 1
+    echo disable >> calls
+    if [ -e allow ]; then : > paused; fi
+    exit 0
+fi
+[ "$2" = list ] && [ "$3" = --all ] || exit 1
+enabled=true
+if [ -e paused ]; then enabled=false; fi
+printf '{"jobs":[{"id":"daily","enabled":%s,"schedule":{"kind":"cron","expr":"0 8 * * *","tz":"Asia/Shanghai"},"payload":{"kind":"agentTurn","message":"review"}}]}' "$enabled"
+"#).unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let args = [
+        "schedule",
+        "move",
+        "openclaw",
+        "daily",
+        "--peer",
+        &target.address,
+        "--json",
+    ];
+    cli()
+        .args(["schedule", "native", "--source", "openclaw", "--json"])
+        .assert()
+        .success();
+    cli().args(args).arg("--preview").assert().success();
+    assert!(!dir.path().join("calls").exists());
+    cli().args(args).assert().failure();
+    assert!(stateroot_core::obligations::list(dir.path()).is_empty());
+    std::fs::write(dir.path().join("allow"), "").unwrap();
+    let first = stdout_of(cli().args(args).assert().success());
+    assert_eq!(first, stdout_of(cli().args(args).assert().success()));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    let jobs = stateroot_core::obligations::list(dir.path());
+    assert_eq!(jobs.len(), 1);
+    assert!(stateroot_core::obligations::schedule::armed(
+        dir.path(),
+        config.path(),
+        &jobs[0]
+    ));
+    assert!(jobs[0].due_at.as_ref().unwrap().ends_with("T00:00:00Z"));
+}

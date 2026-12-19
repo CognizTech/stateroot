@@ -15,8 +15,8 @@ use tracing_subscriber::EnvFilter;
 
 use cli::{
     Command, EditorAction, ExtAction, HandoffAction, HarnessAction, LearnAction, LearningsAction,
-    McpAction, MemoryAction, ObligationAction, ObservationsAction, PlanAction, ProposalsAction,
-    RulesAction, ServiceAction, SessionAction, SkillAction, SoulAction, TodoAction, WikiAction,
+    McpAction, MemoryAction, ObservationsAction, PlanAction, ProposalsAction, RulesAction,
+    ServiceAction, SessionAction, SkillAction, SoulAction, TodoAction, WikiAction,
 };
 use commands::Ctx;
 
@@ -31,7 +31,7 @@ fn main() -> anyhow::Result<()> {
     } else {
         tokio::runtime::Builder::new_multi_thread()
     };
-    runtime.enable_all().build()?.block_on(dispatch())
+    runtime.enable_all().build()?.block_on(Box::pin(dispatch()))
 }
 
 async fn dispatch() -> anyhow::Result<()> {
@@ -112,6 +112,7 @@ async fn dispatch() -> anyhow::Result<()> {
     {
         return commands::mcp_proxy::run(&ctx, server, command).await;
     }
+    let scheduled = matches!(&cli.command, Command::Schedule(_));
     let actor = cli
         .actor
         .as_deref()
@@ -467,41 +468,15 @@ async fn dispatch() -> anyhow::Result<()> {
         }
         Command::Receipt { id, json } => commands::roots::receipt(&ctx, &id, json)?,
         Command::Status { json } => commands::status::run(&ctx, json)?,
-        Command::Obligation(args) => match args.action {
-            ObligationAction::Add {
-                task,
-                due,
-                in_duration,
-                assign,
-                plan,
-                operation_id,
-            } => commands::obligation::add(
-                &ctx,
-                &task,
-                due.as_deref(),
-                in_duration.as_deref(),
-                assign.as_deref(),
-                plan.as_deref(),
-                operation_id.as_deref(),
-            )?,
-            ObligationAction::List { all, json } => commands::obligation::list(&ctx, all, json)?,
-            ObligationAction::Show { id } => commands::obligation::show(&ctx, &id)?,
-            ObligationAction::Done {
-                id,
-                evidence,
-                operation_id,
-            } => commands::obligation::done(&ctx, &id, &evidence, operation_id.as_deref())?,
-            ObligationAction::Snooze {
-                id,
-                until,
-                operation_id,
-            } => commands::obligation::snooze(&ctx, &id, &until, operation_id.as_deref())?,
-            ObligationAction::Cancel {
-                id,
-                reason,
-                operation_id,
-            } => commands::obligation::cancel(&ctx, &id, &reason, operation_id.as_deref())?,
-        },
+        Command::Schedule(args) | Command::Obligation(args) => {
+            Box::pin(commands::obligation::run(
+                ctx.clone(),
+                *args,
+                scheduled,
+                actor.as_deref(),
+            ))
+            .await?
+        }
         Command::Service(args) => match args.action {
             ServiceAction::Install => commands::service::install(&ctx)?,
             ServiceAction::Remove => commands::service::remove(&ctx)?,

@@ -32,6 +32,7 @@ struct Launch {
     foreground: bool,
     message: String,
     state: String,
+    reserved_at: Option<i64>,
     // The public retry key alone must never select the receiving conversation.
     ticket: Option<String>,
     session: Option<String>,
@@ -41,6 +42,15 @@ struct Launch {
 }
 
 impl Launch {
+    // A terminal that never started cannot record failure itself. This
+    // deadline covers host startup only, never sign-in or a running client.
+    fn expired(&self) -> bool {
+        self.state == "reserved"
+            && self
+                .reserved_at
+                .is_some_and(|ts| chrono::Utc::now().timestamp().saturating_sub(ts) > 60)
+    }
+
     fn read(mail: &Mailbox, id: Uuid) -> Result<Self> {
         let bytes = fs::read(mail.launch_path(id))
             .with_context(|| format!("no readable peer launch {id} in this project"))?;
@@ -79,7 +89,7 @@ fn host_guard(mail: &Mailbox, id: Uuid) -> Result<Option<safe_io::ResourceMutati
 
 // Use the registry's executable resolution and interactive skill policy.
 // A delegation's print mode, autonomy flags and exit contract do not apply.
-fn native(id: &str) -> Result<Command> {
+pub(in crate::commands) fn native(id: &str) -> Result<Command> {
     let prompt_flag = match id {
         "codex" | "claude" | "pi" | "commandcode" | "codebuddy" => None,
         "gemini" => Some("--prompt-interactive"),
@@ -96,13 +106,24 @@ fn native(id: &str) -> Result<Command> {
     Ok(command)
 }
 
-fn terminal(id: Uuid, dir: &Path) -> Result<()> {
+fn terminal(id: Uuid, dir: &Path, search: Option<&std::ffi::OsStr>) -> Result<()> {
     let exe = std::env::current_exe()?;
+    ensure!(
+        exe.is_file(),
+        "the running StateRoot executable was replaced. Restart the service"
+    );
+    #[cfg(unix)]
+    let mut terminal = Command::new("tmux");
+    #[cfg(windows)]
+    let mut terminal = Command::new(exe);
+    if let Some(path) = search {
+        terminal.env("PATH", path);
+    }
     #[cfg(unix)]
     {
         // Multiple argv entries select direct exec in tmux. A private server
         // also prevents inheriting a different session's launch environment.
-        let status = Command::new("tmux")
+        let status = terminal
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
             .current_dir(dir)
@@ -129,7 +150,7 @@ fn terminal(id: Uuid, dir: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        Command::new(exe)
+        terminal
             .current_dir(dir)
             .args(["peer", "host-conversation", &id.to_string()])
             .stdin(std::process::Stdio::null())
@@ -156,6 +177,7 @@ pub(super) fn host(ctx: &Ctx, mail: &Mailbox, id: Uuid) -> Result<()> {
         let _guard = lock(mail, id)?;
         let mut item = Launch::read(mail, id)?;
         ensure!(item.state == "reserved", "peer launch already started");
+        ensure!(!item.expired(), "terminal launch reservation expired");
         item.state = "starting".into();
         item.ticket = Some(ticket.clone());
         item.save(mail, id)?;
@@ -181,9 +203,15 @@ pub(super) fn host(ctx: &Ctx, mail: &Mailbox, id: Uuid) -> Result<()> {
                 // One private native server per new conversation. A pre-existing
                 // daemon would inherit the wrong environment and session owner.
                 cmd.arg("app-server").current_dir(&ctx.cwd);
+                // Several due conversations may cold-start together. Only
+                // this new host waits for startup, never the service sweep.
                 let (_dir, socket, mut server) = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current()
-                        .block_on(crate::commands::peer_codex::start_server(cmd.into()))
+                    tokio::runtime::Handle::current().block_on(
+                        crate::commands::peer_codex::start_server(
+                            cmd.into(),
+                            Duration::from_secs(30),
+                        ),
+                    )
                 })?;
                 {
                     let _guard = lock(mail, id)?;
@@ -274,14 +302,23 @@ pub(crate) fn register(mail: &Mailbox, dir: &Path, harness: &str, session: &str)
         mail.bind_codex_socket(&target.address, socket)?;
     }
     let source = Mailbox::open(&mail.checkout(&item.from)?)?;
-    let msg = source.start(
-        &item.from,
-        &target.address,
-        &item.message,
-        id,
-        DeliveryMode::Followup,
-        item.notify,
-    )?;
+    let msg = if let Some(schedule) = item
+        .from
+        .session
+        .strip_prefix("schedule/")
+        .filter(|_| item.from.harness == "stateroot" && item.notify)
+    {
+        source.schedule_notice(schedule, &target.address, &item.message, id)?
+    } else {
+        source.start(
+            &item.from,
+            &target.address,
+            &item.message,
+            id,
+            DeliveryMode::Followup,
+            item.notify,
+        )?
+    };
     item.thread = Some(msg.thread);
     // The exchange now owns the only copy of the opening text.
     item.message.clear();
@@ -291,9 +328,15 @@ pub(crate) fn register(mail: &Mailbox, dir: &Path, harness: &str, session: &str)
     Ok(target)
 }
 
-pub(super) fn status(mail: &Mailbox, id: Uuid) -> Result<(Value, String)> {
+pub(in crate::commands) fn status(mail: &Mailbox, id: Uuid) -> Result<(Value, String)> {
     let mut item = Launch::read(mail, id)?;
-    if matches!(item.state.as_str(), "starting" | "registered") && host_guard(mail, id)?.is_some() {
+    if item.expired() {
+        item.state = "interrupted".into();
+        item.error =
+            Some("The terminal host never started. Check the launcher and service.".into());
+    } else if matches!(item.state.as_str(), "starting" | "registered")
+        && host_guard(mail, id)?.is_some()
+    {
         item = Launch::read(mail, id)?;
         if matches!(item.state.as_str(), "starting" | "registered") {
             item.state = "interrupted".into();
@@ -341,6 +384,31 @@ pub(super) async fn start(
     args: crate::cli::CreatePeer,
 ) -> Result<(Value, String)> {
     let id = args.request_id.unwrap_or_else(Uuid::now_v7);
+    let foreground = args.foreground;
+    let result = launch(ctx, mail, from, args, id, None)?;
+    if foreground || result.0["thread"].is_string() {
+        return Ok(result);
+    }
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let current = Launch::read(mail, id)?;
+        if current.thread.is_some() || current.state == "failed" {
+            break;
+        }
+    }
+    status(mail, id)
+}
+
+/// The service returns immediately after terminal admission so that a slow
+/// native sign-in cannot hold up other projects or service heartbeats.
+pub(in crate::commands) fn launch(
+    ctx: &Ctx,
+    mail: &Mailbox,
+    from: Peer,
+    args: crate::cli::CreatePeer,
+    id: Uuid,
+    search: Option<&std::ffi::OsStr>,
+) -> Result<(Value, String)> {
     ensure!(!args.message.trim().is_empty(), "a peer message needs text");
     let target = normalize_harness(&args.to);
     let fork = args.fork.or_else(|| from.fork.clone());
@@ -364,7 +432,9 @@ pub(super) async fn start(
             );
             return status(mail, id);
         }
-        native(&target)?;
+        if search.is_none() {
+            native(&target)?;
+        }
         let dir = if fork == from.fork {
             ctx.cwd.clone()
         } else {
@@ -381,6 +451,7 @@ pub(super) async fn start(
             foreground: args.foreground,
             message: args.message,
             state: "reserved".into(),
+            reserved_at: Some(chrono::Utc::now().timestamp()),
             ticket: None,
             session: None,
             thread: None,
@@ -400,7 +471,7 @@ pub(super) async fn start(
         target.cwd = checkout;
         host(&target, mail, id)?;
     } else {
-        if let Err(error) = terminal(id, &checkout) {
+        if let Err(error) = terminal(id, &checkout, search) {
             let _guard = lock(mail, id)?;
             let mut item = Launch::read(mail, id)?;
             if item.state == "reserved" {
@@ -410,13 +481,28 @@ pub(super) async fn start(
             }
             return Err(error.context(format!("launch {id}")));
         }
-        for _ in 0..40 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let current = Launch::read(mail, id)?;
-            if current.thread.is_some() || current.state == "failed" {
-                break;
-            }
-        }
     }
     status(mail, id)
+}
+
+/// Reuse only a live conversation previously opened by this very schedule.
+pub(in crate::commands) fn owned_peer(
+    mail: &Mailbox,
+    schedule: &str,
+    launch: Uuid,
+) -> Result<Option<Peer>> {
+    let item = Launch::read(mail, launch)?;
+    ensure!(
+        item.from.address == mail.scheduler(schedule).address,
+        "foreign scheduled launch"
+    );
+    if item.state != "registered" || host_guard(mail, launch)?.is_some() {
+        return Ok(None);
+    }
+    let exchange = mail.thread(
+        item.thread
+            .as_deref()
+            .context("missing scheduled opening")?,
+    )?;
+    Ok(Some(mail.resolve_recipient(&exchange.question.message.to)?))
 }

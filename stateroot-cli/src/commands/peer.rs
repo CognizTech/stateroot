@@ -164,7 +164,12 @@ pub(super) fn notice(message: &Message) -> String {
         .as_deref()
         .map(|id| format!(", plan {id}"))
         .unwrap_or_default();
-    let mut text = if message.is_delegation_notice() {
+    let mut text = if message.from.harness == "stateroot"
+        && message.from.session.starts_with("schedule/")
+        && message.one_way
+    {
+        format!("StateRoot scheduled task\n{body}")
+    } else if message.is_delegation_notice() {
         format!("StateRoot delegation notice\n{body}")
     } else {
         format!(

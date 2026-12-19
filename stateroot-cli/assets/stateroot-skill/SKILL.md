@@ -36,7 +36,7 @@ For “What can StateRoot do?” or a complete overview, cover these capability 
 | Evidence and recovery | Inspect receipts, bind command results to source, retain interrupted-work evidence and distinguish unknown/degraded states from success | [Verification](references/protocol.md#verification-and-publication) |
 | Portable exchange and offered revisions | Transfer validated roots/shared evidence to another checkout; review a fixed contribution while its author continues | [Exchange and review](references/protocol.md#portable-exchange-and-exact-revision-review) |
 | Native sessions | Canonicalize supported sessions, transfer to Pi/DSH, or recover a qualified Codex archive with explicit fidelity and operation identity | [Native recovery](references/protocol.md#qualified-native-codex-recovery) |
-| Active continuity | Track durable follow-ups and unresolved work through status, digests, obligations and a deterministic per-user service | [Attention](#attend-to-unresolved-work) |
+| Active continuity | Schedule one-time and recurring agent work, wake a specific session, review native jobs and track unresolved work | [Scheduling](#schedule-agent-work), [attention](#attend-to-unresolved-work) |
 | Human and tool interfaces | Use the editor workbench for plans, crew, lineage and intelligence; inspect canonical records through local MCP tools | [Command reference](#command-reference) |
 | Multiple projects and setup | Discover local projects, transplant supported evidence, share project artifacts through Git, add executable CLI extensions, and install/diagnose/update integrations | [Command reference](#command-reference) |
 
@@ -172,7 +172,7 @@ Session-start injection and explicit resume share the capped **Failed approaches
 
 ### Attend to unresolved work
 
-`## Needs Attention` in the digest and `stateroot status` surface due obligations, plan closure, routed handoffs, service health, and other deterministic obligations. Inspect and resolve the named item; do not restart a completed plan. Use `stateroot obligation add/list/show/done/snooze/cancel` for durable follow-ups and `stateroot service status` to check background reconciliation. The local service does not run an AI agent.
+`## Needs Attention` in the digest and `stateroot status` surface due obligations, plan closure, routed handoffs, service health, and other deterministic obligations. Inspect and resolve the named item; do not restart a completed plan. Use `stateroot obligation add/list/show/done/snooze/cancel` for durable follow-ups and `stateroot service status` to check background reconciliation. The local service checks due work and routes explicit assignments through installed harnesses.
 
 When boundary work is overdue, `stateroot handoff inspect --summary` reports worker
 ownership, due jobs and evidence problems. Proven crashed workers recover
@@ -190,6 +190,14 @@ When your host cannot provide the exact session in those hooks, pass your own
 registered peer address with `--as <address>`. The notice uses normal peer
 delivery, including the Cursor Desktop prompt fallback. Continue independent
 work while the worker runs. Inspect the retained outcome when it returns.
+
+### Schedule agent work
+
+For “have Command Code check this every morning”, use `stateroot schedule add --task 'Check this project and report the findings' --assign commandcode --cron '0 9 * * *' --timezone Asia/Shanghai --json` with the user's intended time zone. For a specific conversation use `--peer <exact-address>` from `peer list` or `--assign claude --session <native-id>`. Use `--in 30m`, `--due <RFC3339>` or `--every 2h` for other timing. Use a stable `--operation-id` on retries. Keep ordinary reminders as `obligation add`.
+
+Check `stateroot service status` and `stateroot schedule show <id> --json` before reporting execution. A queued task can still be waiting for its target. Execute an incoming scheduled task in the specified checkout, verify the result, then use the supplied `schedule done <id> --run <occurrence-id> --evidence '<result>'`. If blocked, report why and leave it open. Completing one occurrence keeps a recurring schedule active.
+
+Use `stateroot schedule native --json` to inspect existing jobs. Only move a specific native job on explicit request. See [timing, targeting and transfer](references/protocol.md#scheduled-work).
 
 ### Start an independent peer
 
@@ -377,6 +385,7 @@ without refreshing it. See the protocol reference for tool names and evidence li
 | `stateroot session restore <archive> --operation-id <uuid> [--home DIR]` | write a retained Claude archive as a new native session | fresh session id, no-overwrite creation, parsed back before the operation is recorded; idempotent operation UUID; `--home` targets a temporary home for preview |
 | `stateroot session transfer <id> --to codex --archive <digest> --operation-id <uuid>` | qualified native recovery | exact retained boundary → distinct native fork; retry the same UUID; no model prompt is sent. Continue with the returned native Codex resume command; `session show <id> --operation-id <uuid>` observes native output. See [native recovery](references/protocol.md#qualified-native-codex-recovery). |
 | `stateroot plan record` / `list` / `show` / `approve` / `activate` / `verify` / `done` / `abandon` | central plan artifact + lifecycle | plan/implement split: the planner records a draft, the user approves, the executor's digest points at `.stateroot/plans/<id>.md` with a state-aware directive; completion requires `done --evidence`, and `verify` is optional |
+| `stateroot schedule add/list/show/done/snooze/cancel`, `schedule native`, `schedule move` | automatic scheduled work | shared timing, exact-session delivery, native inventory and explicit transfer |
 | `stateroot obligation add` / `list` / `show` / `done` / `snooze` / `cancel` | durable future work | explicit due items and completion evidence shared across harnesses |
 | `stateroot service status` / `start` / `stop` | local continuity reconciler | inspect or control the per-user background service; hooks and CLI reconcile on activity too |
 | `stateroot memory recall <query> [--limit N]` | find decisions, failures, memories | indexed memory/wiki/episodic/transcripts plus bounded raw observations; inspect index and raw coverage separately |

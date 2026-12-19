@@ -355,6 +355,7 @@ async fn bind_loaded_thread(thread: Value, socket: PathBuf) -> Result<()> {
 
 pub(crate) async fn start_server(
     mut command: Command,
+    startup: Duration,
 ) -> Result<(tempfile::TempDir, PathBuf, tokio::process::Child)> {
     let dir = tempfile::Builder::new().prefix("sr-codex-").tempdir()?;
     let socket = dir.path().join("control.sock");
@@ -365,7 +366,7 @@ pub(crate) async fn start_server(
         .stdout(Stdio::null())
         .kill_on_drop(true);
     let mut server = command.spawn()?;
-    let deadline = Instant::now() + RPC_TIMEOUT;
+    let deadline = Instant::now() + startup;
     while !socket.exists() {
         ensure!(
             server.try_wait()?.is_none(),
@@ -392,7 +393,7 @@ pub(crate) async fn host(codex: &Path, args: &[OsString]) -> Result<()> {
     }
     let mut command = Command::new(codex);
     command.args(args.iter().filter(|arg| *arg != "--stdio"));
-    let (_dir, socket, mut server) = start_server(command).await?;
+    let (_dir, socket, mut server) = start_server(command, RPC_TIMEOUT).await?;
     let mut ws = timeout(RPC_TIMEOUT, connect(&socket)).await??;
     let (input, mut lines) = mpsc::channel(32);
     std::thread::spawn(move || {

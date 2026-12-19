@@ -1161,14 +1161,74 @@ CLI, native continuity, MCP `plan_graph`, and the editor Plans/Crew views
 consume the canonical dependency/readiness projection. These consumers do not
 maintain a separate authoritative readiness store.
 
+## `stateroot schedule` — scheduled agent work
+
+Ask an agent “Every weekday at 9 in Shanghai, have Command Code check
+the build” or “In half an hour, get the Claude conversation on the backend
+fork to check its tests.” The creating agent can go offline. StateRoot's
+local continuity service must be running on the scheduling computer.
+
+```bash
+stateroot schedule add --assign commandcode --task 'Check the build' --cron '0 9 * * MON-FRI' --timezone Asia/Shanghai --json
+stateroot schedule add --assign claude --session "$session" --fork backend --in 30m --task 'Run the tests'
+stateroot schedule add --peer "$address" --every 2h --task 'Review outstanding failures'
+stateroot schedule list --json
+stateroot schedule show "$id" --json
+stateroot schedule done "$id" --run "$run" --evidence 'Build passed'
+stateroot schedule snooze "$id" --until "$until"
+stateroot schedule cancel "$id" --reason 'Review period ended'
+```
+
+- Use `--due` with RFC3339 or `--in` with a relative duration. An interval
+  starts after its first period unless a first due time is supplied.
+  Five-field cron uses UTC by default and accepts IANA zones. Missed
+  occurrences coalesce into one catch-up. A poll normally takes up to
+  30 seconds to notice a due task. Use `--operation-id` for retry safety.
+- `--assign` opens a dedicated [interactive peer](#stateroot-peer).
+  The next occurrence reuses its live session. `--fresh` requests a new
+  peer every time. Native authentication and first-run prompts still
+  apply. For a particular existing session, name its exact registered
+  address or its harness and native session ID. If it is unavailable the
+  message stays with that session. Native wake capabilities vary. A waiting
+  delivery suppresses duplicate launches and a pile-up of overdue messages.
+- An agent can schedule from a registered fork, or specify `--fork`.
+  The owning project shares definitions and run records across harnesses.
+  The creating installation keeps the local execution binding. Other
+  checkouts can inspect copied definitions without duplicating execution.
+- `show --json` includes the schedule, occurrence history, local binding
+  and live delivery when available. Check `stateroot service status` for
+  background coverage. Delivery and completion are separate. Record
+  verified results against the exact run ID. Cancellation and snoozing
+  prevent future dispatches and leave already issued work alone.
+
+### Native schedules
+
+`stateroot schedule native [--source openclaw|hermes|codex] --json`
+lists native jobs on demand from the OpenClaw gateway, the active Hermes
+profile and local Codex automation files. It leaves them under native
+control and reports unreachable sources separately. This inventory is
+local to the user and may include other projects.
+
+```bash
+stateroot schedule move openclaw "$job" --assign commandcode --preview
+stateroot schedule move openclaw "$job" --assign commandcode
+```
+
+An explicit move transfers a supported OpenClaw or Hermes prompt and
+timing to the current project and the chosen agent or session. Inspect
+the preview first. Supply `--timezone` when the native calendar omits it.
+The target uses its own integrations, model and permissions. Script jobs,
+limited repeat series and external delivery rules require separate handling.
+StateRoot verifies native pause before enabling local dispatch. Keep the
+original paused to avoid double execution. Codex inventory is read-only.
+
 ## `stateroot obligation` — durable, federated obligations
 
 Explicit future-work items (campaign reviews, plan-closure receipts,
 scheduled follow-ups) shared across harnesses through the project store:
 
 - `add --task TEXT [--due RFC3339 | --in DURATION] [--assign HARNESS]
-  [--plan ID] [--operation-id ID]` — create. One-shot due dates only;
-  milestone series use multiple obligations. `--in` accepts `30m`, `24h`,
+  [--plan ID] [--operation-id ID]` — create a reminder. A plain assignment labels its owner. Add `--wake` for automatic delivery or use `schedule add` above. `--in` accepts `30m`, `24h`,
   `7d`, `2w` and compounds (`1h30m`). The operation id makes retries
   idempotent: the same key returns the existing obligation.
 - `list [--all] [--json]`, `show ID` — inspect. Corrupt event lines are
@@ -1187,8 +1247,7 @@ A deterministic per-user resident process reconciles every registered
 project on the `[continuity] poll_interval_seconds` cadence (default 30s):
 due obligations, plan lifecycle contradictions, handoff freshness,
 boundary-journal health — one atomic machine-local projection per project
-at `.stateroot/local/projections/continuity.v1.json`. It never embeds or
-runs an AI agent.
+at `.stateroot/local/projections/continuity.v1.json`. It dispatches scheduled work through installed agents. Local StateRoot contains no AI agent.
 
 - `service install|remove|start|stop|restart|status [--json]|run` —
   registration is a per-user systemd service (Linux), LaunchAgent (macOS),

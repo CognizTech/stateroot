@@ -96,6 +96,9 @@ pub struct ContinuityAssessment {
     pub inputs_hash: String,
     pub attention: Vec<AttentionItem>,
     pub open_obligations: usize,
+    /// Reuse the scan in the service. A saved projection is never authority.
+    #[serde(skip)]
+    pub live_schedules: Vec<crate::obligations::Obligation>,
     pub corrupt_obligation_events: usize,
     /// Active/approved plan id when one exists (decision-ready brief).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -567,18 +570,34 @@ pub fn assess(
         .filter(|o| !o.state().is_terminal())
         .count();
     for obligation in &obligations {
-        if !obligation.due(&now) {
+        let failed = obligation.last_run.as_ref().filter(|r| {
+            r.evidence.is_none()
+                && matches!(r.state.as_str(), "failed" | "interrupted")
+                && obligation.effective_open(&now)
+        });
+        if !obligation.due(&now) && failed.is_none() {
             continue;
         }
         let mut item = AttentionItem::new(
             KIND_OBLIGATION_DUE,
             10,
             &obligation.id,
-            format!("Obligation due: {}", obligation.task),
+            // Automatic work belongs to the addressed session. A project-wide
+            // digest is a status surface, not a second copy of the prompt.
+            if failed.is_some() {
+                "Scheduled task delivery failed".to_string()
+            } else if obligation.schedule.is_some() {
+                "Scheduled task awaiting evidence".to_string()
+            } else {
+                format!("Obligation due: {}", obligation.task)
+            },
         );
         item.detail = format!(
             "due {}{}",
-            obligation.due_at.as_deref().unwrap_or(""),
+            failed
+                .map(|r| r.due.as_str())
+                .or(obligation.due_at.as_deref())
+                .unwrap_or(""),
             obligation
                 .assign
                 .as_ref()
@@ -589,6 +608,20 @@ pub fn assess(
             "stateroot obligation done {} --evidence \"…\" (or `stateroot obligation snooze {0} --until …`)",
             obligation.id
         );
+        if obligation.schedule.is_some() {
+            let state = obligation
+                .last_run
+                .as_ref()
+                .map_or("waiting for service", |r| r.state.as_str());
+            if crate::obligations::schedule::armed(project_dir, config_dir, obligation) {
+                item.detail
+                    .push_str(&format!(" · automatic delivery {state}"));
+            } else {
+                item.detail
+                    .push_str(" · schedule is not armed on this installation");
+            }
+            item.action = format!("stateroot schedule show {} --json", obligation.id);
+        }
         item.obligation_id = Some(obligation.id.clone());
         item.plan_id = obligation.plan_id.clone();
         attention.push(item);
@@ -1030,6 +1063,10 @@ pub fn assess(
         inputs_hash,
         attention,
         open_obligations,
+        live_schedules: obligations
+            .into_iter()
+            .filter(|o| o.schedule.is_some() && !o.state().is_terminal())
+            .collect(),
         corrupt_obligation_events: corrupt_events,
         current_plan_id,
         current_plan_status,
@@ -1250,6 +1287,7 @@ mod tests {
             inputs_hash: "sha256:test".into(),
             attention,
             open_obligations: 0,
+            live_schedules: Vec::new(),
             corrupt_obligation_events: 0,
             current_plan_id: None,
             current_plan_status: None,

@@ -866,6 +866,39 @@ impl Mailbox {
         )
     }
 
+    /// A service trigger can address the creating agent itself. It has no
+    /// selectable chat address and cannot impersonate an earlier conversation.
+    pub fn scheduler(&self, schedule: &str) -> Peer {
+        let session = format!("schedule/{schedule}");
+        Peer {
+            address: self.address("stateroot", &session, self.fork.as_deref()),
+            harness: "stateroot".into(),
+            session,
+            fork: self.fork.clone(),
+            registered_at: local_store::now_rfc3339(),
+        }
+    }
+
+    pub fn schedule_notice(
+        &self,
+        schedule: &str,
+        to: &str,
+        text: &str,
+        request: Uuid,
+    ) -> io::Result<Message> {
+        self.resolve_recipient(to)?;
+        self.send(
+            self.scheduler(schedule),
+            to,
+            &format!("{}@{to}", request.simple()),
+            Kind::Question,
+            text,
+            DeliveryMode::Followup,
+            true,
+            None,
+        )
+    }
+
     /// Internal one-way notice, attributed to StateRoot. This source does
     /// not register an address that can be selected as an agent recipient.
     pub fn delegation_notice(&self, to: &str, text: &str, request_id: Uuid) -> io::Result<Message> {

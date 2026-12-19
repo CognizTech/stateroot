@@ -11,6 +11,8 @@
 //! stores stay immutable. Ids are UUIDv7 (time-ordered); every mutation
 //! carries an idempotent operation id so retries never double-apply.
 
+pub mod schedule;
+
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -67,7 +69,13 @@ pub struct Obligation {
     pub id: String,
     /// What must happen, in one imperative sentence.
     pub task: String,
-    /// RFC3339 UTC due instant (first release: one-shot due dates only).
+    /// The optional schedule is shared. Only its originating installation
+    /// carries a local binding authorizing automatic dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<schedule::Schedule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<schedule::Run>,
+    /// UTC due instant, or the next occurrence of a recurring schedule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_at: Option<String>,
     /// Harness the work is routed to (None = any harness).
@@ -217,7 +225,14 @@ pub fn in_duration(now: &str, secs: u64) -> Result<String, String> {
     let base = chrono::DateTime::parse_from_rfc3339(now)
         .map_err(|e| format!("invalid base timestamp: {e}"))?
         .with_timezone(&chrono::Utc);
-    let shifted = base + chrono::Duration::seconds(secs as i64);
+    let delta = i64::try_from(secs)
+        .ok()
+        .and_then(chrono::Duration::try_seconds)
+        .ok_or("duration overflow")?;
+    let shifted = base
+        .checked_add_signed(delta)
+        .filter(|d| chrono::Datelike::year(d) <= 9999)
+        .ok_or("duration outside the supported date range")?;
     Ok(shifted.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
@@ -239,6 +254,8 @@ pub struct ObligationEvent {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<schedule::Run>,
 }
 
 fn append_event(project_dir: &Path, event: &ObligationEvent) -> Result<(), String> {
@@ -346,11 +363,27 @@ pub struct NewObligation {
 /// Create an obligation, or return the existing one when `operation_id` was
 /// already consumed (retry idempotency). Returns `(obligation, created)`.
 pub fn add(project_dir: &Path, new: NewObligation) -> Result<(Obligation, bool), String> {
+    add_with_schedule(project_dir, new, None)
+}
+
+pub fn add_with_schedule(
+    project_dir: &Path,
+    new: NewObligation,
+    schedule: Option<schedule::Schedule>,
+) -> Result<(Obligation, bool), String> {
     if new.task.trim().is_empty() {
         return Err("obligation task is empty".into());
     }
     let _guard = write_guard(project_dir)?;
     if let Some(existing) = find_by_operation(project_dir, &new.operation_id) {
+        if (schedule.is_some() || existing.schedule.is_some())
+            && (existing.schedule != schedule
+                || existing.task != new.task.trim()
+                || existing.assign != new.assign
+                || existing.plan_id != new.plan_id)
+        {
+            return Err("operation id belongs to a different scheduled task".into());
+        }
         return Ok((existing, false));
     }
     let now = now_rfc3339();
@@ -359,6 +392,8 @@ pub fn add(project_dir: &Path, new: NewObligation) -> Result<(Obligation, bool),
         id: uuid::Uuid::now_v7().to_string(),
         task: new.task.trim().to_string(),
         due_at: new.due_at,
+        schedule,
+        last_run: None,
         assign: new.assign,
         plan_id: new.plan_id,
         operation_id: new.operation_id.clone(),
@@ -386,6 +421,7 @@ pub fn add(project_dir: &Path, new: NewObligation) -> Result<(Obligation, bool),
             evidence: None,
             reason: None,
             until: obligation.due_at.clone(),
+            run: None,
         },
     )?;
     Ok((obligation, true))
@@ -428,6 +464,7 @@ fn mutate(
             evidence,
             reason,
             until,
+            run: obligation.last_run.clone(),
         },
     )?;
     Ok(obligation)
@@ -438,6 +475,17 @@ fn mutate(
 pub fn done(
     project_dir: &Path,
     id: &str,
+    evidence: &str,
+    actor: &str,
+    operation_id: &str,
+) -> Result<Obligation, String> {
+    finish(project_dir, id, None, evidence, actor, operation_id)
+}
+
+pub fn finish(
+    project_dir: &Path,
+    id: &str,
+    run_id: Option<&str>,
     evidence: &str,
     actor: &str,
     operation_id: &str,
@@ -455,6 +503,25 @@ pub fn done(
             if o.state().is_terminal() {
                 return Err(format!("obligation {} is already {}", o.id, o.state));
             }
+            if let Some(run_id) = run_id {
+                let run = o
+                    .last_run
+                    .as_mut()
+                    .filter(|r| r.id == run_id)
+                    .ok_or("run does not match the current occurrence")?;
+                if run.evidence.is_some() {
+                    return Err("occurrence already completed".into());
+                }
+                run.evidence = Some(evidence.trim().into());
+            }
+            if o.schedule.as_ref().is_some_and(|s| s.repeats()) {
+                if run_id.is_none() {
+                    return Err(
+                        "supply --run for a recurring occurrence or cancel the schedule".into(),
+                    );
+                }
+                return Ok(());
+            }
             let now = now_rfc3339();
             o.state = ObligationState::Done.as_str().into();
             o.completed_at = Some(now);
@@ -462,7 +529,7 @@ pub fn done(
             o.evidence = Some(evidence.trim().to_string());
             Ok(())
         },
-        |o| (o.evidence.clone(), None, None),
+        |_| (Some(evidence.trim().into()), None, None),
     )
 }
 

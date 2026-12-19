@@ -210,7 +210,9 @@ pub enum Command {
     Observations(ObservationsArgs),
     /// Durable, federated obligations (future work items shared across
     /// harnesses, e.g. campaign reviews and plan-closure receipts).
-    Obligation(ObligationArgs),
+    Obligation(Box<ObligationArgs>),
+    /// Schedule automatic agent work once, on an interval or using cron.
+    Schedule(Box<ObligationArgs>),
     /// Manage the per-user background continuity service (deterministic
     /// reconciliation of every registered project).
     Service(ServiceArgs),
@@ -607,32 +609,93 @@ pub struct ObligationArgs {
     pub action: ObligationAction,
 }
 
+#[derive(Debug, Args)]
+pub struct ObligationAdd {
+    /// What the agent should do.
+    #[arg(long)]
+    pub task: String,
+    /// RFC3339 instant, also accepted as the first run of an interval.
+    #[arg(long, conflicts_with = "in_duration")]
+    pub due: Option<String>,
+    /// Delay until the first run, e.g. 30m, 24h, 7d or 1h30m.
+    #[arg(long = "in", value_name = "DURATION")]
+    pub in_duration: Option<String>,
+    /// Repeat at a fixed interval from the first due instant.
+    #[arg(long, conflicts_with = "cron")]
+    pub every: Option<String>,
+    /// Five fields in order of minute, hour, day, month, weekday.
+    #[arg(long,conflicts_with_all=["due","in_duration"])]
+    pub cron: Option<String>,
+    /// IANA time zone for cron (default UTC).
+    #[arg(long, requires = "cron")]
+    pub timezone: Option<String>,
+    #[command(flatten)]
+    pub target: ScheduleTarget,
+    /// Run an assigned one-time obligation automatically, as with schedule add.
+    #[arg(long)]
+    pub wake: bool,
+    #[arg(long)]
+    pub plan: Option<String>,
+    /// Idempotency key for retries.
+    #[arg(long)]
+    pub operation_id: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ScheduleTarget {
+    /// Target harness. For schedules, open a new peer unless a session is specified.
+    #[arg(long, alias = "to")]
+    pub assign: Option<String>,
+    /// Exact registered peer address. Never substitute another chat.
+    #[arg(long,conflicts_with_all=["session","fork","fresh"])]
+    pub peer: Option<String>,
+    /// Exact registered native session of the assigned harness in the selected checkout.
+    #[arg(long, requires = "assign", conflicts_with = "fresh")]
+    pub session: Option<String>,
+    /// Existing live fork to run in (default current checkout).
+    #[arg(long)]
+    pub fork: Option<String>,
+    /// Open a new conversation on each occurrence instead of reusing the schedule's live peer.
+    #[arg(long, requires = "assign")]
+    pub fresh: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum NativeScheduler {
+    Openclaw,
+    Hermes,
+    Codex,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ObligationAction {
-    /// Add an obligation. One-shot due dates only (`--due` RFC3339 or
-    /// `--in` a relative duration like 24h/7d); milestone series use
-    /// multiple obligations.
-    Add {
-        /// What must happen, in one imperative sentence.
+    /// Inspect native schedulers without importing or executing their jobs.
+    Native {
+        #[arg(long, value_enum)]
+        source: Option<NativeScheduler>,
         #[arg(long)]
-        task: String,
-        /// RFC3339 due instant (normalized to UTC).
-        #[arg(long, conflicts_with = "in_duration")]
-        due: Option<String>,
-        /// Relative due duration: 30m, 24h, 7d, 2w (compounds like 1h30m).
-        #[arg(long = "in", value_name = "DURATION")]
-        in_duration: Option<String>,
-        /// Harness the work is routed to.
-        #[arg(long)]
-        assign: Option<String>,
-        /// Bind to a plan id.
-        #[arg(long)]
-        plan: Option<String>,
-        /// Idempotency key — retries with the same key return the existing
-        /// obligation instead of duplicating it.
-        #[arg(long)]
-        operation_id: Option<String>,
+        json: bool,
     },
+    /// Transfer a prompt and timing into this project after verifying native pause.
+    Move {
+        #[arg(value_enum)]
+        source: NativeScheduler,
+        id: String,
+        #[command(flatten)]
+        target: ScheduleTarget,
+        /// Required when a calendar source does not specify its IANA zone.
+        #[arg(long)]
+        timezone: Option<String>,
+        /// Show the proposed transfer without changing either scheduler.
+        #[arg(long)]
+        preview: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a task. Use schedule add for automatic execution or obligation add for a reminder.
+    Add(ObligationAdd),
     /// List obligations (open first; `--all` includes terminal).
     List {
         /// Include done/cancelled obligations.
@@ -646,11 +709,16 @@ pub enum ObligationAction {
     Show {
         /// Obligation id (prefix allowed).
         id: String,
+        #[arg(long)]
+        json: bool,
     },
     /// Complete an obligation with explicit evidence.
     Done {
         /// Obligation id (prefix allowed).
         id: String,
+        /// Exact occurrence ID, required for recurring tasks.
+        #[arg(long)]
+        run: Option<String>,
         /// What proves the work is done.
         #[arg(long)]
         evidence: String,
