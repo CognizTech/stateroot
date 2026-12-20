@@ -131,8 +131,8 @@ fn codex_start_version(project: &Path, event: &str, payload: &Value) -> Option<S
 
 fn delivery_limit(project: &Path, harness: &str, event: &str, payload: &Value) -> Option<Limit> {
     match harness {
-        "claude-code" => Some(Limit::Utf16(CLAUDE_FIELD_LIMIT)),
-        "codex" => {
+        "claude-code" | "claude-cowork" => Some(Limit::Utf16(CLAUDE_FIELD_LIMIT)),
+        "codex" | "chatgpt-work" => {
             let default = (codex_start_version(project, event, payload).as_deref()
                 != Some("0.149.1"))
             .then_some(CODEX_DEFAULT_TOKENS);

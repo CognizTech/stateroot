@@ -296,6 +296,8 @@ async fn dispatch() -> anyhow::Result<()> {
                 args.no_accept,
                 args.force,
                 args.deterministic,
+                args.session.as_deref(),
+                args.prompt_stdin,
             )
             .await?
         }
@@ -303,9 +305,13 @@ async fn dispatch() -> anyhow::Result<()> {
             &ctx,
             &args.note,
             &args.files,
-            actor
-                .as_deref()
-                .unwrap_or(commands::checkpoint::LOCAL_HARNESS),
+            actor.as_deref().unwrap_or_else(|| {
+                if stateroot_core::harness_install::registry::codex_work() {
+                    "chatgpt-work"
+                } else {
+                    commands::checkpoint::LOCAL_HARNESS
+                }
+            }),
         )?,
         Command::Handoff(args) => match args.action {
             HandoffAction::Inspect {
@@ -487,8 +493,13 @@ async fn dispatch() -> anyhow::Result<()> {
             ServiceAction::Run => commands::service::run_resident(&ctx).await?,
         },
         Command::Projects { json, prune } => commands::projects::run(&ctx, json, prune)?,
-        Command::Doctor { json } => {
-            let code = commands::doctor::run(&ctx, json).await?;
+        Command::Doctor {
+            json,
+            harness,
+            session,
+        } => {
+            let code =
+                commands::doctor::run(&ctx, json, harness.as_deref(), session.as_deref()).await?;
             if code != 0 {
                 std::process::exit(code);
             }

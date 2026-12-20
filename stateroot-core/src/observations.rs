@@ -117,6 +117,8 @@ pub struct ObservationFilter {
 /// Full v2 observation record (the durable evidence shape).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObservationRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
     /// Always [`OBSERVATION_SCHEMA_V2`].
     pub schema: String,
     /// Stable captured-event reference (`cap_…`), minted at capture.
@@ -685,6 +687,7 @@ pub fn capture(project_dir: &Path, req: CaptureRequest) -> Result<CaptureOutcome
                  full: bool|
      -> ObservationRecord {
         ObservationRecord {
+            runtime: Some(crate::digest_delivery::runtime_scope()),
             schema: OBSERVATION_SCHEMA_V2.into(),
             capture_id: mint_capture_id(),
             ts: req.ts.clone(),
@@ -797,6 +800,8 @@ pub fn capture(project_dir: &Path, req: CaptureRequest) -> Result<CaptureOutcome
 /// The on-disk per-session frontier (`<stem>.frontier.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SessionFrontier {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime: Option<String>,
     #[serde(default)]
     schema: String,
     #[serde(default)]
@@ -814,7 +819,8 @@ struct SessionFrontier {
 impl PartialEq for SessionFrontier {
     // `updated_at` is bookkeeping — equality covers the durable facts only.
     fn eq(&self, other: &Self) -> bool {
-        self.schema == other.schema
+        self.runtime == other.runtime
+            && self.schema == other.schema
             && self.segment == other.segment
             && self.records == other.records
             && self.last_capture_id == other.last_capture_id
@@ -831,11 +837,19 @@ impl SessionFrontier {
         }
     }
 
-    fn advance(&mut self, schema: &str, status: &str, id: Option<&str>, ts: Option<&str>) {
+    fn advance(
+        &mut self,
+        schema: &str,
+        status: &str,
+        id: Option<&str>,
+        ts: Option<&str>,
+        runtime: Option<&str>,
+    ) {
         if schema == OBSERVATION_SCHEMA_V2 && status != "replay" {
             self.records += 1;
             self.last_capture_id = id.map(str::to_string);
             self.last_ts = ts.map(str::to_string);
+            self.runtime = runtime.map(str::to_string);
         }
     }
 
@@ -849,6 +863,7 @@ impl SessionFrontier {
                 .unwrap_or_default(),
             row.get("capture_id").and_then(Value::as_str),
             row.get("ts").and_then(Value::as_str),
+            row.get("runtime").and_then(Value::as_str),
         );
     }
 }
@@ -2279,6 +2294,8 @@ pub fn health(project_dir: &Path) -> SpoolHealth {
 /// are diagnosed here — an unreadable store is NOT the same as no captures.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureTrail {
+    /// Only captures produced by the current OS and CLI installation.
+    pub local_by_harness: std::collections::BTreeMap<String, String>,
     /// Last durable capture ts per harness (max RFC3339 across the store).
     pub last_by_harness: std::collections::BTreeMap<String, String>,
     /// Evidence problems (bounded list): files that could not be read and
@@ -2290,6 +2307,36 @@ pub struct CaptureTrail {
 /// flooding a health document with one row per torn line.
 const TRAIL_DIAGNOSED_MAX: usize = 16;
 
+/// Inspect a single current-runtime session without reading raw prompt content.
+pub fn session_capture(
+    project: &Path,
+    harness: &str,
+    session: &str,
+) -> std::io::Result<Option<String>> {
+    let file = segment_file(harness, Some(session));
+    let path = segments_dir(project).join(&file);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let bytes = match std::fs::read(frontier_path(&path)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    let f: SessionFrontier = serde_json::from_slice(&bytes)?;
+    Ok(
+        if f.schema == FRONTIER_SCHEMA_V1
+            && f.segment == file
+            && f.records > 0
+            && f.runtime == Some(crate::digest_delivery::runtime_scope())
+        {
+            f.last_ts
+                .filter(|ts| chrono::DateTime::parse_from_rfc3339(ts).is_ok())
+        } else {
+            None
+        },
+    )
+}
+
 /// Compute the durable capture trail. Read-only and BOUNDED: per-session
 /// durable frontier files (never the raw segment bodies) plus a tail-bounded
 /// window of the legacy spool — health is a compact projection, not a raw
@@ -2300,6 +2347,7 @@ const TRAIL_DIAGNOSED_MAX: usize = 16;
 /// pruned, or silently treated as absent. The raw full inventory remains
 /// available through the read-only spool health surface.
 pub fn capture_trail(project_dir: &Path) -> CaptureTrail {
+    let runtime = crate::digest_delivery::runtime_scope();
     let mut trail = CaptureTrail::default();
     let mut diagnosed_overflow = 0usize;
     let mut note = |trail: &mut CaptureTrail, msg: String| {
@@ -2545,6 +2593,15 @@ pub fn capture_trail(project_dir: &Path) -> CaptureTrail {
                     continue;
                 }
                 record(&mut trail, harness, ts);
+                if frontier.runtime.as_ref() == Some(&runtime) {
+                    let local = trail
+                        .local_by_harness
+                        .entry(harness.to_string())
+                        .or_default();
+                    if ts > local.as_str() {
+                        *local = ts.to_owned();
+                    }
+                }
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}

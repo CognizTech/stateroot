@@ -707,6 +707,13 @@ pub fn install_quirk_full(home: &Path, quirk: &registry::HarnessQuirk, block: &s
                 .to_string(),
         );
     }
+    if registry::is_desktop(quirk.id) && quirk.hooks.is_none() {
+        actions.push(match quirk.id {
+            "chatgpt-work"=>"Work uses project instructions and exact CODEX_THREAD_ID. Check doctor from the Work thread for native delivery.".into(),
+            _=>format!("enable a local plugin with stateroot plugin build --harness {} --out <new-directory> and import it in the desktop client. Hook support depends on the host.",quirk.id)
+        });
+        return actions;
+    }
     let policy = quirk.delivery();
     let tier = match policy.tier {
         registry::DeliveryTier::Automatic => "automatic",

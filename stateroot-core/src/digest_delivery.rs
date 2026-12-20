@@ -95,6 +95,8 @@ struct Ledger {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LedgerEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime: Option<String>,
     harness: String,
     handoff_seq: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +238,7 @@ pub fn mark_delivered(
     );
     let mut ledger = load_or_migrate(project_dir);
     ledger.entries.push(LedgerEntry {
+        runtime: Some(runtime_scope()),
         harness: normalize_harness(harness),
         handoff_seq: handoff_seq(project_dir),
         session_id: session_id_from_payload(payload),
@@ -261,10 +264,15 @@ fn decide(
     channel: DeliveryChannel,
     now: &str,
 ) -> DeliveryDecision {
+    let runtime = runtime_scope();
     let session_entries: Vec<&LedgerEntry> = ledger
         .entries
         .iter()
-        .filter(|e| e.intent == DeliveryIntent::Session && e.harness == harness)
+        .filter(|e| {
+            e.intent == DeliveryIntent::Session
+                && e.harness == harness
+                && e.runtime.as_ref().is_none_or(|r| r == &runtime)
+        })
         .collect();
 
     match channel {
@@ -276,6 +284,16 @@ fn decide(
             // near-simultaneous retries; anything older is a new session
             // and must receive the digest — a starved session (no state,
             // no identity) costs far more than a rare double print.
+            if let Some(id) = session_id {
+                if let Some(latest) = session_entries.iter().rev().find(|e| {
+                    e.session_id.as_deref() == Some(id) && e.runtime.as_ref() == Some(&runtime)
+                }) {
+                    if latest.handoff_seq == seq && latest.content_fp == content_fp {
+                        return DeliveryDecision::no("same_session");
+                    }
+                }
+                return DeliveryDecision::yes("fresh");
+            }
             let duplicate = session_entries.iter().any(|e| {
                 e.handoff_seq == seq
                     && e.content_fp == content_fp
@@ -342,8 +360,10 @@ pub fn hook_output_since(project_dir: &Path, harness: &str, session: &str, attem
         return false;
     };
     let harness = normalize_harness(harness);
+    let runtime = runtime_scope();
     ledger.entries.iter().rev().any(|entry| {
-        entry.harness == harness
+        entry.runtime.as_ref() == Some(&runtime)
+            && entry.harness == harness
             && entry.session_id.as_deref() == Some(session)
             && entry.channel == DeliveryChannel::Hook
             && chrono::DateTime::parse_from_rfc3339(&entry.delivered_at)
@@ -370,11 +390,40 @@ pub fn delivery_evidence(
     delivery_evidence_matching(project_dir, |_| true)
 }
 
+/// A checkout can be shared between Windows, WSL and separate installations.
+/// The opaque scope contains no stored host paths or user names.
+pub(crate) fn runtime_scope() -> String {
+    let dir = crate::config::config_dir().unwrap_or_default();
+    let name = std::env::var("WSL_DISTRO_NAME").unwrap_or_default();
+    let input = format!("{}|{name}|{}", std::env::consts::OS, dir.display());
+    blake3::hash(input.as_bytes()).to_hex()[..24].to_string()
+}
+
+/// A desktop calling resume is a separate observation from a native hook.
+/// Only match this installation and this precise conversation.
+pub fn session_delivery(
+    project: &Path,
+    harness: &str,
+    session: &str,
+    channel: DeliveryChannel,
+) -> Option<String> {
+    let harness = normalize_harness(harness);
+    let runtime = runtime_scope();
+    delivery_evidence_matching(project, |entry| {
+        entry.channel == channel
+            && entry.runtime.as_ref() == Some(&runtime)
+            && entry.session_id.as_deref() == Some(session)
+    })
+    .0
+    .remove(&harness)
+}
+
 pub(crate) fn integration_delivery_evidence(
     project_dir: &Path,
 ) -> (std::collections::BTreeMap<String, String>, Option<String>) {
+    let runtime = runtime_scope();
     delivery_evidence_matching(project_dir, |entry| {
-        entry.harness != "opencode" || entry.channel == DeliveryChannel::Hook
+        entry.runtime.as_ref() == Some(&runtime) && entry.channel == DeliveryChannel::Hook
     })
 }
 
@@ -449,6 +498,7 @@ fn migrate_legacy(project_dir: &Path, ledger: &mut Ledger) {
             .and_then(Value::as_str)
             .unwrap_or("unattributed");
         ledger.entries.push(LedgerEntry {
+            runtime: None,
             harness: normalize_harness(harness),
             handoff_seq: marker
                 .get("handoff_seq")

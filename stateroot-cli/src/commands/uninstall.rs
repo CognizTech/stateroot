@@ -62,6 +62,26 @@ fn remove_harness_registrations(ctx: &Ctx, home: &Path) -> Result<()> {
     if restored > 0 {
         println!("  restored {restored} native MCP launchers");
     }
+    for (id, rel) in [
+        ("workbuddy", ".workbuddy-ai/skills"),
+        (
+            "kimi-work",
+            "AppData/Roaming/kimi-desktop/daimon-share/daimon/skills",
+        ),
+    ] {
+        let root = core::paths::resolve_registry_path(home, id, rel);
+        for slug in ["stateroot", "stateroot-skill-router", "stateroot-dot"] {
+            let dir = root.join(slug);
+            if std::fs::read(dir.join(".stateroot-projection.json"))
+                .ok()
+                .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
+                .is_some_and(|v| v["managed_by"] == "stateroot" && v["slug"] == slug)
+                && !dir.is_symlink()
+            {
+                std::fs::remove_dir_all(dir)?;
+            }
+        }
+    }
     // Every registered adapter (not just detected ones — leftovers from
     // older installs must go too). These paths are shared with the legacy
     // monorepo CLI, so its registrations are removed as well.

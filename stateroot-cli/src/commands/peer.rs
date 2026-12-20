@@ -12,6 +12,9 @@ const WAKE_NOT_CONFIRMED: &str = "Queued for the receiving session. No native wa
 
 fn hook_delivery_detail(harness: &str) -> Option<&'static str> {
     match harness {
+        "chatgpt-work"|"claude-cowork"|"kimi-work"|"workbuddy"=>Some(
+            "Queued for this desktop conversation. No idle wake confirmed. The next native hook or session-bound resume can present it.",
+        ),
         "cursor" => Some(
             "Queued for the addressed Cursor Desktop chat. It can receive at a completed turn or on its next prompt.",
         ),
@@ -42,10 +45,12 @@ pub(super) fn observed_session<'a>(harness: &str, payload: &'a Value) -> Option<
     if payload["parent_session_id"]
         .as_str()
         .is_some_and(|id| !id.is_empty())
-        || (matches!(harness, "claude-code" | "codex")
-            && payload["agent_id"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty()))
+        || (matches!(
+            harness,
+            "claude-code" | "codex" | "chatgpt-work" | "claude-cowork" | "workbuddy" | "kimi-work"
+        ) && payload["agent_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()))
     {
         return None;
     }

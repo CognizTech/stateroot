@@ -123,7 +123,7 @@ impl DigestDeliveryPolicy {
     /// Policy for a canonical adapter id. Unknown ids are degraded.
     pub fn for_id(id: &str) -> Self {
         match id {
-            "claude-code" | "codex" | "kimi" | "codebuddy" | "devin" => Self {
+            "claude-code" | "codex" | "kimi" | "codebuddy" | "devin" | "chatgpt-work" | "workbuddy" | "claude-cowork" => Self {
                 primary_event: "session_start",
                 session_start_prints: true,
                 session_start_marks: true,
@@ -158,7 +158,7 @@ impl DigestDeliveryPolicy {
                 tier: DeliveryTier::Automatic,
                 note: "SessionStart injects via the injectSteps envelope; first PreInvocation covers hosts that never fire SessionStart",
             },
-            "kimi-code" => Self {
+            "kimi-code" | "kimi-work" => Self {
                 primary_event: "user_prompt_submit",
                 session_start_prints: false,
                 session_start_marks: false,
@@ -618,6 +618,78 @@ const DSH_EVENTS: &[(&str, &str)] = &[
 /// see `skill_federation::load_registry()` for the shared contract.
 pub const ADAPTERS: &[HarnessQuirk] = &[
     HarnessQuirk {
+        id: "chatgpt-work",
+        display: "ChatGPT Work",
+        tier: Tier::C,
+        detect: &[
+            "AppData/Local/Packages/OpenAI.Codex_2p2nqsd0c76g0",
+            "Library/Application Support/Codex",
+        ],
+        detect_cmds: &[],
+        instruction_file: None,
+        mcp: None,
+        hooks: None,
+        injection: Injection::StdoutJson,
+        compact_injection: false,
+        events: es::ALL,
+        legacy_id: None,
+        event_map: CODEX_EVENTS,
+    },
+    HarnessQuirk {
+        id: "workbuddy",
+        display: "WorkBuddy AI",
+        tier: Tier::A,
+        detect: &[".workbuddy-ai", ".workbuddy/settings.json"],
+        detect_cmds: &[],
+        instruction_file: Some(".workbuddy-ai/CODEBUDDY.md"),
+        mcp: None,
+        hooks: Some(HookTarget {
+            path: ".workbuddy-ai/settings.json",
+            format: HookFormat::NestedJson,
+        }),
+        injection: Injection::StdoutJson,
+        compact_injection: true,
+        events: es::ALL,
+        legacy_id: None,
+        event_map: CODEBUDDY_EVENTS,
+    },
+    HarnessQuirk {
+        id: "kimi-work",
+        display: "Kimi Work",
+        tier: Tier::C,
+        detect: &[
+            "AppData/Roaming/kimi-desktop/daimon-share",
+            "Library/Application Support/kimi-desktop/daimon-share",
+        ],
+        detect_cmds: &[],
+        instruction_file: None,
+        mcp: None,
+        hooks: None,
+        injection: Injection::UserPromptSubmit,
+        compact_injection: true,
+        events: es::ALL,
+        legacy_id: None,
+        event_map: KIMI_CODE_EVENTS,
+    },
+    HarnessQuirk {
+        id: "claude-cowork",
+        display: "Claude Cowork",
+        tier: Tier::C,
+        detect: &[
+            "AppData/Roaming/Claude/local-agent-mode-sessions",
+            "Library/Application Support/Claude/local-agent-mode-sessions",
+        ],
+        detect_cmds: &[],
+        instruction_file: None,
+        mcp: None,
+        hooks: None,
+        injection: Injection::StdoutJson,
+        compact_injection: true,
+        events: es::ALL,
+        legacy_id: None,
+        event_map: CLAUDE_EVENTS,
+    },
+    HarnessQuirk {
         id: "dot",
         display: "ChatGPT Dot",
         tier: Tier::C,
@@ -1065,6 +1137,19 @@ pub const ADAPTERS: &[HarnessQuirk] = &[
     },
 ];
 
+pub fn is_desktop(id: &str) -> bool {
+    matches!(
+        id,
+        "chatgpt-work" | "workbuddy" | "kimi-work" | "claude-cowork"
+    )
+}
+
+/// The desktop and CLI use the same Codex configuration. Only a positive
+/// origin signal distinguishes Work from ordinary Codex in that profile.
+pub fn codex_work() -> bool {
+    std::env::var("CODEX_INTERNAL_ORIGINATOR_OVERRIDE").as_deref() == Ok("codex_work_desktop")
+}
+
 /// Look up a quirk by canonical id.
 pub fn quirk(id: &str) -> Option<&'static HarnessQuirk> {
     ADAPTERS.iter().find(|q| q.id == id)
@@ -1276,8 +1361,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_has_21_unique_rows() {
-        assert_eq!(ADAPTERS.len(), 21);
+    fn registry_has_unique_rows() {
         let mut ids: Vec<&str> = ADAPTERS.iter().map(|q| q.id).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -1286,7 +1370,7 @@ mod tests {
             assert!(!q.display.is_empty(), "{}: empty display", q.id);
             assert!(!q.detect.is_empty(), "{}: no detect markers", q.id);
             assert!(
-                !q.detect_cmds.is_empty() || q.id == "dot",
+                !q.detect_cmds.is_empty() || q.id == "dot" || is_desktop(q.id),
                 "{}: no detect commands",
                 q.id
             );
@@ -1594,7 +1678,7 @@ mod tests {
                 quirk.id
             );
             match quirk.id {
-                "kimi-code" => {
+                "kimi-code" | "kimi-work" => {
                     assert_eq!(policy.primary_event, "user_prompt_submit");
                     assert!(!policy.session_start_prints);
                     assert!(policy.prompt_submit_injects);
@@ -1658,7 +1742,8 @@ mod tests {
                         "dsh note must name the verified injection channel"
                     );
                 }
-                "claude-code" | "codex" | "kimi" | "codebuddy" | "devin" => {
+                "claude-code" | "codex" | "kimi" | "codebuddy" | "devin" | "chatgpt-work"
+                | "workbuddy" | "claude-cowork" => {
                     assert!(policy.session_start_marks);
                     assert!(policy.prompt_submit_injects);
                     assert_eq!(policy.tier, DeliveryTier::Automatic);

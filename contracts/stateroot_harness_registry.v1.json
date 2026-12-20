@@ -103,6 +103,183 @@
       }
     },
     {
+      "id": "chatgpt-work",
+      "display": "ChatGPT Work",
+      "aliases": [
+        "chatgpt-work",
+        "codex_work_desktop"
+      ],
+      "framing": "ChatGPT Work desktop session with local project continuity.",
+      "tier": "C",
+      "detect": [
+        "AppData/Local/Packages/OpenAI.Codex_2p2nqsd0c76g0",
+        "Library/Application Support/Codex"
+      ],
+      "detect_cmds": [],
+      "skill_source_roots": {
+        "global": [],
+        "project": []
+      },
+      "builtin_policy": "none",
+      "builtin_roots": [],
+      "projection_roots": {
+        "global": [
+          ".agents/skills"
+        ],
+        "project": [
+          ".agents/skills"
+        ]
+      },
+      "delegation": {
+        "mode": "handoff_only",
+        "command": null,
+        "pty": false,
+        "print_mode": false,
+        "handoff_only": true
+      },
+      "reload": "restart",
+      "capabilities": [
+        "planning"
+      ],
+      "mcp_config": {
+        "global": [],
+        "project": []
+      }
+    },
+    {
+      "id": "workbuddy",
+      "display": "WorkBuddy AI",
+      "aliases": [
+        "workbuddy",
+        "workbuddy-ai"
+      ],
+      "framing": "WorkBuddy AI desktop session with local project continuity.",
+      "tier": "A",
+      "detect": [
+        ".workbuddy-ai",
+        ".workbuddy/settings.json"
+      ],
+      "detect_cmds": [],
+      "skill_source_roots": {
+        "global": [],
+        "project": []
+      },
+      "builtin_policy": "none",
+      "builtin_roots": [],
+      "projection_roots": {
+        "global": [
+          ".workbuddy-ai/skills"
+        ],
+        "project": [
+          ".agents/skills"
+        ]
+      },
+      "delegation": {
+        "mode": "handoff_only",
+        "command": null,
+        "pty": false,
+        "print_mode": false,
+        "handoff_only": true
+      },
+      "reload": "restart",
+      "capabilities": [
+        "planning"
+      ],
+      "mcp_config": {
+        "global": [],
+        "project": []
+      }
+    },
+    {
+      "id": "kimi-work",
+      "display": "Kimi Work",
+      "aliases": [
+        "kimi-work",
+        "kimi_work"
+      ],
+      "framing": "Kimi Work desktop session with local project continuity.",
+      "tier": "C",
+      "detect": [
+        "AppData/Roaming/kimi-desktop/daimon-share",
+        "Library/Application Support/kimi-desktop/daimon-share"
+      ],
+      "detect_cmds": [],
+      "skill_source_roots": {
+        "global": [],
+        "project": []
+      },
+      "builtin_policy": "none",
+      "builtin_roots": [],
+      "projection_roots": {
+        "global": [
+          "AppData/Roaming/kimi-desktop/daimon-share/daimon/skills"
+        ],
+        "project": [
+          ".agents/skills"
+        ]
+      },
+      "delegation": {
+        "mode": "handoff_only",
+        "command": null,
+        "pty": false,
+        "print_mode": false,
+        "handoff_only": true
+      },
+      "reload": "restart",
+      "capabilities": [
+        "planning"
+      ],
+      "mcp_config": {
+        "global": [],
+        "project": []
+      }
+    },
+    {
+      "id": "claude-cowork",
+      "display": "Claude Cowork",
+      "aliases": [
+        "claude-cowork",
+        "cowork",
+        "claude-work"
+      ],
+      "framing": "Claude Cowork desktop session with local project continuity.",
+      "tier": "C",
+      "detect": [
+        "AppData/Roaming/Claude/local-agent-mode-sessions",
+        "Library/Application Support/Claude/local-agent-mode-sessions"
+      ],
+      "detect_cmds": [],
+      "skill_source_roots": {
+        "global": [],
+        "project": []
+      },
+      "builtin_policy": "none",
+      "builtin_roots": [],
+      "projection_roots": {
+        "global": [
+          ".agents/skills"
+        ],
+        "project": [
+          ".agents/skills"
+        ]
+      },
+      "delegation": {
+        "mode": "handoff_only",
+        "command": null,
+        "pty": false,
+        "print_mode": false,
+        "handoff_only": true
+      },
+      "reload": "restart",
+      "capabilities": [
+        "planning"
+      ],
+      "mcp_config": {
+        "global": [],
+        "project": []
+      }
+    },
+    {
       "id": "cursor",
       "display": "Cursor",
       "aliases": [

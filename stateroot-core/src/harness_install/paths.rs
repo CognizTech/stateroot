@@ -111,7 +111,16 @@ pub fn kimi_code_root_in(home: &Path, env: Option<OsString>) -> PathBuf {
 
 /// CodeBuddy config root: `$CODEBUDDY_CONFIG_DIR` or `home/.codebuddy`.
 pub fn codebuddy_root_in(home: &Path, env: Option<OsString>) -> PathBuf {
-    agent_config_home(env).unwrap_or_else(|| home.join(".codebuddy"))
+    // The bundled WorkBuddy runtime exports both profile variables.
+    // Its settings must have a single hook owner even inside that runtime.
+    agent_config_home(env)
+        .filter(|dir| {
+            !crate::path_identity::host_paths_equivalent(
+                &dir.to_string_lossy(),
+                &workbuddy_root(home).to_string_lossy(),
+            )
+        })
+        .unwrap_or_else(|| home.join(".codebuddy"))
 }
 
 /// CodeBuddy config root using the process environment.
@@ -191,6 +200,16 @@ pub fn hermes_root(home: &Path) -> PathBuf {
     hermes_root_in(home, std::env::var_os(ENV_HERMES_HOME))
 }
 
+pub fn workbuddy_root(home: &Path) -> PathBuf {
+    if let Some(dir) = agent_config_home(std::env::var_os("WORKBUDDY_CONFIG_DIR")) {
+        return dir;
+    }
+    if !home.join(".workbuddy-ai").is_dir() && home.join(".workbuddy/settings.json").is_file() {
+        return home.join(".workbuddy");
+    }
+    home.join(".workbuddy-ai")
+}
+
 fn resolve_prefixed(root: PathBuf, home: &Path, rel: &str, prefix: &str) -> PathBuf {
     if rel == prefix {
         return root;
@@ -230,6 +249,17 @@ pub fn resolve_registry_path_in(
     codebuddy_home: Option<OsString>,
 ) -> PathBuf {
     match quirk_id {
+        "kimi-work"
+            if rel.starts_with("AppData/Roaming/kimi-desktop/")
+                && !home.join("AppData/Roaming/kimi-desktop").is_dir()
+                && home
+                    .join("Library/Application Support/kimi-desktop")
+                    .is_dir() =>
+        {
+            home.join("Library/Application Support")
+                .join(rel.trim_start_matches("AppData/Roaming/"))
+        }
+        "workbuddy" => resolve_prefixed(workbuddy_root(home), home, rel, ".workbuddy-ai"),
         "codex" => resolve_prefixed(codex_root_in(home, codex_home), home, rel, ".codex"),
         "claude-code" => resolve_claude_path_in(home, rel, claude_config),
         "kimi-code" => resolve_prefixed(
@@ -428,7 +458,16 @@ pub fn stateroot_binary() -> String {
     if let Ok(exe) = std::env::current_exe() {
         if exe.file_stem().and_then(|s| s.to_str()) == Some("stateroot") {
             if let Ok(abs) = std::fs::canonicalize(&exe) {
-                return abs.display().to_string();
+                let text = abs.to_string_lossy();
+                // Rust canonicalization returns extended paths on Windows.
+                // cmd.exe cannot start even a short local path in that form.
+                if let Some(drive) = text
+                    .strip_prefix(r"\\?\")
+                    .filter(|p| p.as_bytes().get(1) == Some(&b':'))
+                {
+                    return drive.to_string();
+                }
+                return text.into_owned();
             }
         }
     }
@@ -437,10 +476,18 @@ pub fn stateroot_binary() -> String {
 
 /// Hook command string — absolute `stateroot` path when `current_exe` is the real CLI.
 pub fn hook_command(quirk_id: &str, canonical: &str) -> String {
-    format!(
-        "{} hook {canonical} --harness {quirk_id}",
-        stateroot_binary()
-    )
+    let bin = stateroot_binary();
+    let bin = if cfg!(windows) {
+        bin.replace('\\', "/")
+    } else {
+        bin
+    };
+    let exe = if bin.contains([' ', '&', '(', ')']) {
+        format!("\"{bin}\"")
+    } else {
+        bin
+    };
+    format!("{exe} hook {canonical} --harness {quirk_id}")
 }
 
 #[cfg(test)]

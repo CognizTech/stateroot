@@ -257,6 +257,23 @@ with `SkillWriteRequest` and `SkillInspection`. Both CLI `skill write` and MCP
 valid; optional resource and evidence fields use the same staged package
 publication contract and immediate activation.
 
+## Desktop agents
+
+Start a fresh conversation after installing or updating StateRoot. If the app asks you to review a hook, check that it points to your installed StateRoot CLI. The Windows installer uses shell-compatible paths. A change to a command may require a new hook review.
+
+| Client | Local integration |
+|---|---|
+| ChatGPT Work | Uses the Codex hooks when the runtime exposes them. Project instructions give the agent a fallback for loading context, capturing the prompt and registering the exact thread. |
+| WorkBuddy AI | Setup merges native hooks in the WorkBuddy profile and installs the StateRoot skill. |
+| Kimi Work | Setup projects the skill into the detected desktop profile. Use the native plugin package for lifecycle hooks and project MCP. |
+| Claude Cowork | Use a local plugin package with a runtime that can reach the CLI and checkout. A remote VM may only have the skill. |
+
+Ask the agent to check this conversation with `stateroot doctor --json` in ChatGPT Work, or `stateroot doctor --harness <client> --session <id> --json` for a specific native session. Doctor separates manual resume from hook delivery and limits integration evidence to this installation. Old evidence without a runtime identifier remains in project history. A saved checkpoint can have a pending snapshot if the sandbox denies Git writes. The continuity service retries the current checkout when permitted.
+
+Use `stateroot plugin build --harness kimi-work --out <new-folder>` or `--harness claude-cowork` outside the checkout. Import the result through the app's plugin controls. The package is tied to this checkout. For a portable Agent Plugins host, `--harness chatgpt-work` builds the portable format. Native client support and hook permissions determine which events reach StateRoot.
+
+In hookless sessions the agent can use `stateroot resume --harness <client> --session <id> --prompt-stdin` to register its mailbox, retain the supplied prompt as assisted evidence and read pending mail. ChatGPT Work supplies the thread ID through its environment. Use `--force` after compaction. A queued message may need another turn in the desktop app.
+
 ## `stateroot peer`
 
 To ask for a fresh conversation, tell your agent “Start a new Claude Code

@@ -1092,8 +1092,19 @@ pub async fn run(
     no_accept: bool,
     force: bool,
     deterministic: bool,
+    session: Option<&str>,
+    prompt_stdin: bool,
 ) -> anyhow::Result<()> {
     let project = ctx.require_project()?;
+    let harness = super::desktop::resolve_harness(harness);
+    let native = super::desktop::session(harness, session)?;
+    anyhow::ensure!(
+        !prompt_stdin
+            || native.is_some()
+                && harness.is_some_and(stateroot_core::harness_install::registry::is_desktop),
+        "--prompt-stdin needs a desktop harness and its exact native session"
+    );
+    let payload = json!({"session_id":native});
 
     // An explicit resume harness is direct local evidence. Persist it before
     // duplicate-delivery suppression so even an early return refreshes the
@@ -1102,6 +1113,7 @@ pub async fn run(
         .map(|id| super::active_harness::record(&ctx.cwd, id))
         .transpose()?;
     let caller = recorded_harness.as_deref().unwrap_or(UNATTRIBUTED_CALLER);
+    let attachment = super::desktop::attach(ctx, caller, native.as_deref(), prompt_stdin)?;
     let content_fp = digest_delivery::content_fingerprint(&ctx.cwd);
     if !force {
         let decision = digest_delivery::should_deliver(
@@ -1109,11 +1121,16 @@ pub async fn run(
             caller,
             DeliveryIntent::Session,
             DeliveryChannel::Resume,
-            &json!({}),
+            &payload,
             &content_fp,
             false,
         );
         if !decision.deliver {
+            if let Some(binding) = attachment.as_ref() {
+                binding.present()?;
+                println!("StateRoot context already delivered in this session. Use --force after compaction.");
+                return Ok(());
+            }
             let seq = digest_delivery::handoff_seq(&ctx.cwd);
             println!(
                 "(StateRoot resume was delivered moments ago for handoff seq {seq} — \
@@ -1373,6 +1390,9 @@ skipping duplicate. If this session has no digest in context, pass --force to re
         out.push_str(&format!("\n---\n\n{footer}\n"));
     }
 
+    if let Some(binding) = attachment.as_ref() {
+        binding.present()?;
+    }
     print!("{out}");
     digest_delivery::mark_delivered(
         &ctx.cwd,
@@ -1380,7 +1400,7 @@ skipping duplicate. If this session has no digest in context, pass --force to re
         DeliveryIntent::Session,
         DeliveryChannel::Resume,
         "resume",
-        &json!({}),
+        &payload,
         &content_fp,
     );
     // Telemetry: explicit resume after successful non-empty delivery counts

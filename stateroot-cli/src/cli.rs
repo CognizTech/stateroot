@@ -124,6 +124,11 @@ pub enum Command {
     },
     /// Diagnose the local setup (config, store, registry, hooks, federation).
     Doctor {
+        /// Inspect the exact runtime and conversation alongside overall health.
+        #[arg(long, requires = "session")]
+        harness: Option<String>,
+        #[arg(long, requires = "harness")]
+        session: Option<String>,
         /// Machine-readable JSON (typed checks + integration health).
         #[arg(long)]
         json: bool,
@@ -793,6 +798,12 @@ pub struct ResumeArgs {
     /// Harness to tailor the digest for.
     #[arg(long)]
     pub harness: Option<String>,
+    /// Register this exact native conversation and present its pending mail.
+    #[arg(long, conflicts_with = "continuation")]
+    pub session: Option<String>,
+    /// Record the supplied user prompt as agent-assisted desktop evidence.
+    #[arg(long, conflicts_with = "continuation")]
+    pub prompt_stdin: bool,
     /// Do not mark the handoff as accepted by this harness.
     #[arg(long = "no-accept")]
     pub no_accept: bool,

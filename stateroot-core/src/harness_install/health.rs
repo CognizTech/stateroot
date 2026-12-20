@@ -852,7 +852,7 @@ fn skills_component(home: &Path, quirk: &HarnessQuirk) -> ComponentHealth {
         return ComponentHealth::not_applicable();
     }
     for rel in &entry.projection_roots.global {
-        let dir = home.join(rel).join("stateroot");
+        let dir = paths::resolve_registry_path(home, quirk.id, rel).join("stateroot");
         if dir.join("SKILL.md").is_file() {
             return ComponentHealth::new(
                 ComponentState::Ok,
@@ -994,7 +994,7 @@ pub fn integration_health(
             problems.push(format!("hooks: {}", hooks.detail));
             push_repair(&mut repair, "stateroot install");
         }
-        if detection.config_dir && !detection.binary_found {
+        if detection.config_dir && !detection.binary_found && !quirk.detect_cmds.is_empty() {
             problems.push(format!("binary: {}", binary.detail));
         }
         if !any_surface {
@@ -1004,9 +1004,12 @@ pub fn integration_health(
         let last_delivery = deliveries.as_ref().and_then(|m| m.get(quirk.id).cloned());
         let last_capture = captures
             .as_ref()
-            .and_then(|trail| trail.last_by_harness.get(quirk.id).cloned());
-        let flow_observed =
-            last_delivery.is_some() || (quirk.id != "opencode" && last_capture.is_some());
+            .and_then(|trail| trail.local_by_harness.get(quirk.id).cloned());
+        let flow_observed = last_delivery.is_some()
+            || (!matches!(
+                quirk.id,
+                "opencode" | "codex" | "chatgpt-work" | "workbuddy" | "kimi-work" | "claude-cowork"
+            ) && last_capture.is_some());
         // This harness's own capture-evidence diagnoses attach to its row —
         // unreadable evidence never promotes, and it reads as diagnosed,
         // not absent.
@@ -1052,7 +1055,16 @@ pub fn integration_health(
             ));
         }
 
-        let degraded = (policy.tier == DeliveryTier::Degraded).then(|| policy.note.to_string());
+        // Desktop clients can run in skills-only or sandboxed modes even
+        // when a native adapter is present on disk.
+        let desktop_pending = registry::is_desktop(quirk.id) && !flow_observed;
+        let policy_note = if desktop_pending {
+            "No native context delivery verified in this desktop runtime. Use session-bound resume when hooks are unavailable."
+        } else {
+            policy.note
+        };
+        let degraded = (policy.tier == DeliveryTier::Degraded || desktop_pending)
+            .then(|| policy_note.to_string());
         rows.push(HarnessHealth {
             harness: quirk.id.to_string(),
             display: quirk.display.to_string(),
@@ -1074,8 +1086,12 @@ pub fn integration_health(
             instructions,
             mcp,
             skills,
-            delivery_tier: policy.tier,
-            delivery_note: policy.note.to_string(),
+            delivery_tier: if desktop_pending {
+                DeliveryTier::Degraded
+            } else {
+                policy.tier
+            },
+            delivery_note: policy_note.to_string(),
             degraded,
             last_delivery,
             last_capture,

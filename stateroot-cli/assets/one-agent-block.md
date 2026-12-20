@@ -9,6 +9,7 @@ For StateRoot workflows, use the `stateroot` skill or `stateroot skill show stat
 
 ### Protocol (always)
 
+- **ChatGPT Work** (`CODEX_INTERNAL_ORIGINATOR_OVERRIDE=codex_work_desktop`): follow the desktop rule in the project's AGENTS.md. If no native context arrives, use `stateroot resume --harness chatgpt-work` once. Your exact thread ID is read automatically. Use `chatgpt-work` as your actor.
 - Session start: consume the auto-injected StateRoot digest when hooks put it in context. Only run `{{RESUME_CMD}}` if no identity/resume digest appeared. Manual resume is the last fallback — except in hook-less sessions (IDE/ACP integrations fire no hooks), where no digest ever arrives: there resume at session start is required, and a `--force` reprint after any context compaction re-anchors identity. Never run resume twice in the same session (the CLI dedupes; pass `--force` only if the user asks to reprint). Run it **unpiped**. Never pipe `resume` (or the hook digest) through `head`, `tail`, `less`, or any line/byte limiter (`2>&1 | head -100` is forbidden) — read the entire output.
 - After any state-changing step: `stateroot checkpoint --note "<what changed>"`.
 - Before retrying an approach: check "Failed approaches / bugs" in the resume digest.

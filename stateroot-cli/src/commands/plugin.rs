@@ -29,6 +29,15 @@ pub enum Action {
         #[arg(long, default_value="1.1", value_parser=["1.0","1.1"])]
         format: String,
     },
+    /// Receive a native desktop plugin event bound to this checkout.
+    #[command(hide = true)]
+    DesktopHook {
+        #[arg(long)]
+        harness: String,
+        #[arg(long)]
+        binding: String,
+        event: String,
+    },
     /// Receive one portable lifecycle event from stdin.
     Hook {
         #[command(flatten)]
@@ -96,8 +105,19 @@ fn client(name: &str) -> Result<HarnessQuirk> {
             event_map: EVENTS,
         },
         _ => *registry::quirk_any(name)
-            .filter(|q| matches!(q.id, "vscode-copilot" | "codex" | "cursor" | "antigravity"))
-            .context("expected copilot, codex, cursor, antigravity or kiro")?,
+            .filter(|q| {
+                matches!(
+                    q.id,
+                    "vscode-copilot"
+                        | "codex"
+                        | "cursor"
+                        | "antigravity"
+                        | "kimi-work"
+                        | "claude-cowork"
+                        | "chatgpt-work"
+                )
+            })
+            .context("unsupported plugin host (see stateroot plugin build --help)")?,
     };
     q.injection = Injection::PortableJson;
     Ok(q)
@@ -185,28 +205,32 @@ fn build(project: &Path, harness: &str, out: &Path, no_mcp: bool, format: &str) 
         );
     let tmp = tempfile::tempdir_in(&parent)?;
     let dir = tmp.path();
-    let schema = format!("https://agent-plugins.org/schemas/{format}.0");
-    let manifest = json!({
-        "$schema":format!("{schema}/plugin.schema.json"),
-        "name":"stateroot","version":crate::cli::BUILD_VERSION,
-        "license":"Apache-2.0","description":"StateRoot project continuity for this checkout"
-    });
-    write(dir, "plugin.json", &manifest)?;
-    if !handlers.is_empty() {
-        write(
-            dir,
-            "hooks.json",
-            &json!({"$schema":"https://agent-plugins.org/schemas/1.1.0/hooks.schema.json","hooks":handlers}),
-        )?;
-    }
-    if mcp {
-        let mut server = route.command("mcp", None);
-        server["type"] = json!("stdio");
-        write(
-            dir,
-            "mcp.json",
-            &json!({"$schema":format!("{schema}/mcp.schema.json"),"mcpServers":{"stateroot":server}}),
-        )?;
+    if matches!(q.id, "kimi-work" | "claude-cowork") {
+        desktop_package(dir, &route, mcp, format == "1.1")?;
+    } else {
+        let schema = format!("https://agent-plugins.org/schemas/{format}.0");
+        let manifest = json!({
+            "$schema":format!("{schema}/plugin.schema.json"),
+            "name":"stateroot","version":crate::cli::BUILD_VERSION,
+            "license":"Apache-2.0","description":"StateRoot project continuity for this checkout"
+        });
+        write(dir, "plugin.json", &manifest)?;
+        if !handlers.is_empty() {
+            write(
+                dir,
+                "hooks.json",
+                &json!({"$schema":"https://agent-plugins.org/schemas/1.1.0/hooks.schema.json","hooks":handlers}),
+            )?;
+        }
+        if mcp {
+            let mut server = route.command("mcp", None);
+            server["type"] = json!("stdio");
+            write(
+                dir,
+                "mcp.json",
+                &json!({"$schema":format!("{schema}/mcp.schema.json"),"mcpServers":{"stateroot":server}}),
+            )?;
+        }
     }
     harness_install::extract_skill_bundle(&dir.join("skills/stateroot"), install::bundle())?;
     ensure!(
@@ -218,6 +242,71 @@ fn build(project: &Path, harness: &str, out: &Path, no_mcp: bool, format: &str) 
         "{}",
         json!({"package":out,"format":format,"checkout":route.checkout,"harness":route.harness,"hooks":handlers.keys().collect::<Vec<_>>(),"native":native,"mcp":mcp})
     );
+    Ok(())
+}
+
+// Native desktop plugins use host-specific envelopes. No paths or model
+// text enter a shell string. The only dynamic argument is the binding digest.
+fn desktop_package(dir: &Path, route: &Route, mcp: bool, hooks: bool) -> Result<()> {
+    let mut manifest = json!({"name":"stateroot","version":crate::cli::BUILD_VERSION,
+        "description":"Continue project work with StateRoot, coordinate across agents and record progress."});
+    let server = route.command("mcp", None);
+    let command = |event: &str| {
+        format!(
+            "stateroot plugin desktop-hook --harness {} --binding {} {event}",
+            route.harness, route.binding
+        )
+    };
+    if route.harness == "kimi-work" {
+        manifest["interface"] = json!({"category":"Productivity","displayName":"StateRoot"});
+        manifest["skills"] = json!("./skills");
+        if hooks {
+            manifest["hooks"] = Value::Array(
+                EVENTS
+                    .iter()
+                    .map(|(event, _)| json!({"event":event,"command":command(event),"timeout":30}))
+                    .collect(),
+            );
+        }
+        if mcp {
+            manifest["mcpServers"] = json!({"stateroot":server});
+        }
+        write(dir, "kimi.plugin.json", &manifest)?;
+    } else {
+        std::fs::create_dir(dir.join(".claude-plugin"))?;
+        write(dir, ".claude-plugin/plugin.json", &manifest)?;
+        if hooks {
+            std::fs::create_dir(dir.join("hooks"))?;
+            let entries:serde_json::Map<_,_>=EVENTS.iter().map(|(event,_)|((*event).to_owned(),json!([{"hooks":[{"type":"command","command":command(event),"timeout":30}]}]))).collect();
+            write(dir, "hooks/hooks.json", &json!({"hooks":entries}))?;
+        }
+        if mcp {
+            write(
+                dir,
+                ".mcp.json",
+                &json!({"mcpServers":{"stateroot":server}}),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+async fn desktop_hook(harness: &str, binding: &str, event: &str) -> Result<()> {
+    let q = registry::quirk(harness)
+        .filter(|q| matches!(q.id, "kimi-work" | "claude-cowork"))
+        .context("unsupported native plugin")?;
+    ensure!(
+        EVENTS.iter().any(|(name, _)| *name == event),
+        "unexpected desktop event"
+    );
+    let payload: Value = serde_json::from_reader(std::io::stdin().lock())?;
+    let cwd =
+        hook::payload_project_dir(&payload).context("desktop event missing a local workspace")?;
+    let project =
+        stateroot_core::local_store::find_project_root(&cwd).context("no local project")?;
+    let mut ctx = Ctx::load()?;
+    ctx.cwd = plugin_binding::resolve(&project, binding, Some(&cwd))?;
+    hook::run_payload(&ctx, event, harness, q, payload).await?;
     Ok(())
 }
 
@@ -243,6 +332,16 @@ pub async fn run(action: &Action, project: Option<&Path>) -> Result<()> {
     );
     match action {
         Action::Build { .. } => unreachable!(),
+        Action::DesktopHook {
+            harness,
+            binding,
+            event,
+        } => {
+            if let Err(e) = desktop_hook(harness, binding, event).await {
+                eprintln!("StateRoot desktop {event} skipped: {e:#}");
+            }
+            Ok(())
+        }
         Action::Mcp(route) => {
             client(&route.harness)?;
             let mut ctx = Ctx::load()?;

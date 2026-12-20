@@ -137,6 +137,12 @@ when they answer a question from the task. Repeating a page reads the same
 capture, even after a new handoff. Treat a missing or changed capture as
 incomplete and obtain the current full context through the usual resume path.
 
+## Desktop clients
+
+Use the CLI on the computer and checkout the agent actually controls. ChatGPT Work can share the Codex hook file. Verify its own thread through `doctor --json` and review any changed hooks the client prompts about. With no hooks, use the project instruction for session-bound resume on each turn. A repeat presents incoming mail and returns a short confirmation while context is unchanged. Check the `conversation` fields for the exact peer, native hook delivery, explicit resume, capture and snapshot status. Assisted prompts carry `agent_supplied` provenance. No local hook can confirm that a disconnected desktop window has woken up.
+
+WorkBuddy AI uses its own settings and skill folder. For Kimi Work or Claude Cowork use `stateroot plugin build --harness kimi-work --out <fresh-path>` or `--harness claude-cowork`. Install the generated package with the desktop client's native plugin controls. It binds to the current project and fork. The runtime needs local CLI and checkout access for hooks and stdio MCP. Use `--format 1.0` for a skills/MCP package with no lifecycle handlers and `--no-mcp` when a connector already owns the server. Use a connected computer if the client runs in a VM without local file access. Never claim that local setup implies cloud access.
+
 ## Scheduled work
 
 Schedule definitions, dispatch history and completion evidence belong to the project. Automatic execution belongs to the creating installation. A copied schedule alone cannot start work. Check the local service and the job's `armed_here` separately. The service must be running. Expect a delay up to a sweep under normal conditions. A missed series catches up once and keeps its original cadence. Five-field cron defaults to UTC. Supply the user's IANA zone explicitly for local calendar time.

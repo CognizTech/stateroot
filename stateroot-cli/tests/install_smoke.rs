@@ -99,12 +99,12 @@ fn install_wires_one_harness_and_reports_configured_not_observed() {
     let command = hooks["hooks"]["sessionStart"][0]["command"]
         .as_str()
         .expect("hook command");
-    assert!(
-        command.contains(&format!(
-            "{} hook session_start --harness cursor",
-            exe.display()
-        )),
-        "hook command references the tested binary: {command}"
+    assert!(command.ends_with(" hook session_start --harness cursor"));
+    let binary = stateroot_core::harness_install::health::binary_of_command(command)
+        .expect("managed executable");
+    assert_eq!(
+        std::fs::canonicalize(binary).expect("hook binary on disk"),
+        exe
     );
     // MCP + instruction block + skill entrypoint.
     // The MCP entry is the stdio bridge on PATH (bare `stateroot`) — the
@@ -409,5 +409,103 @@ fn no_agent_machine_is_an_explicit_cli_only_outcome() {
     assert!(
         events.iter().all(|e| e["event"] != "integration_completed"),
         "a no-agent install is not an integration success: {events:?}"
+    );
+}
+
+#[test]
+fn desktop_session_evidence_is_scoped_and_resume_preserves_exact_mail() {
+    use serde_json::{json, Value};
+    use stateroot_core::peers::Mailbox;
+    let (config, home, dir) = homes();
+    let other = TempDir::new().unwrap();
+    let project = dir.path();
+    let id = "981bf247-f9ad-4a39-9a1b-a5b0548c1631";
+    let sibling = "981bf247-f9ad-4a39-9a1b-a5b0548c1632";
+    std::fs::create_dir(home.path().join(".codex")).unwrap();
+    let wb = home.path().join(".workbuddy-ai");
+    std::fs::create_dir_all(&wb).unwrap();
+    std::fs::write(wb.join("settings.json"), r#"{"keep":true}"#).unwrap();
+    std::fs::create_dir_all(
+        home.path()
+            .join("AppData/Local/Packages/OpenAI.Codex_2p2nqsd0c76g0"),
+    )
+    .unwrap();
+    let mut_cmd = |config: &Path, thread: &str| {
+        let mut c = stateroot(config, home.path(), project);
+        c.env("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "codex_work_desktop")
+            .env("CODEX_THREAD_ID", thread)
+            .env("CODEX_HOME", home.path().join(".codex"))
+            .env("CODEBUDDY_CONFIG_DIR", &wb)
+            .env("WORKBUDDY_CONFIG_DIR", &wb);
+        c
+    };
+    mut_cmd(config.path(), id).arg("init").assert().success();
+    mut_cmd(config.path(), id).arg("install").assert().success();
+    let settings = read_json(&wb.join("settings.json"));
+    assert_eq!(settings["keep"], true);
+    assert!(
+        settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("--harness workbuddy")
+    );
+    let doctor = |cfg: &Path, thread: &str| -> Value {
+        let r = mut_cmd(cfg, thread).args(["doctor", "--json"]).assert();
+        serde_json::from_slice(&r.get_output().stdout).unwrap()
+    };
+    mut_cmd(config.path(), id)
+        .args(["resume", "--harness", "codex", "--prompt-stdin"])
+        .write_stdin("fixture question")
+        .assert()
+        .success();
+    let first = doctor(config.path(), id);
+    let c = &first["conversation"];
+    assert_eq!(c["harness"], "chatgpt-work");
+    assert!(
+        c["hook_delivery"].is_null()
+            && c["explicit_resume"].is_string()
+            && c["last_capture"].is_string()
+    );
+    let mailbox = Mailbox::open(project).unwrap();
+    let sender = mailbox.join("codex", "sender").unwrap();
+    mailbox
+        .ask(
+            &sender,
+            c["peer"].as_str().unwrap(),
+            "addressed-once",
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+    let resume = |thread: &str| {
+        let result = mut_cmd(config.path(), thread)
+            .arg("resume")
+            .assert()
+            .success();
+        String::from_utf8_lossy(&result.get_output().stdout).into_owned()
+    };
+    assert!(!resume(sibling).contains("addressed-once"));
+    assert!(resume(id).contains("addressed-once"));
+    assert!(!resume(id).contains("addressed-once"));
+    mut_cmd(config.path(), id)
+        .args(["resume", "--session", sibling])
+        .assert()
+        .failure();
+    mut_cmd(config.path(), sibling)
+        .args(["hook", "user_prompt_submit", "--harness", "codex"])
+        .write_stdin(json!({"session_id":sibling,"cwd":project,"prompt":"hello"}).to_string())
+        .assert()
+        .success();
+    let current = doctor(config.path(), sibling);
+    assert!(current["conversation"]["hook_delivery"].is_string());
+    assert_ne!(
+        health_row(&current["integrations"], "codex")["status"],
+        "observed_working"
+    );
+    let elsewhere = doctor(other.path(), sibling);
+    assert!(elsewhere["conversation"]["hook_delivery"].is_null());
+    assert!(elsewhere["conversation"]["last_capture"].is_null());
+    assert_ne!(
+        health_row(&elsewhere["integrations"], "chatgpt-work")["status"],
+        "observed_working"
     );
 }

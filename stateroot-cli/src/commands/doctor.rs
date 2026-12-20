@@ -27,7 +27,17 @@ struct Check {
 }
 
 /// Run `stateroot doctor [--json]`. Returns a process exit code (0 ok, 1 hard failure).
-pub async fn run(ctx: &Ctx, json_out: bool) -> anyhow::Result<i32> {
+pub async fn run(
+    ctx: &Ctx,
+    json_out: bool,
+    harness: Option<&str>,
+    session: Option<&str>,
+) -> anyhow::Result<i32> {
+    let conversation = super::desktop::evidence(ctx, harness, session);
+    let conversation = match conversation {
+        Ok(v) => v,
+        Err(err) => Some(serde_json::json!({"unavailable":err.to_string()})),
+    };
     let mut checks: Vec<Check> = Vec::new();
 
     // Config dir + file.
@@ -244,6 +254,9 @@ pub async fn run(ctx: &Ctx, json_out: bool) -> anyhow::Result<i32> {
                 continue;
             };
             any = true;
+            if registry::is_desktop(quirk.id) {
+                continue;
+            }
             let policy = quirk.delivery();
             let tier = match policy.tier {
                 stateroot_core::harness_install::registry::DeliveryTier::Automatic => "automatic",
@@ -451,12 +464,17 @@ pub async fn run(ctx: &Ctx, json_out: bool) -> anyhow::Result<i32> {
             "hard_failures": hard_failures,
             "warnings": soft_warnings,
             "checks": checks,
+            "runtime_os": std::env::consts::OS,
+            "conversation":conversation,
             "integrations": integrations,
             "integrations_summary": integrations_summary,
             "authoritative_state": authoritative,
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(if hard_failures > 0 { 1 } else { 0 });
+    }
+    if let Some(detail) = conversation {
+        println!("Conversation evidence {detail}");
     }
     for check in &checks {
         let mark = if check.ok { "ok" } else { "!!" };

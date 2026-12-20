@@ -52,7 +52,7 @@ fn find_project_root(start: &Path) -> Option<PathBuf> {
 /// `workspace_roots` entry (cursor's shape), or Antigravity's `workspacePaths`
 /// array. Translates Windows ↔ WSL forms so a payload from the other OS still
 /// attaches. Returns None on anything odd.
-fn payload_project_dir(payload: &Value) -> Option<PathBuf> {
+pub(super) fn payload_project_dir(payload: &Value) -> Option<PathBuf> {
     for key in ["cwd", "project_dir", "projectDir", "workspace_dir"] {
         if let Some(dir) = payload.get(key).and_then(|v| v.as_str()) {
             if let Some(path) = stateroot_core::path_identity::resolve_existing_dir(Path::new(dir))
@@ -383,7 +383,31 @@ pub async fn run(ctx: &Ctx, event: &str, harness: &str) -> anyhow::Result<u8> {
         return Ok(0);
     };
 
-    let mut payload = read_payload();
+    run_payload(ctx, event, harness, configured, read_payload()).await
+}
+
+pub(super) async fn run_payload(
+    ctx: &Ctx,
+    event: &str,
+    harness: &str,
+    configured: &registry::HarnessQuirk,
+    mut payload: Value,
+) -> anyhow::Result<u8> {
+    let configured = if configured.id == "codex"
+        && (registry::codex_work() || payload["originator"] == "codex_work_desktop")
+    {
+        if super::peer::observed_session(configured.id, &payload).is_none()
+            && payload.get("agent_id").is_none()
+            && payload.get("parent_session_id").is_none()
+        {
+            if let Some(id) = super::desktop::work_thread() {
+                payload["session_id"] = json!(id);
+            }
+        }
+        quirk_any("chatgpt-work").expect("Work adapter")
+    } else {
+        configured
+    };
     let imported_event = (configured.id == "claude-code")
         .then(|| registry::cursor_hook_event(&payload))
         .flatten();
@@ -1020,7 +1044,8 @@ fn peer_event_delivers(quirk: &registry::HarnessQuirk, event: &str) -> bool {
     }
     quirk.delivery().tier == registry::DeliveryTier::Automatic
         && (identity_event_marks(quirk, event)
-            || (matches!(quirk.id, "claude-code" | "codex") && event == "post_tool_use"))
+            || (matches!(quirk.id, "claude-code" | "codex" | "chatgpt-work")
+                && event == "post_tool_use"))
 }
 
 fn cursor_peer_followup(quirk: &registry::HarnessQuirk, project_dir: &Path, payload: &Value) {
@@ -1616,7 +1641,7 @@ fn antigravity_envelope(digest: &str) -> Value {
 fn compact_event_injects(quirk: &registry::HarnessQuirk, canonical: &str) -> bool {
     quirk.compact_injection
         && matches!(canonical, "pre_compact" | "post_compaction")
-        && !(quirk.id == "codebuddy" && canonical == "post_compaction")
+        && !(matches!(quirk.id, "codebuddy" | "workbuddy") && canonical == "post_compaction")
 }
 
 fn print_hook_injection(quirk: &registry::HarnessQuirk, canonical: &str, digest: &str) {

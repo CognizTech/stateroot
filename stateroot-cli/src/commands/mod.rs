@@ -17,6 +17,7 @@ pub mod checkpoint;
 pub mod compiler;
 pub mod continuity_synthesis;
 pub mod delegate;
+pub mod desktop;
 pub mod detached;
 pub mod doctor;
 pub mod dot;

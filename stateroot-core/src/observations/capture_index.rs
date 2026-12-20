@@ -247,6 +247,7 @@ impl Index {
             &appended.capture.status,
             Some(&appended.capture_id),
             Some(&appended.ts),
+            appended.runtime.as_deref(),
         );
         self.len += bytes as u64 + u64::from(h.torn);
         h.torn = false;

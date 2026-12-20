@@ -38,8 +38,16 @@ pub fn run_with_actor(
             println!("checkpoint recorded");
         }
         Err(err) => {
-            println!("checkpoint recorded · snapshot pending");
-            eprintln!("auto-snap skipped: {err}");
+            if matches!(
+                stateroot_core::roots::pending_snapshot(&ctx.cwd),
+                Ok(Some(_))
+            ) {
+                println!("checkpoint recorded · snapshot pending");
+                eprintln!("auto-snap skipped: {err}. Pending recovery by the continuity service.");
+            } else {
+                println!("checkpoint recorded · snapshot unavailable");
+                eprintln!("auto-snap failed and retry could not be confirmed: {err}. Run stateroot doctor in this checkout.");
+            }
         }
     }
     // Compact digest footer (composed locally).

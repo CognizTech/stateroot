@@ -441,7 +441,7 @@ fn expand_home_relative(rel: &str, home: &Path) -> PathBuf {
 }
 
 fn expand_harness_relative(harness: &str, rel: &str, home: &Path) -> PathBuf {
-    if harness == "codebuddy" {
+    if matches!(harness, "codebuddy" | "workbuddy" | "kimi-work") {
         crate::harness_install::paths::resolve_registry_path(home, harness, rel)
     } else {
         expand_home_relative(rel, home)
