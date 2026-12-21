@@ -42,6 +42,7 @@ git2.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["process", "io-util", "time"] }
 rhai = { version = "1.27", features = ["serde", "no_module", "no_time", "no_custom_syntax", "no_function"] }
+rusqlite.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -53,6 +54,5 @@ tokio-tungstenite = { version = "0.28", default-features = false, features = ["h
 assert_cmd.workspace = true
 predicates.workspace = true
 wiremock.workspace = true
-rusqlite.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["full"] }

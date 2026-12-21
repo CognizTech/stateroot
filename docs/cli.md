@@ -352,7 +352,23 @@ ID and receiving fork in a single prompt. Claude Code supports unattended wake t
 native task notification. StateRoot records presentation after finding the
 matching notification in the exact session's native transcript. Match the
 UUID and checkout in `claude agents --json` when addressing an open Claude
-chat. A closed session retains its own queued messages.
+chat.
+
+A newly sent peer message can reopen the exact closed native conversation.
+StateRoot resumes a qualified receiver using its normal interactive launcher
+and preserves the same peer address and exchange. Inspect the relaunch ID
+with `stateroot peer status <id>` and presentation with `peer show`.
+Supported exact native resume adapters are Codex, Claude Code, Command Code,
+Pi and CodeBuddy for verified StateRoot-managed terminal exits. Native Codex
+and Claude Code on Linux/WSL also support qualifying independent local
+sessions with exact native history and ownership evidence. If the session,
+profile or closure cannot be established, pending mail remains addressed to
+the original session. A running computer and the installed native client are
+required. Pending sign-in or native trust prompts may delay presentation.
+Due scheduled tasks addressed to existing peers use the same recovery path.
+The background service retries newly recorded requests with retained relaunch
+intent. Older queued mail and internal delegation notices keep their existing
+delivery behavior.
 
 On Linux and WSL, StateRoot can automatically bind Kimi Web when the native
 session and its authenticated local server provide matching ownership evidence.

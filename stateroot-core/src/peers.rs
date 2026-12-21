@@ -79,8 +79,16 @@ pub struct Message {
     // The existing question envelope stays readable by earlier clients.
     #[serde(default)]
     pub one_way: bool,
+    /// New addressed requests authorize cold delivery after a verified exit.
+    /// Legacy retained mail and internal delegation notices stay passive.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reopen_on_delivery: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_project: Option<PeerProject>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Message {
@@ -765,7 +773,10 @@ impl Mailbox {
         } else {
             (None, None)
         };
+        let reopen_on_delivery =
+            from.harness != "stateroot" || from.session.starts_with("schedule/");
         let message = Message {
+            reopen_on_delivery,
             thread: thread.into(),
             kind,
             to: to.into(),

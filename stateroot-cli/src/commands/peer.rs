@@ -7,6 +7,7 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 
 pub(super) mod create;
+pub(super) mod reopen;
 
 const WAKE_NOT_CONFIRMED: &str = "Queued for the receiving session. No native wake was confirmed.";
 
@@ -37,6 +38,14 @@ pub(super) fn observed(
     };
     let mail = Mailbox::open(project)?;
     let peer = create::register(&mail, project, harness, id)?;
+    if matches!(
+        payload["hook_event_name"].as_str(),
+        Some("SessionStart" | "UserPromptSubmit")
+    ) {
+        if let Err(error) = reopen::observe(&mail, &peer, project, payload) {
+            tracing::debug!("native peer ownership unavailable: {error:#}");
+        }
+    }
     Ok(Some((mail, peer)))
 }
 
@@ -224,8 +233,20 @@ pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'stati
     super::peer_kimi_web::wake(mail, msg).await
 }
 
-async fn wake_receipt(mail: &Mailbox, msg: &Message) -> String {
-    let report = match wake(mail, msg).await {
+async fn wake_receipt(mail: &Mailbox, msg: &Message, allow_reopen: bool) -> String {
+    let native = wake(mail, msg).await.map(|v| v.map(str::to_owned));
+    let result = if allow_reopen {
+        // Preserve any native receipt. Only a still-queued message and
+        // verified closed receiver may start a new terminal.
+        match reopen::try_start(mail, msg) {
+            Ok(Some(detail)) => Ok(Some(detail)),
+            Ok(None) => native,
+            Err(error) => Err(error),
+        }
+    } else {
+        native
+    };
+    let report = match result {
         Ok(Some(receipt)) => format!("\n{receipt}"),
         Ok(None) => format!("\n{WAKE_NOT_CONFIRMED}"),
         Err(error) => format!("\nPeer message retained in its inbox. Wake unavailable: {error:#}"),
@@ -271,7 +292,9 @@ async fn recover(project: &Path) -> Result<()> {
         else {
             continue;
         };
-        if !matches!(peer.harness.as_str(), "codex" | "kimi" | "claude") {
+        let live_transport = matches!(peer.harness.as_str(), "codex" | "kimi" | "claude");
+        let retained_route = reopen::has_route(&mail, &peer);
+        if !live_transport && !retained_route {
             continue;
         }
         let Ok(messages) = mail.inbox(&peer, usize::MAX).inspect_err(|err| {
@@ -279,6 +302,16 @@ async fn recover(project: &Path) -> Result<()> {
         }) else {
             continue;
         };
+        // An older passive message must not starve new retained launch
+        // intent if the sender exited before attempting cold delivery.
+        if retained_route && messages.first().is_some_and(|m| !m.reopen_on_delivery) {
+            if let Some(pending) = messages.iter().find(|m| m.reopen_on_delivery) {
+                if let Ok(Some(detail)) = reopen::try_start(&mail, pending) {
+                    mail.record_wake_detail(pending, &detail)?;
+                    continue;
+                }
+            }
+        }
         for pending in messages {
             let Ok(delivery) = mail.delivery(&pending) else {
                 continue;
@@ -289,7 +322,12 @@ async fn recover(project: &Path) -> Result<()> {
             {
                 // One outstanding admission attempt per recipient per sweep.
                 // Offline routes retain their mail for the next sweep.
-                wake_receipt(&mail, &pending).await;
+                let cold =
+                    pending.reopen_on_delivery && retained_route && delivery.state == "queued";
+                if !live_transport && !cold {
+                    continue;
+                }
+                wake_receipt(&mail, &pending, cold).await;
                 // Claude only reads back an already-issued notification in
                 // this state. An older unconfirmed receipt must not starve
                 // the next queued message for this conversation.
@@ -537,7 +575,7 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                 ),
                 _ => unreachable!(),
             };
-            let wake = wake_receipt(delivery_mail, &msg).await;
+            let wake = wake_receipt(delivery_mail, &msg, true).await;
             let delivery = delivery_mail.delivery(&msg)?;
             let mut data = json!(msg);
             data["native"] = json!(delivery.native);

@@ -20,6 +20,7 @@ use std::{
 use uuid::Uuid;
 
 const START: &str = "STATEROOT_PEER_START";
+const RESUME_PROMPT: &str = "Continue this conversation and respond to the waiting StateRoot peer message from the session context. If missing, check your exact peer inbox once. Stay available for follow-ups.";
 const PROMPT: &str = "Start an independent StateRoot conversation. Handle the opening peer message from your project context once. If missing, check your own StateRoot peer inbox once. Stay available for follow-ups.";
 
 #[derive(Serialize, Deserialize)]
@@ -33,6 +34,8 @@ struct Launch {
     message: String,
     state: String,
     reserved_at: Option<i64>,
+    #[serde(default)]
+    reopen: bool,
     // The public retry key alone must never select the receiving conversation.
     ticket: Option<String>,
     session: Option<String>,
@@ -104,6 +107,40 @@ pub(in crate::commands) fn native(id: &str) -> Result<Command> {
     let mut command = Command::new(crate::commands::harness_cli::program(argv[0].as_ref()));
     command.args(&argv[1..]).args(prompt_flag);
     Ok(command)
+}
+
+pub(super) fn resume_supported(harness: &str) -> bool {
+    matches!(
+        harness,
+        "codex" | "claude" | "commandcode" | "pi" | "codebuddy"
+    )
+}
+
+fn resume_args(cmd: &mut Command, item: &Launch) -> Result<()> {
+    if !item.reopen {
+        return Ok(());
+    }
+    let session = item.session.as_deref().context("missing resume session")?;
+    ensure!(
+        resume_supported(&item.harness),
+        "no exact native resume adapter"
+    );
+    ensure!(
+        uuid::Uuid::parse_str(session).is_ok(),
+        "no qualified exact native session id"
+    );
+    match item.harness.as_str() {
+        "codex" => {
+            cmd.args(["resume", session]);
+        }
+        "claude" | "codebuddy" => {
+            cmd.args(["--resume", session]);
+        }
+        _ => {
+            cmd.args(["--session", session]);
+        }
+    }
+    Ok(())
 }
 
 fn terminal(id: Uuid, dir: &Path, search: Option<&std::ffi::OsStr>) -> Result<()> {
@@ -186,6 +223,7 @@ pub(super) fn host(ctx: &Ctx, mail: &Mailbox, id: Uuid) -> Result<()> {
     let run = item.validate(&ctx.cwd).and_then(|()| {
         harness::with_execution(ctx, |env| {
             let mut cmd = native(&item.harness)?;
+            let prompt = if item.reopen { RESUME_PROMPT } else { PROMPT };
             cmd.env(START, format!("{id}:{ticket}")).envs(env);
             // Native agents launched by another agent must not inherit its
             // thread identity. Keep user-configured settings and credentials.
@@ -221,8 +259,9 @@ pub(super) fn host(ctx: &Ctx, mail: &Mailbox, id: Uuid) -> Result<()> {
                 let mut tui = native("codex")?;
                 tui.env_remove("CODEX_THREAD_ID")
                     .arg("--remote")
-                    .arg(format!("unix://{}", socket.display()))
-                    .arg(PROMPT);
+                    .arg(format!("unix://{}", socket.display()));
+                resume_args(&mut tui, &item)?;
+                tui.arg(prompt);
                 let result = harness::launch(ctx, &item.harness, &mut tui);
                 let _ = server.start_kill();
                 return result;
@@ -231,26 +270,28 @@ pub(super) fn host(ctx: &Ctx, mail: &Mailbox, id: Uuid) -> Result<()> {
             if item.harness == "codex" {
                 cmd.arg("--no-daemon");
             }
-            harness::launch(ctx, &item.harness, cmd.arg(PROMPT))
+            resume_args(&mut cmd, &item)?;
+            harness::launch(ctx, &item.harness, cmd.arg(prompt))
         })
     });
     let _guard = lock(mail, id)?;
     item = Launch::read(mail, id)?;
     item.ticket = None;
-    item.state = if run.is_ok() && item.thread.is_some() {
+    let registered = item.state == "registered";
+    item.state = if run.is_ok() && registered {
         "exited"
     } else {
         "failed"
     }
     .into();
     item.error = run.as_ref().err().map(|e| format!("{e:#}"));
-    if item.thread.is_none() && item.error.is_none() {
+    if !registered && item.error.is_none() {
         item.error =
             Some("harness exited before registration; check StateRoot hook installation".into());
     }
     item.save(mail, id)?;
     run?;
-    ensure!(item.thread.is_some(), "harness exited before registration");
+    ensure!(registered, "harness exited before registration");
     Ok(())
 }
 
@@ -301,6 +342,28 @@ pub(crate) fn register(mail: &Mailbox, dir: &Path, harness: &str, session: &str)
     if let Some(socket) = &item.socket {
         mail.bind_codex_socket(&target.address, socket)?;
     }
+    if item.reopen {
+        let thread = item
+            .thread
+            .as_deref()
+            .context("missing retained exchange")?;
+        let exchange = mail.thread(thread)?;
+        ensure!(
+            exchange.question.message.to == target.address
+                || exchange
+                    .reply
+                    .as_ref()
+                    .is_some_and(|r| r.message.to == target.address),
+            "retained exchange targets another conversation"
+        );
+        item.ticket = None;
+        item.state = "registered".into();
+        item.save(mail, id)?;
+        if let Err(error) = super::reopen::managed(mail, &target, id, dir) {
+            tracing::debug!("resume route unavailable: {error:#}");
+        }
+        return Ok(target);
+    }
     let source = Mailbox::open(&mail.checkout(&item.from)?)?;
     let msg = if let Some(schedule) = item
         .from
@@ -325,6 +388,9 @@ pub(crate) fn register(mail: &Mailbox, dir: &Path, harness: &str, session: &str)
     item.ticket = None;
     item.state = "registered".into();
     item.save(mail, id)?;
+    if let Err(error) = super::reopen::managed(mail, &target, id, dir) {
+        tracing::debug!("resume route unavailable: {error:#}");
+    }
     Ok(target)
 }
 
@@ -348,8 +414,24 @@ pub(in crate::commands) fn status(mail: &Mailbox, id: Uuid) -> Result<(Value, St
     let mut text = format!("Peer launch {id} {} ({})", item.state, item.harness);
     if let Some(thread) = &item.thread {
         let exchange = mail.thread(thread)?;
-        let peer = mail.resolve_recipient(&exchange.question.message.to)?;
-        let delivery = if exchange.reply.is_some() {
+        let peer = if item.reopen {
+            let dest = exchange
+                .reply
+                .as_ref()
+                .filter(|r| r.message.from.address == item.from.address)
+                .map(|r| r.message.to.as_str())
+                .unwrap_or(&exchange.question.message.to);
+            mail.resolve_recipient(dest)?
+        } else {
+            mail.resolve_recipient(&exchange.question.message.to)?
+        };
+        let delivery = if item.reopen {
+            exchange
+                .reply
+                .as_ref()
+                .filter(|r| r.message.to == peer.address)
+                .map_or(exchange.question.state, |r| r.state)
+        } else if exchange.reply.is_some() {
             "answered"
         } else {
             exchange.question.state
@@ -452,6 +534,7 @@ pub(in crate::commands) fn launch(
             message: args.message,
             state: "reserved".into(),
             reserved_at: Some(chrono::Utc::now().timestamp()),
+            reopen: false,
             ticket: None,
             session: None,
             thread: None,
@@ -496,13 +579,87 @@ pub(in crate::commands) fn owned_peer(
         item.from.address == mail.scheduler(schedule).address,
         "foreign scheduled launch"
     );
-    if item.state != "registered" || host_guard(mail, launch)?.is_some() {
+    let live = item.state == "registered" && host_guard(mail, launch)?.is_none();
+    let Some(thread) = item.thread.as_deref() else {
         return Ok(None);
+    };
+    let exchange = mail.thread(thread)?;
+    let peer = mail.resolve_recipient(&exchange.question.message.to)?;
+    Ok((live || super::reopen::retained(mail, &peer)?).then_some(peer))
+}
+
+// Retain the original exchange and expect its registered receiving session.
+pub(super) fn reserve_reopen(
+    mail: &Mailbox,
+    peer: &Peer,
+    msg: &stateroot_core::peers::Message,
+    id: Uuid,
+    checkout: &Path,
+) -> Result<()> {
+    let item = Launch {
+        from: msg.from.clone(),
+        harness: peer.harness.clone(),
+        checkout: checkout.to_owned(),
+        fork: peer.fork.clone(),
+        notify: msg.one_way,
+        foreground: false,
+        message: String::new(),
+        state: "reserved".into(),
+        reserved_at: Some(chrono::Utc::now().timestamp()),
+        reopen: true,
+        ticket: None,
+        session: Some(peer.session.clone()),
+        thread: Some(msg.thread.clone()),
+        socket: None,
+        error: None,
+    };
+    item.validate(checkout)?;
+    item.save(mail, id)
+}
+
+pub(super) fn start_reopen(
+    mail: &Mailbox,
+    id: Uuid,
+    checkout: &Path,
+    search: Option<&std::ffi::OsStr>,
+) -> Result<()> {
+    if let Err(error) = terminal(id, checkout, search) {
+        let _guard = lock(mail, id)?;
+        let mut item = Launch::read(mail, id)?;
+        if item.state == "reserved" {
+            item.state = "failed".into();
+            item.error = Some(format!("{error:#}"));
+            item.save(mail, id)?;
+        }
+        return Err(error);
     }
-    let exchange = mail.thread(
-        item.thread
-            .as_deref()
-            .context("missing scheduled opening")?,
-    )?;
-    Ok(Some(mail.resolve_recipient(&exchange.question.message.to)?))
+    Ok(())
+}
+
+/// Only a normally exited host establishes a closed managed conversation.
+/// An interrupted host may have left its native child running.
+pub(super) fn ended(mail: &Mailbox, id: Uuid, peer: &Peer) -> Result<bool> {
+    let item = Launch::read(mail, id)?;
+    Ok(
+        (item.state == "exited" || (item.reopen && (item.state == "failed" || item.expired())))
+            && item.harness == peer.harness
+            && item.session.as_deref() == Some(&peer.session)
+            && item.fork == peer.fork
+            && host_guard(mail, id)?.is_some(),
+    )
+}
+
+// A cold startup may have older pending mail. Present the exchange that
+// caused the relaunch first, leaving the other messages in the same inbox.
+pub(in crate::commands) fn opening_exchange(mail: &Mailbox, peer: &Peer) -> Option<String> {
+    let start = std::env::var(START).ok()?;
+    let (id, _) = start.split_once(':')?;
+    let item = Launch::read(mail, Uuid::parse_str(id).ok()?).ok()?;
+    (item.reopen
+        && item.state == "registered"
+        && item.session.as_deref() == Some(&peer.session)
+        && item.harness == peer.harness
+        && item.fork == peer.fork)
+        .then_some(item.thread)
+        .flatten()
 }

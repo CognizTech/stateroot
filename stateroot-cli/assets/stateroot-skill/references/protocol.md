@@ -151,6 +151,29 @@ An assignment opens a dedicated peer. Recurrences reuse that live conversation w
 
 `schedule native [--source openclaw|hermes|codex] --json` checks the user's local sources on demand. Native jobs stay with their scheduler. On an explicit move request use `schedule move <openclaw|hermes> <native-id> --assign <harness> --preview`. Confirm the intended project, task, cadence, timezone and destination against the user's request, then repeat without `--preview`. Move only supported prompt jobs. This preserves prompt and timing with the selected receiver's native configuration. StateRoot pauses the original and verifies it before arming the project job. Leave the original paused. If interrupted inspect both records before retrying. Codex automation files are read-only here.
 
+## Closed native conversations
+
+A newly addressed peer exchange or due scheduled occurrence first uses the
+ordinary live-session delivery routes. If StateRoot can prove that its
+recorded terminal has exited, or qualify an exact local native history and
+closed owner, it starts a native resume of the original conversation. The
+receiving hook must identify that same session before mail presentation.
+Relaunches preserve the project/fork, local native profile, native permissions,
+stored message and peer address. A per-peer launch reservation prevents duplicate
+terminals. A relaunch failure stays visible through the launch status. The background service also recovers newly recorded requests with retained
+relaunch intent. Historical mail from older versions and internal delegation
+notices keep their existing delivery behavior.
+
+Exact interactive resume adapters are available for Codex, Claude Code,
+Command Code, Pi and CodeBuddy conversations with a qualified StateRoot-managed
+terminal exit. On Linux and WSL, native Codex and Claude Code can also qualify
+independent sessions from observed process ownership or exact local transcript
+and native liveness evidence. Prior registrations need sufficient native
+evidence. Unsupported desktop clients, foreign installations, ambiguous fork
+bindings and unknown or interrupted owners retain pending messages. Consult the
+native sign-in or trust prompts in a relaunched terminal if they are needed.
+The originating computer must be running and the target harness installed.
+
 ## Independent peer conversations
 
 `peer create` launches an installed interactive Claude Code, Codex, Command Code,

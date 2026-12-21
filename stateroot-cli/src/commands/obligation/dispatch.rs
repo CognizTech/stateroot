@@ -188,6 +188,14 @@ fn send(ctx: &Ctx, mail: &Mailbox, o: &Obligation, run: &mut Run) -> Result<()> 
         // Native receivers observe the inbox. The same service sweep also
         // runs peer wake recovery for Claude, Codex and Kimi.
         let message = mail.schedule_notice(&o.id, target, &text, request)?;
+        match crate::commands::peer::reopen::try_start(mail, &message) {
+            Ok(Some(detail)) => mail.record_wake_detail(&message, &detail)?,
+            Ok(None) => {}
+            Err(error) => mail.record_wake_detail(
+                &message,
+                &format!("Queued; native relaunch unavailable: {error:#}"),
+            )?,
+        }
         run.thread = Some(message.thread);
         refresh(run, &delivery(mail, run)?);
     } else {

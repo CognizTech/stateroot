@@ -2049,3 +2049,160 @@ printf '{"session_id":"%s","hook_event_name":"SessionStart"}' "$SESSION" |
     assert_eq!(inbox, serde_json::json!([]));
     assert!(!trunk.join("launches").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn closed_managed_peer_reopens_once_and_routes_its_original_inbox() {
+    use serde_json::Value;
+    use std::os::unix::fs::PermissionsExt;
+    let (config, user) = homes();
+    let base = tempfile::tempdir().unwrap();
+    let project = base.path().join("project");
+    let bin = base.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    init_project(config.path(), user.path(), &project);
+    let session = "11111111-2222-4333-8444-555555555555";
+    // Test native argv and real hook delivery without model calls or relying
+    // on the availability of an actual terminal multiplexer on test runners.
+    for (name, text) in [
+        (
+            "claude",
+            r#"#!/bin/sh
+set -eu
+if [ -e opening ]; then
+  test "$1" = "--resume"
+  test "$2" = "$SESSION"
+  echo resumed >> launches
+  dest=reopened
+else
+  echo created > launches
+  dest=opening
+fi
+printf '{"session_id":"%s","hook_event_name":"SessionStart"}' "$SESSION" |
+  "$TEST_CLI" hook session_start --harness claude-code > "$dest"
+"#,
+        ),
+        (
+            "tmux",
+            r#"#!/bin/sh
+set -eu
+while [ "$1" != "--" ]; do shift; done
+shift
+"$@" >/dev/null 2>&1
+"#,
+        ),
+    ] {
+        let p = bin.join(name);
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cmd = || {
+        let mut c = stateroot(config.path(), user.path(), &project);
+        c.env(
+            "PATH",
+            std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                .unwrap(),
+        )
+        .env("TEST_CLI", assert_cmd::cargo::cargo_bin("stateroot"))
+        .env("SESSION", session)
+        .env_remove("STATEROOT_PEER_START");
+        c
+    };
+    let run = |args: &[&str]| -> Value {
+        let out = cmd()
+            .arg("peer")
+            .args(args)
+            .arg("--json")
+            .assert()
+            .success();
+        serde_json::from_slice(&out.get_output().stdout).unwrap()
+    };
+    let sender = run(&["join", "--harness", "codex", "--session", "sender"]);
+    let from = sender["peer"]["address"].as_str().unwrap();
+    let older = run(&["join", "--harness", "claude", "--session", "old-chat"]);
+    let first = run(&[
+        "create",
+        "--to",
+        "claude",
+        "--as",
+        from,
+        "--foreground",
+        "first private opening",
+    ]);
+    assert_eq!(first["state"], "exited");
+    assert_eq!(first["peer"]["session"], session);
+    let to = first["peer"]["address"].as_str().unwrap();
+    let args = [
+        "ask",
+        to,
+        "private cold follow-up",
+        "--as",
+        from,
+        "--request-id",
+        "615e0cd6-8508-4aac-b375-7b7dbd8ec38c",
+    ];
+    let exchange = run(&args);
+    assert_eq!(exchange["to"], to);
+    assert_eq!(run(&args)["thread"], exchange["thread"]);
+    let cold = std::fs::read_to_string(project.join("reopened")).unwrap();
+    assert_eq!(cold.matches("private cold follow-up").count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(project.join("launches")).unwrap(),
+        "created\nresumed\n"
+    );
+    assert_eq!(
+        run(&["inbox", "--as", older["peer"]["address"].as_str().unwrap()]),
+        serde_json::json!([])
+    );
+    let thread = exchange["thread"].as_str().unwrap();
+    assert_eq!(run(&["show", thread])["status"], "presented");
+    run(&["reply", thread, "same native session answered", "--as", to]);
+    assert_eq!(run(&["show", thread])["status"], "answered");
+    // Queue a new addressed message without invoking CLI send-side wake,
+    // which models a sender exiting right after its durable mailbox write.
+    let mail = stateroot_core::peers::Mailbox::open(&project).unwrap();
+    let sender = mail.resolve_recipient(from).unwrap();
+    let pending = mail
+        .ask(&sender, to, "background recovery", uuid::Uuid::now_v7())
+        .unwrap();
+    assert!(pending.reopen_on_delivery);
+    let service_env =
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let mut service = std::process::Command::new(assert_cmd::cargo::cargo_bin("stateroot"))
+        .current_dir(&project)
+        .env("STATEROOT_HOME", config.path())
+        .env("STATEROOT_TEST_HOME", user.path())
+        .env("STATEROOT_TEST_CMD_PROBES", "")
+        .env("PATH", service_env)
+        .env("TEST_CLI", assert_cmd::cargo::cargo_bin("stateroot"))
+        .env("SESSION", session)
+        .env_remove("STATEROOT_PEER_START")
+        .args(["service", "run"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let presented = loop {
+        if mail
+            .thread(&pending.thread)
+            .is_ok_and(|t| t.question.presented)
+        {
+            break true;
+        }
+        if service.try_wait().unwrap().is_some() || std::time::Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    // Give the host a chance to record exit before stopping the fixture.
+    let _ = service.kill();
+    let _ = service.wait();
+    assert!(
+        presented,
+        "background recovery never presented the new message"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("launches")).unwrap(),
+        "created\nresumed\nresumed\n"
+    );
+}

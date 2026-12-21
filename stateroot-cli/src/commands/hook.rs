@@ -1307,6 +1307,15 @@ impl HookContext {
             let mode = (canonical == "post_tool_use"
                 && matches!(quirk.id, "commandcode" | "dsh" | "pi"))
             .then_some(stateroot_core::peers::DeliveryMode::Steer);
+            if matches!(canonical, "session_start" | "user_prompt_submit") {
+                if let Some(thread) = super::peer::create::opening_exchange(mail, p) {
+                    match mail.offer_thread(p, mode, &thread) {
+                        Ok(Some(offer)) => return Some(offer),
+                        Ok(None) => {}
+                        Err(error) => note!("reopened peer exchange unavailable: {error}"),
+                    }
+                }
+            }
             let codex_tool_hook = canonical == "post_tool_use" && quirk.id == "codex";
             mail.offer_where(p, mode, |msg| {
                 !(codex_tool_hook && msg.is_delegation_notice())

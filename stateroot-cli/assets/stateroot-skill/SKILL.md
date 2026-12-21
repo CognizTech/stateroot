@@ -222,6 +222,16 @@ does not prove delivery. See [launch requirements](references/protocol.md#indepe
 
 ### Ask an existing agent session
 
+An addressed ask, notice, reply or due scheduled task can reopen a verified
+closed native conversation automatically. The original peer address and
+exchange stay the same. Inspect the relaunch ID in the wake detail with
+`stateroot peer status <id>` and the exact exchange with `peer show`.
+A closed or unavailable receiver with insufficient native evidence keeps its
+mail pending. Use the same request ID when retrying a send. Do not create a
+fresh peer merely because the original has closed. See
+[closed-session recovery](references/protocol.md#closed-native-conversations).
+
+
 Initiate peer exchanges as part of normal project work. Ask the agent doing
 the related work as soon as its answer would affect your next decision. Send
 actionable findings or changes that affect its assignment, such as a revised
