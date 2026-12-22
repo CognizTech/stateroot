@@ -264,11 +264,14 @@ pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'stati
     let cross_project = cross_target.is_some();
     #[cfg(not(target_os = "linux"))]
     let cross_project = false;
+    #[cfg(target_os = "linux")]
     let prompt = if cross_project {
         super::peer::cross_project_prompt(&checkout, &peer, msg)?
     } else {
         super::peer::native_input(msg)
     };
+    #[cfg(not(target_os = "linux"))]
+    let prompt = super::peer::native_input(msg);
     #[cfg(target_os = "linux")]
     let client = queue
         .as_ref()

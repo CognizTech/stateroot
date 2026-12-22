@@ -287,6 +287,7 @@ pub(super) fn cross_project_codex_target(
     Ok((target_mail, target, target_checkout))
 }
 
+#[cfg(target_os = "linux")]
 fn shell_quote_path(path: &Path) -> Result<String> {
     let text = path.to_str().context("project path is not UTF-8")?;
     ensure!(
@@ -310,6 +311,7 @@ fn shell_quote_path(path: &Path) -> Result<String> {
 /// A cross-project wake carries only a pointer. The original message remains
 /// retained in its project, and presentation is recorded only by that
 /// project's acknowledgement or reply path.
+#[cfg(target_os = "linux")]
 pub(super) fn cross_project_prompt(
     project: &Path,
     peer: &Peer,
