@@ -390,6 +390,12 @@ checkout, including for a peer registered before an upgrade. It submits the
 attributed message through the editor's bundled app-server protocol. Other
 editor builds retain queued mail for their supported delivery route.
 
+If that exact Codex conversation is independently registered in two local
+projects, StateRoot can enqueue a pointer to its ordinary peer exchange in
+the addressed project. The receiver reads the original exchange with the
+provided project-scoped command and acknowledges or answers it there. The
+native queue receipt and original mailbox presentation remain distinct.
+
 On a Unix host, Codex can also wake a thread through the native app server that
 already owns it. For a server started with `--listen unix://<absolute-path>`,
 run `stateroot peer bind-codex --as <address> --socket <absolute-path>` from

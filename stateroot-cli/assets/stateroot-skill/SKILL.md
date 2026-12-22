@@ -288,6 +288,14 @@ threads, and a native UNIX socket host can use `peer bind-codex`. See
 [Codex wake setup](references/protocol.md#codex-peer-wake). A sender should
 report the message as queued until the receiving session presents it.
 
+When a Codex conversation is registered in two local StateRoot projects,
+its native editor can receive an addressed peer pointer for its other project.
+Read the exact exchange with the provided `stateroot --project ... peer show`
+command, then acknowledge it or reply using the original project's address.
+Keep the message and any ensuing work in the addressed project. The native
+queue receipt confirms acceptance of the pointer; reading and acknowledging
+the original exchange establishes presentation.
+
 **Cursor Desktop delivery.** Cursor can request one follow-up as a normal turn
 finishes. A chat that is already idle needs a new prompt to pick up waiting
 messages. After sending a question, reply, or notice to Cursor Desktop, check

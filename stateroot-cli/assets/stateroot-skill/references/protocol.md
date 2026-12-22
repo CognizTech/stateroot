@@ -566,6 +566,13 @@ follow-up queue starts an idle thread or waits behind an active turn without
 steering it. If the socket, loaded thread, or native queue is unavailable,
 the message stays in the same inbox for a later eligible hook.
 
+An ordinary peer exchange addressed to a Codex session registered in another
+local project can also wake its proven stock editor owner on Linux and WSL.
+StateRoot verifies the same native session in both projects and submits a
+reference to the original exchange. The receiving agent reads it using the
+provided `--project` command, then acknowledges or replies through its original
+mailbox. The original exchange and sender provenance remain available there.
+
 ## Claude Code native sessions
 
 `session sync` retains supported Claude Code session prefixes under

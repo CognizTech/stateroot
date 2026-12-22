@@ -56,15 +56,17 @@ pub(super) struct Queue {
     executable: File,
     home: PathBuf,
     owner: Owner,
+    root: PathBuf,
 }
 
-/// Discover the live native owner only when a queued message needs delivery.
-/// This works for registrations created before native queue support existed.
-pub(super) fn resolve(peer: &Peer, checkout: &Path) -> Result<Option<Queue>> {
-    let Ok(_) = uuid::Uuid::parse_str(&peer.session) else {
+/// Discover the unique live native owner of this exact thread, independent of
+/// which project asked. The caller verifies the rollout's project and any
+/// cross-project registration before using it.
+pub(super) fn resolve_owner(peer: &Peer) -> Result<Option<Queue>> {
+    if uuid::Uuid::parse_str(&peer.session).is_err() {
         return Ok(None);
-    };
-    let mut found = None;
+    }
+    let mut claimed = None;
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
         let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
@@ -77,40 +79,45 @@ pub(super) fn resolve(peer: &Peer, checkout: &Path) -> Result<Option<Queue>> {
             continue;
         };
         let owner = Owner { pid, birth };
-        let Ok(queue) = owner.verify(peer, checkout) else {
-            continue;
-        };
-        ensure!(
-            found.is_none(),
-            "multiple Codex editors own this thread and worktree"
-        );
-        found = Some(queue);
+        if let Some(queue) = owner.inspect(&peer.session)? {
+            ensure!(claimed.is_none(), "multiple Codex editors own this thread");
+            claimed = Some(queue);
+        }
     }
-    Ok(found)
+    Ok(claimed)
 }
 
 impl Owner {
-    pub(super) fn verify(&self, peer: &Peer, checkout: &Path) -> Result<Queue> {
+    fn inspect(&self, thread: &str) -> Result<Option<Queue>> {
+        let session = uuid::Uuid::parse_str(thread)?.to_string();
         let proc = proc_dir(self.pid);
+        let descriptors: Vec<_> = match fs::read_dir(proc.join("fd")) {
+            Ok(entries) => entries
+                .filter_map(|entry| {
+                    let fd = entry.ok()?.path();
+                    Some((fs::read_link(&fd).ok()?, fd))
+                })
+                .collect(),
+            Err(_) => return Ok(None),
+        };
+        let writer = Path::new("thread-writer-locks").join(format!("{session}.lock"));
+        let Some(lock) = descriptors
+            .iter()
+            .find(|(target, _)| target.ends_with(&writer))
+            .map(|(target, _)| target)
+        else {
+            return Ok(None);
+        };
+        let home = lock
+            .parent()
+            .and_then(Path::parent)
+            .context("Codex thread writer lock has no profile")?;
         let executable =
             File::open(proc.join("exe")).context("Codex editor owner is unavailable")?;
         ensure!(
             native_process_start_token(self.pid) == Some(self.birth) && bundled_editor(&proc),
             "the registered Codex editor owner changed"
         );
-        let session = uuid::Uuid::parse_str(&peer.session)?.to_string();
-        let writer = Path::new("thread-writer-locks").join(format!("{session}.lock"));
-        let descriptors: Vec<_> = fs::read_dir(proc.join("fd"))?
-            .filter_map(|entry| {
-                let fd = entry.ok()?.path();
-                Some((fs::read_link(&fd).ok()?, fd))
-            })
-            .collect();
-        let home = descriptors
-            .iter()
-            .find(|(p, _)| p.ends_with(&writer))
-            .and_then(|(p, _)| p.parent()?.parent())
-            .context("Codex no longer owns this loaded thread")?;
         let sessions = home.join("sessions");
         let mut rollouts = descriptors.iter().filter(|(p, _)| {
             p.starts_with(&sessions)
@@ -122,11 +129,15 @@ impl Owner {
         let (_, rollout_fd) = rollouts
             .next()
             .context("no open native transcript for the addressed thread")?;
+        ensure!(
+            rollouts.next().is_none(),
+            "ambiguous Codex thread transcripts"
+        );
         let mut header = String::new();
         BufReader::new(File::open(rollout_fd)?.take(1024 * 1024)).read_line(&mut header)?;
         let meta: Value = serde_json::from_str(&header)?;
         ensure!(
-            meta["type"] == "session_meta" && meta["payload"]["id"] == peer.session,
+            meta["type"] == "session_meta" && meta["payload"]["id"] == thread,
             "Codex native thread header does not match the recipient"
         );
         let cwd = meta["payload"]["cwd"]
@@ -135,27 +146,43 @@ impl Owner {
         let root =
             find_project_root(Path::new(cwd)).context("Codex native thread left the project")?;
         ensure!(
-            same_directory(&root, checkout)?,
-            "Codex native thread belongs to a different worktree"
-        );
-        ensure!(
             native_process_start_token(self.pid) == Some(self.birth),
             "Codex editor owner changed"
         );
-        Ok(Queue {
+        Ok(Some(Queue {
             executable,
             home: home.to_owned(),
             owner: *self,
-        })
+            root,
+        }))
+    }
+
+    pub(super) fn verify(&self, peer: &Peer, checkout: &Path) -> Result<Queue> {
+        let queue = self
+            .inspect(&peer.session)?
+            .context("Codex no longer owns this loaded thread")?;
+        ensure!(
+            same_directory(&queue.root, checkout)?,
+            "Codex native thread belongs to a different worktree"
+        );
+        Ok(queue)
     }
 }
 
 impl Queue {
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(super) fn revalidate(&self, peer: &Peer, checkout: &Path) -> Result<()> {
         let current = self.owner.verify(peer, checkout)?;
         ensure!(
             current.home == self.home,
             "Codex editor changed its queue profile"
+        );
+        ensure!(
+            same_directory(&current.root, &self.root)?,
+            "Codex editor changed the thread worktree"
         );
         Ok(())
     }

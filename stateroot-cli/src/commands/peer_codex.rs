@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use stateroot_core::{
     local_store::find_project_root,
     path_identity::same_directory,
-    peers::{DeliveryMode, Kind, Mailbox, Message, Peer},
+    peers::{DeliveryMode, Mailbox, Message, Peer},
     safe_io::{self, ResourceMutationGuard},
 };
 use std::{
@@ -216,14 +216,11 @@ pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'stati
             "Another sender is checking native wake for this session.",
         ));
     };
-    let exchange = mail.thread(&msg.thread)?;
-    let presented = match msg.kind {
-        Kind::Question => exchange.question.presented,
-        Kind::Reply => exchange.reply.is_some_and(|delivery| delivery.presented),
-    };
-    if presented {
+    let delivery = mail.delivery(msg)?;
+    if delivery.presented {
         return Ok(Some("Already presented to the receiving session."));
     }
+    let msg = &delivery.message;
     match std::fs::read(&receipt) {
         Ok(bytes) => {
             let receipt: Value = serde_json::from_slice(&bytes)?;
@@ -238,22 +235,76 @@ pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'stati
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
-    let prompt = super::peer::native_input(msg);
     #[cfg(target_os = "linux")]
-    let queue = stock::resolve(&peer, &checkout)?;
+    let queue = stock::resolve_owner(&peer)?;
     #[cfg(target_os = "linux")]
-    let client = queue.as_ref().map(|q| q.connect(&checkout)).transpose()?;
+    let cross_target = match queue.as_ref() {
+        Some(queue) if !same_directory(queue.root(), &checkout)? => {
+            ensure!(
+                super::peer::ordinary_pointer_wake(msg),
+                "Codex native thread belongs to another worktree ({}) and the message is not an ordinary peer exchange",
+                queue.root().display()
+            );
+            Some(super::peer::cross_project_codex_target(
+                mail,
+                &peer,
+                &checkout,
+                queue.root(),
+            )?)
+        }
+        _ => None,
+    };
+    #[cfg(target_os = "linux")]
+    let native_checkout = cross_target
+        .as_ref()
+        .map_or(checkout.as_path(), |(_, _, directory)| directory.as_path());
+    #[cfg(not(target_os = "linux"))]
+    let native_checkout = checkout.as_path();
+    #[cfg(target_os = "linux")]
+    let cross_project = cross_target.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let cross_project = false;
+    let prompt = if cross_project {
+        super::peer::cross_project_prompt(&checkout, &peer, msg)?
+    } else {
+        super::peer::native_input(msg)
+    };
+    #[cfg(target_os = "linux")]
+    let client = queue
+        .as_ref()
+        .map(|q| q.connect(native_checkout))
+        .transpose()?;
     #[cfg(not(target_os = "linux"))]
     let client: Option<Connection> = None;
     let (mut native, route) = match (client, socket) {
-        (Some(connection), _) => (Native::initialize(connection).await?, "codex-editor-queue"),
+        (Some(connection), _) => (
+            Native::initialize(connection).await?,
+            if cross_project {
+                "codex-editor-queue-cross-project"
+            } else {
+                "codex-editor-queue"
+            },
+        ),
         (None, Some(path)) => (Native::open(&path).await?, "codex-app-server"),
         (None, None) => return Ok(None),
     };
-    native.thread(&peer, &checkout).await?;
+    native.thread(&peer, native_checkout).await?;
     #[cfg(target_os = "linux")]
     if let Some(queue) = &queue {
-        queue.revalidate(&peer, &checkout)?;
+        queue.revalidate(&peer, native_checkout)?;
+        if let Some((target_mail, target_peer, _)) = &cross_target {
+            let (verified_mail, verified_peer, verified_checkout) =
+                super::peer::cross_project_codex_target(mail, &peer, &checkout, queue.root())?;
+            ensure!(
+                verified_mail.project_id() == target_mail.project_id()
+                    && verified_peer.address == target_peer.address
+                    && same_directory(&verified_checkout, native_checkout)?,
+                "Codex editor project or session registration changed during wake"
+            );
+        }
+    }
+    if mail.delivery(msg)?.presented {
+        return Ok(Some("Already presented to the receiving session."));
     }
     safe_io::atomic_replace_json(&receipt, &json!({"state":"submitting"}))?;
     let client_id = format!("stateroot-{}-{}", msg.thread, msg.to);
@@ -274,9 +325,11 @@ pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'stati
             // The native server definitively rejected the method, so a later
             // attempt after an upgrade is safe. The queued message is intact.
             std::fs::remove_file(&receipt)?;
-            return Ok(Some(
-                "Queued. This Codex server does not expose the native follow-up queue.",
-            ));
+            return Ok(Some(if cross_project {
+                "Queued. This Codex server does not expose the native follow-up queue; no cross-project pointer was submitted."
+            } else {
+                "Queued. This Codex server does not expose the native follow-up queue."
+            }));
         }
         result => result?,
     };
@@ -291,9 +344,11 @@ pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'stati
         .context("Codex returned no native wake submission ID")?;
     safe_io::atomic_replace_json(&receipt, &json!({"submission":id,"route":route}))?;
     mail.record_native(msg, route, DeliveryMode::Followup, Some(id))?;
-    Ok(Some(
-        "Codex accepted a native follow-up in the addressed session.",
-    ))
+    Ok(Some(if cross_project {
+        "Codex accepted a cross-project pointer wake. The message remains in its original inbox until acknowledged or answered there."
+    } else {
+        "Codex accepted a native follow-up in the addressed session."
+    }))
 }
 
 fn shell_path(path: &Path) -> Result<String> {

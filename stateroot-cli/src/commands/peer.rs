@@ -3,8 +3,12 @@ use crate::cli::{PeerAction, PeerArgs};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use stateroot_core::peers::{DeliveryMode, Kind, Mailbox, Message, Peer};
+#[cfg(target_os = "linux")]
+use stateroot_core::{local_store, path_identity::same_directory};
 use std::io::{BufRead, Write};
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
 pub(super) mod create;
 pub(super) mod reopen;
@@ -209,6 +213,125 @@ pub(super) fn notice(message: &Message) -> String {
         ));
     }
     text
+}
+
+/// Ordinary peer-originated exchanges and explicit project notices already
+/// carry verified identities in the retained mailbox. Cloud relays and
+/// internal synthetic senders keep their own admission contracts.
+#[cfg(target_os = "linux")]
+pub(super) fn ordinary_pointer_wake(message: &Message) -> bool {
+    message.from.harness != "stateroot" || message.from_project.is_some()
+}
+
+/// Independently verify that the editor's rollout project registers the exact
+/// same Codex session and harness as the receiving project, in a distinct,
+/// valid project checkout. No other registrations are consulted.
+#[cfg(target_os = "linux")]
+pub(super) fn cross_project_codex_target(
+    mail: &Mailbox,
+    peer: &Peer,
+    checkout: &Path,
+    thread_root: &Path,
+) -> Result<(Mailbox, Peer, PathBuf)> {
+    ensure!(peer.harness == "codex", "the receiving peer is not Codex");
+    let source_root = local_store::find_project_root(checkout)
+        .context("the receiving checkout is not a StateRoot project")?;
+    ensure!(
+        same_directory(&source_root, checkout)?,
+        "the receiving checkout is not its project root"
+    );
+    let target_root = local_store::find_project_root(thread_root)
+        .context("the Codex thread checkout is outside StateRoot")?;
+    ensure!(
+        same_directory(&target_root, thread_root)?,
+        "the Codex thread checkout is not its project root"
+    );
+    ensure!(
+        !same_directory(checkout, &target_root)?,
+        "the Codex thread belongs to the receiving checkout"
+    );
+    let target_mail = Mailbox::open(&target_root)
+        .context("the Codex editor checkout is not an independent StateRoot project")?;
+    ensure!(
+        target_mail.project_id() != mail.project_id(),
+        "the Codex thread belongs to another worktree of the same project; cross-project wake requires an independent project"
+    );
+    let source = mail
+        .resolve_recipient(&peer.address)
+        .context("the receiving project no longer registers this Codex peer")?;
+    ensure!(
+        source.address == peer.address
+            && source.harness == "codex"
+            && source.session == peer.session
+            && source.fork.as_deref() == peer.fork.as_deref(),
+        "the receiving Codex session registration changed"
+    );
+    ensure!(
+        same_directory(&mail.checkout(&source)?, checkout)?,
+        "the receiving Codex registration belongs to a different checkout"
+    );
+    let target = target_mail
+        .session_peer("codex", &peer.session)?
+        .context("the Codex editor project has no matching Codex session registration")?;
+    ensure!(
+        target.harness == "codex"
+            && target.session == peer.session
+            && target.address != peer.address,
+        "the Codex editor project did not independently verify the same session and harness"
+    );
+    let target_checkout = target_mail.checkout(&target)?;
+    ensure!(
+        same_directory(&target_checkout, &target_root)?,
+        "the Codex editor project registration belongs to a different checkout"
+    );
+    Ok((target_mail, target, target_checkout))
+}
+
+fn shell_quote_path(path: &Path) -> Result<String> {
+    let text = path.to_str().context("project path is not UTF-8")?;
+    ensure!(
+        !text.chars().any(char::is_control),
+        "control character in project path"
+    );
+    if !text.is_empty()
+        && text.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'/' | b'.' | b'_' | b'-' | b'+' | b'=' | b':' | b',' | b'@' | b'%'
+                )
+        })
+    {
+        return Ok(text.to_owned());
+    }
+    Ok(format!("'{}'", text.replace('\'', "'\"'\"'")))
+}
+
+/// A cross-project wake carries only a pointer. The original message remains
+/// retained in its project, and presentation is recorded only by that
+/// project's acknowledgement or reply path.
+pub(super) fn cross_project_prompt(
+    project: &Path,
+    peer: &Peer,
+    message: &Message,
+) -> Result<String> {
+    let project = shell_quote_path(project)?;
+    let kind = match message.kind {
+        Kind::Question if message.one_way => "notice",
+        Kind::Question => "question",
+        Kind::Reply => "reply",
+    };
+    let thread = &message.thread;
+    let address = &peer.address;
+    let mut text = format!(
+        "StateRoot peer {kind} for this Codex conversation in another project. Read it once with `stateroot --project {project} peer show {thread}`. After reading, acknowledge it with `stateroot --project {project} peer ack {thread} --as {address}`. Keep work in the addressed project."
+    );
+    if message.kind == Kind::Question && !message.one_way {
+        text.push_str(&format!(
+            " Reply through the original conversation with `stateroot --project {project} peer reply {thread} '<answer>' --as {address}`."
+        ));
+    }
+    Ok(text)
 }
 
 pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'static str>> {
@@ -741,4 +864,100 @@ fn delivery_label(delivery: &stateroot_core::peers::Delivery) -> String {
         text.push_str(&format!(", {detail}"));
     }
     text
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod pointer_tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn cross_project_pointer_preserves_exact_mail_and_reply_identity() -> Result<()> {
+        let destination = tempfile::tempdir()?;
+        let editor = tempfile::tempdir()?;
+        let source = tempfile::tempdir()?;
+        for (dir, id) in [
+            (&destination, "destination"),
+            (&editor, "editor"),
+            (&source, "source"),
+        ] {
+            local_store::init_skeleton(dir.path(), id, id, "owner")?;
+            stateroot_core::roots::create_root(dir.path(), "cli", "base", None)?;
+        }
+        let mail = Mailbox::open(destination.path())?;
+        let editor_mail = Mailbox::open(editor.path())?;
+        let source_mail = Mailbox::open(source.path())?;
+        let session = Uuid::new_v4().to_string();
+        let addressed = mail.join("codex", &session)?;
+        let sender = source_mail.join("commandcode", &Uuid::new_v4().to_string())?;
+        let notice = mail.notify_from_project(
+            &source_mail,
+            &sender,
+            &addressed.address,
+            "retained notice contents",
+            Uuid::new_v4(),
+            DeliveryMode::Followup,
+        )?;
+        assert!(ordinary_pointer_wake(&mail.delivery(&notice)?.message));
+        let resolve =
+            || cross_project_codex_target(&mail, &addressed, destination.path(), editor.path());
+        editor_mail.join("claude", &session)?;
+        assert!(resolve().is_err());
+        let native = editor_mail.join("codex", &session)?;
+        let (_, verified, checkout) = resolve()?;
+        assert_eq!(verified.address, native.address);
+        assert!(same_directory(&checkout, editor.path())?);
+        assert!(cross_project_codex_target(
+            &mail,
+            &addressed,
+            destination.path(),
+            destination.path()
+        )
+        .is_err());
+
+        let pointer = cross_project_prompt(destination.path(), &addressed, &notice)?;
+        assert!(pointer.contains(&notice.thread) && pointer.contains(&addressed.address));
+        assert!(pointer.contains("peer ack"));
+        assert!(!pointer.contains("peer reply") && !pointer.contains(&notice.text));
+        mail.record_native(
+            &notice,
+            "codex-editor-queue-cross-project",
+            DeliveryMode::Followup,
+            Some("native-queue-id"),
+        )?;
+        assert!(!received_native_input(
+            &editor_mail,
+            &native,
+            &json!({"prompt":pointer})
+        )?);
+        assert!(editor_mail.inbox(&native, 10)?.is_empty());
+        assert_eq!(mail.delivery(&notice)?.state, "accepted");
+        assert!(!mail.delivery(&notice)?.presented);
+        assert!(mail.acknowledge(&native, &notice.thread).is_err());
+        mail.acknowledge(&addressed, &notice.thread)?;
+        assert!(mail.delivery(&notice)?.presented);
+
+        let other = mail.join("codex", &Uuid::new_v4().to_string())?;
+        let question = mail.ask(
+            &other,
+            &addressed.address,
+            "retained question contents",
+            Uuid::new_v4(),
+        )?;
+        assert!(ordinary_pointer_wake(&question));
+        let pointer = cross_project_prompt(destination.path(), &addressed, &question)?;
+        assert!(pointer.contains("peer reply") && !pointer.contains(&question.text));
+        let reply = mail.reply(&addressed, &question.thread, "retained reply contents")?;
+        assert!(mail.delivery(&question)?.presented && ordinary_pointer_wake(&reply));
+        let pointer = cross_project_prompt(destination.path(), &other, &reply)?;
+        assert!(
+            pointer.contains("peer reply for this Codex conversation")
+                && pointer.contains("peer ack")
+        );
+        assert!(!pointer.contains("'<answer>'") && !pointer.contains(&reply.text));
+        assert!(!mail.delivery(&reply)?.presented);
+        mail.acknowledge(&other, &reply.thread)?;
+        assert!(mail.delivery(&reply)?.presented);
+        Ok(())
+    }
 }
