@@ -227,13 +227,13 @@ pub(in crate::commands) fn try_start(mail: &Mailbox, msg: &Message) -> Result<Op
     let file = path(mail, &peer)?;
     #[cfg(target_os = "linux")]
     if !file.try_exists()? {
-        if let Some(transcript) = native::locate(&peer, &checkout)? {
+        if let Some((transcript, native_checkout)) = native::locate(&peer, &checkout)? {
             if native::closed_history(&peer, &transcript)? {
                 let _adoption = safe_io::ResourceLock::acquire(file.with_extension("lock"))?;
                 if !file.try_exists()? {
                     Route {
                         scope: scope(&peer)?,
-                        checkout: checkout.clone(),
+                        checkout: native_checkout,
                         search: std::env::split_paths(
                             &std::env::var_os("PATH").unwrap_or_default(),
                         )
@@ -288,14 +288,17 @@ pub(in crate::commands) fn try_start(mail: &Mailbox, msg: &Message) -> Result<Op
     }
     let id = Uuid::now_v7();
     let search = std::env::join_paths(&route.search)?;
-    create::reserve_reopen(mail, &peer, msg, id, &checkout)?;
+    // The mailbox checkout is a physical locator. The native harness may
+    // index its existing transcript using the exact spelling it observed.
+    let launch_dir = route.checkout.clone();
+    create::reserve_reopen(mail, &peer, msg, id, &launch_dir)?;
     route.owner = Owner::Managed {
         launch: id.to_string(),
     };
     route.attempted = Some(msg.thread.clone());
     route.save(&file)?;
     drop(_lock);
-    create::start_reopen(mail, id, &checkout, Some(&search))?;
+    create::start_reopen(mail, id, &launch_dir, Some(&search))?;
     Ok(Some(format!("Reopening the addressed native conversation, launch {id}. The message remains queued until presentation. Inspect with stateroot peer status {id}.")))
 }
 
@@ -307,48 +310,54 @@ mod native {
     use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
     use std::os::unix::fs::MetadataExt;
 
-    fn same_cwd(cwd: &str, checkout: &Path) -> bool {
+    fn observed_checkout(cwd: &str, checkout: &Path) -> Option<PathBuf> {
         local_store::find_project_root(Path::new(cwd))
-            .is_some_and(|p| path_identity::same_directory(&p, checkout).unwrap_or(false))
+            .filter(|p| path_identity::same_directory(p, checkout).unwrap_or(false))
     }
 
     pub(super) fn matches_transcript(peer: &Peer, checkout: &Path, path: &Path) -> Result<bool> {
+        Ok(transcript_checkout(peer, checkout, path)?.is_some())
+    }
+
+    fn transcript_checkout(peer: &Peer, checkout: &Path, path: &Path) -> Result<Option<PathBuf>> {
         let home = harness_install::home_dir()?;
         let root = match peer.harness.as_str() {
             "codex" => harness_install::paths::codex_root(&home).join("sessions"),
             "claude" => harness_install::paths::claude_projects_root(&home),
-            _ => return Ok(false),
+            _ => return Ok(None),
         };
         let Ok(path) = path.canonicalize() else {
-            return Ok(false);
+            return Ok(None);
         };
         let Ok(root) = root.canonicalize() else {
-            return Ok(false);
+            return Ok(None);
         };
         if !path.starts_with(root) || path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-            return Ok(false);
+            return Ok(None);
         }
         if !path
             .file_stem()
             .and_then(|s| s.to_str())
             .is_some_and(|s| s.ends_with(&peer.session))
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let file = fs::File::open(&path)?;
-        let mut prefix = BufReader::new(file.take(512 * 1024)).lines();
+        let mut original = None;
         if peer.harness == "codex" {
+            let file = fs::File::open(&path)?;
+            let mut prefix = BufReader::new(file.take(512 * 1024)).lines();
             let Some(Ok(line)) = prefix.next() else {
-                return Ok(false);
+                return Ok(None);
             };
             let v: Value = serde_json::from_str(&line)?;
-            if v["type"] != "session_meta"
-                || v["payload"]["id"] != peer.session
-                || !v["payload"]["cwd"]
-                    .as_str()
-                    .is_some_and(|cwd| same_cwd(cwd, checkout))
-            {
-                return Ok(false);
+            if v["type"] != "session_meta" || v["payload"]["id"] != peer.session {
+                return Ok(None);
+            }
+            original = v["payload"]["cwd"]
+                .as_str()
+                .and_then(|cwd| observed_checkout(cwd, checkout));
+            if original.is_none() {
+                return Ok(None);
             }
         }
         // Inspect latest native working-directory evidence as well as the
@@ -378,13 +387,13 @@ mod native {
                 None
             };
             if let Some(cwd) = cwd {
-                latest = Some(same_cwd(cwd, checkout));
+                latest = Some(observed_checkout(cwd, checkout));
             }
         }
-        Ok(latest.unwrap_or(peer.harness == "codex"))
+        Ok(latest.unwrap_or(original))
     }
 
-    pub(super) fn locate(peer: &Peer, checkout: &Path) -> Result<Option<PathBuf>> {
+    pub(super) fn locate(peer: &Peer, checkout: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
         if Uuid::parse_str(&peer.session).is_err() {
             return Ok(None);
         }
@@ -403,8 +412,10 @@ mod native {
                         return Ok(None);
                     }
                     let f = e?.path().join(format!("{}.jsonl", peer.session));
-                    if f.is_file() && matches_transcript(peer, checkout, &f)? {
-                        matches.push(f);
+                    if f.is_file() {
+                        if let Some(native_checkout) = transcript_checkout(peer, checkout, &f)? {
+                            matches.push((f, native_checkout));
+                        }
                     }
                 }
                 matches
@@ -425,8 +436,8 @@ mod native {
                 let mut paths = vec![];
                 for row in rows {
                     let p = PathBuf::from(row?);
-                    if matches_transcript(peer, checkout, &p)? {
-                        paths.push(p);
+                    if let Some(native_checkout) = transcript_checkout(peer, checkout, &p)? {
+                        paths.push((p, native_checkout));
                     }
                 }
                 paths

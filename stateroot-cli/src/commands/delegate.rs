@@ -430,9 +430,7 @@ impl ForkAdmission {
             anyhow::bail!("fork execution binding changed before admission; locator is not execution identity");
         }
         let owner = stateroot_core::roots::retained_storage_owner(checkout)?;
-        if stateroot_core::path_identity::equivalent_project_key(&owner)
-            != stateroot_core::path_identity::equivalent_project_key(&self.owner)
-        {
+        if !stateroot_core::path_identity::same_directory(&owner, &self.owner)? {
             anyhow::bail!("fork storage ownership changed before admission");
         }
         stateroot_core::roots::validate_fork_execution(&self.owner, &self.context.fork, checkout)?;
@@ -480,12 +478,11 @@ fn spawn_observed(
         .as_ref()
         .map(PathBuf::from)
         .unwrap_or_else(|| ctx.cwd.clone());
+    let work_dir = stateroot_core::path_identity::native_launch_directory(&work_dir);
     let expected_fork = ForkAdmission::capture(&work_dir, args.worktree.is_some())?;
     if let Some(fork) = &expected_fork {
         let caller = stateroot_core::roots::retained_storage_owner(&ctx.cwd)?;
-        if stateroot_core::path_identity::equivalent_project_key(&caller)
-            != stateroot_core::path_identity::equivalent_project_key(&fork.owner)
-        {
+        if !stateroot_core::path_identity::same_directory(&caller, &fork.owner)? {
             anyhow::bail!("requested fork does not belong to the calling project");
         }
     }
@@ -1174,9 +1171,7 @@ fn validate_worker_checkout(
     }
     let owner = stateroot_core::roots::retained_storage_owner(checkout)?;
     let caller = stateroot_core::roots::retained_storage_owner(record_root)?;
-    if stateroot_core::path_identity::equivalent_project_key(&owner)
-        != stateroot_core::path_identity::equivalent_project_key(&caller)
-    {
+    if !stateroot_core::path_identity::same_directory(&owner, &caller)? {
         anyhow::bail!("worker checkout no longer belongs to its calling project");
     }
     Ok(owner)

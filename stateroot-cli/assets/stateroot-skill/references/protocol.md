@@ -158,7 +158,7 @@ ordinary live-session delivery routes. If StateRoot can prove that its
 recorded terminal has exited, or qualify an exact local native history and
 closed owner, it starts a native resume of the original conversation. The
 receiving hook must identify that same session before mail presentation.
-Relaunches preserve the project/fork, local native profile, native permissions,
+Relaunches preserve the project/fork, local native profile,
 stored message and peer address. A per-peer launch reservation prevents duplicate
 terminals. A relaunch failure stays visible through the launch status. The background service also recovers newly recorded requests with retained
 relaunch intent. Historical mail from older versions and internal delegation
@@ -178,8 +178,10 @@ The originating computer must be running and the target harness installed.
 
 `peer create` launches an installed interactive Claude Code, Codex, Command Code,
 Pi, Gemini CLI, CodeBuddy or OpenCode client. The receiving client needs its
-StateRoot integration installed. It keeps its own model, credentials, trust
-prompts and tool permissions. The opening message stays in StateRoot until
+StateRoot integration installed. It uses its own model and credentials and
+the native full-access mode supported for the authorized launch. Verify that
+native tool permissions allow the work to proceed unattended. The opening
+message stays in StateRoot until
 the native conversation identifies itself. Startup can require first-run
 setup in the new terminal. Never guess a recipient from the newest registration.
 
@@ -189,6 +191,15 @@ reported attach command. Detach with Ctrl+B then D. Windows opens a console.
 Exit the native client to finish the session and release the checkout lease.
 Later mail follows the normal harness wake rules. Unix Codex peers created
 this way use a private native app server and require Unix socket support.
+
+New StateRoot-launched native sessions use the recorded filesystem spelling
+of the checkout, including on case-insensitive Windows and WSL volumes. A
+native conversation resumed by exact ID uses its retained checkout spelling.
+If an older CommandCode session is missing from an editor's session list,
+compare the native transcript's cwd with the editor workspace path. Command
+Code can index differently spelled paths to the same directory under different
+session-store names. Use the existing terminal or the original native workspace
+path to access that conversation.
 
 Use `peer status <uuid>` to distinguish a pending launch, a registered session,
 and exit or interruption. Inspect the original exchange with `peer show`

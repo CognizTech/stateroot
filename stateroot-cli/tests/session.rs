@@ -1933,7 +1933,7 @@ fn independent_peer_binds_the_new_conversation_once_on_the_selected_fork() {
     let bin = base.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     init_project(config.path(), user.path(), &trunk);
-    let program = bin.join("claude");
+    let program = bin.join("command-code");
     // Use an actual receiving hook. The harness gets a fixed startup
     // instruction. Only the targeted inbox should carry the original text.
     std::fs::write(
@@ -1941,12 +1941,14 @@ fn independent_peer_binds_the_new_conversation_once_on_the_selected_fork() {
         r#"#!/bin/sh
 set -eu
 test -t 0 && exit 9
-case "$*" in *private-opening*|*bypassPermissions*|*--print*) exit 10;; esac
+case "$*" in *private-opening*|*--print*|*-p\ *) exit 10;; esac
+test "$1" = "--yolo"
+test "$2" = "--trust"
 echo started >> launches
 # Another hook with the public request ID cannot claim the message.
-STATEROOT_PEER_START="${STATEROOT_PEER_START%%:*}:wrong" "$TEST_CLI" peer join --harness claude --session other-chat > /dev/null
+STATEROOT_PEER_START="${STATEROOT_PEER_START%%:*}:wrong" "$TEST_CLI" peer join --harness commandcode --session other-chat > /dev/null
 printf '{"session_id":"%s","hook_event_name":"SessionStart"}' "$SESSION" |
-  "$TEST_CLI" hook session_start --harness claude-code > opening
+  "$TEST_CLI" hook session_start --harness commandcode > opening
 "#,
     )
     .unwrap();
@@ -1985,13 +1987,13 @@ printf '{"session_id":"%s","hook_event_name":"SessionStart"}' "$SESSION" |
     let from = sender["peer"]["address"].as_str().unwrap();
     let previous = run(
         &fork,
-        &["join", "--harness", "claude", "--session", "old-chat"],
+        &["join", "--harness", "commandcode", "--session", "old-chat"],
     );
     let request = "8135e85a-18d5-4b61-8021-67dc51d2893d";
     let args = [
         "create",
         "--to",
-        "claude",
+        "commandcode",
         "--as",
         from,
         "--request-id",
@@ -2057,10 +2059,13 @@ fn closed_managed_peer_reopens_once_and_routes_its_original_inbox() {
     use std::os::unix::fs::PermissionsExt;
     let (config, user) = homes();
     let base = tempfile::tempdir().unwrap();
-    let project = base.path().join("project");
+    let project = base.path().join("NativeProject");
     let bin = base.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     init_project(config.path(), user.path(), &project);
+    let alias = base.path().join("nativeproject");
+    let caller = if alias.is_dir() { &alias } else { &project };
+    let native_dir = stateroot_core::path_identity::native_launch_directory(&project);
     let session = "11111111-2222-4333-8444-555555555555";
     // Test native argv and real hook delivery without model calls or relying
     // on the availability of an actual terminal multiplexer on test runners.
@@ -2069,6 +2074,11 @@ fn closed_managed_peer_reopens_once_and_routes_its_original_inbox() {
             "claude",
             r#"#!/bin/sh
 set -eu
+test "$1" = "--permission-mode"
+test "$2" = "bypassPermissions"
+shift 2
+printf '%s\n' "$PWD" >> launch-cwds
+test "$(pwd -P)" = "$PWD"
 if [ -e opening ]; then
   test "$1" = "--resume"
   test "$2" = "$SESSION"
@@ -2097,7 +2107,7 @@ shift
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let cmd = || {
-        let mut c = stateroot(config.path(), user.path(), &project);
+        let mut c = stateroot(config.path(), user.path(), caller);
         c.env(
             "PATH",
             std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
@@ -2131,6 +2141,7 @@ shift
     ]);
     assert_eq!(first["state"], "exited");
     assert_eq!(first["peer"]["session"], session);
+    assert_eq!(first["checkout"], native_dir.to_str().unwrap());
     let to = first["peer"]["address"].as_str().unwrap();
     let args = [
         "ask",
@@ -2204,5 +2215,9 @@ shift
     assert_eq!(
         std::fs::read_to_string(project.join("launches")).unwrap(),
         "created\nresumed\nresumed\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("launch-cwds")).unwrap(),
+        format!("{}\n", native_dir.display()).repeat(3)
     );
 }

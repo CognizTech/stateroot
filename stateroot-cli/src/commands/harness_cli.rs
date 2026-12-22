@@ -124,10 +124,12 @@ fn run_capture_inner(
         .split_first()
         .ok_or_else(|| anyhow::anyhow!("harness `{id}` produced an empty launch command"))?;
     let started = Instant::now();
+    let launch_dir = stateroot_core::path_identity::native_launch_directory(dir);
     let mut child = Command::new(command)
         .args(args)
-        .current_dir(dir)
+        .current_dir(&launch_dir)
         .envs(policy.env.iter().map(|(k, v)| (k, v)))
+        .env("PWD", &launch_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

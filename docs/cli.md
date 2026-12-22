@@ -292,8 +292,9 @@ stateroot peer show "$thread"
 `--request-id` is an optional UUID. Reuse it with identical inputs to recover
 the same launch. `--notify` makes the opening a one-way notice. Omit `--fork`
 to share the current checkout, or name a materialized fork of this project.
-The new terminal uses the harness's ordinary interactive permissions and
-reserves its checkout for the life of the conversation. Check `delivery_state`
+The new terminal uses the harness's supported unattended tool permission mode
+for the authorized task and reserves its checkout for the life of the
+conversation. Native policies and sign-in requirements still apply. Check `delivery_state`
 separately from launch status. The first question arrives through the receiving
 session's StateRoot hooks, and subsequent messages use its exact peer address.
 
@@ -305,6 +306,10 @@ in a dedicated terminal to run there instead. If registration is pending,
 check the terminal for native sign-in or trust prompts. Exit the client
 normally when finished. Unix Codex launches require support for the native
 app server and `--remote unix://PATH`.
+
+New native sessions use the filesystem's recorded checkout spelling so
+case-insensitive path aliases do not create separate native session histories.
+Exact-session recovery preserves the previous native working-directory spelling.
 
 Use `peer` to ask a question of an existing agent session on the same project or
 another registered fork. Each agent continues its own assignment. The reply

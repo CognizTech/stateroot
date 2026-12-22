@@ -34,6 +34,48 @@ pub fn same_directory(a: &Path, b: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// Use the filesystem's recorded component spelling for a new native agent
+/// session. On case-insensitive volumes, two valid paths can otherwise lead
+/// a harness to create separate path-keyed session stores. Preserve symlinks
+/// and distinct case-sensitive directories; every correction must resolve
+/// to the same physical directory. Historical session resumes keep their
+/// recorded path instead of calling this function.
+pub fn native_launch_directory(dir: &Path) -> PathBuf {
+    if !dir.is_absolute() || !dir.is_dir() {
+        return dir.to_owned();
+    }
+    let mut corrected = PathBuf::new();
+    for component in dir.components() {
+        let std::path::Component::Normal(name) = component else {
+            corrected.push(component.as_os_str());
+            continue;
+        };
+        let requested = corrected.join(name);
+        let folded_name = name.to_string_lossy().to_lowercase();
+        let mut replacement = None;
+        if let Ok(entries) = std::fs::read_dir(&corrected) {
+            for entry in entries.flatten() {
+                let actual = entry.file_name();
+                if actual == name {
+                    replacement = None;
+                    break;
+                }
+                if actual.to_string_lossy().to_lowercase() == folded_name
+                    && same_directory(&requested, &entry.path()).unwrap_or(false)
+                {
+                    replacement = Some(actual);
+                }
+            }
+        }
+        corrected.push(replacement.as_deref().unwrap_or(name));
+    }
+    if same_directory(dir, &corrected).unwrap_or(false) {
+        corrected
+    } else {
+        dir.to_owned()
+    }
+}
+
 /// Fold a path string into the Windows↔WSL identity form.
 pub fn normalize_host_path(raw: &str) -> String {
     let mut s = raw.trim().replace('\\', "/");
@@ -155,12 +197,20 @@ mod tests {
             let alias = temp.path().join("alias");
             std::os::unix::fs::symlink(&original, &alias).unwrap();
             assert!(same_directory(&original, &alias).unwrap());
+            assert_eq!(native_launch_directory(&alias), alias);
         }
         // Case-insensitive native volumes (DrvFs and default Windows) expose
         // the actual failure without assuming Linux filesystems fold case.
         let case_alias = temp.path().join("caseowner");
         if case_alias.is_dir() {
             assert!(same_directory(&original, &case_alias).unwrap());
+            let launch = native_launch_directory(&case_alias);
+            assert_eq!(launch.file_name(), original.file_name());
+            assert!(same_directory(&launch, &original).unwrap());
+        } else {
+            std::fs::create_dir(&case_alias).unwrap();
+            assert_eq!(native_launch_directory(&case_alias), case_alias);
+            assert!(!same_directory(&original, &case_alias).unwrap());
         }
     }
 

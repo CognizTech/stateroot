@@ -207,6 +207,20 @@ Check `stateroot doctor --harness <desktop-id> --session <native-id> --json` for
 
 ### Start an independent peer
 
+For newly launched independent peers, reopened conversations, scheduled agent
+work and delegated workers, select the harness's native full-access or
+non-interactive approval mode for the authorized task. A worker must be able to
+run ordinary tools without waiting for someone at its terminal. Use the
+per-launch settings, and verify the launch and its first actual turn. If the
+native client cannot provide this mode or is waiting on permissions, report
+the blocker and recover the existing conversation before creating another.
+An issued peer message or a running process alone is insufficient evidence
+that the worker is progressing.
+
+Before a headless DSH launch, verify its provider credential and make the
+configured `DEEPSEEK_API_KEY` available to the worker if needed. See
+[DeepSeek Harness](#deepseek-harness-dsh).
+
 When the user wants a **fresh conversation** that stays open for follow-ups,
 run `stateroot peer create --to <harness> '<opening question>' --as <self> --request-id <uuid> --json`.
 Use a fresh UUID per conversation and reuse it unchanged on an uncertain retry.
@@ -448,7 +462,7 @@ Failed identity delivery remains retryable; prompt-hook fallback output is consu
 
 `mcp sync` projects pooled global tools into separate marked Cordis entries while preserving operator entries and the lifecycle bridge. DSH natively supports stdio and Streamable HTTP; unsupported transports/names are reported rather than rewritten into another protocol. Native `todo/write` snapshots federate as session lists, including explicit clearing; only an existing verified session binding associates them with a plan.
 
-`session sync` reads DSH v0 and v4, including the default zstd artifacts. Native plan-mode plans (`exit_plan_mode`) federate into the central store as drafts from the session log. DSH has no native memory file: sessions reach recall through the canonical store, and shared memories/learnings ride the digest. `delegate --to dsh` runs `dsh --profile headless`, which needs a provider credential DSH can resolve (its credential store, profile config, or `DEEPSEEK_API_KEY` in that process); StateRoot's optional `DEEPSEEK_API_KEY` synthesis key is an unrelated use and is not required for install or setup.
+`session sync` reads DSH v0 and v4, including the default zstd artifacts. Native plan-mode plans (`exit_plan_mode`) federate into the central store as drafts from the session log. DSH has no native memory file: sessions reach recall through the canonical store, and shared memories/learnings ride the digest. `delegate --to dsh` runs `dsh --profile headless`. Before launching DSH headlessly, check that its execution environment can resolve a provider credential. If the interactive login is the only configured credential, supply the user's existing `DEEPSEEK_API_KEY` through the worker process environment. Check whether the variable is set without printing its value. The interactive account session does not authenticate the headless profile automatically. Check the credential before the first launch, and if the worker reports missing authentication, correct that environment before retrying the same task. StateRoot's optional synthesis key is a separate consumer and is not required for install or setup.
 
 ### Claude Code sessions
 

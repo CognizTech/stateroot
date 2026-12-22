@@ -84,19 +84,47 @@ fn lock(mail: &Mailbox, id: Uuid) -> Result<safe_io::ResourceLock> {
     )?)
 }
 
-fn host_guard(mail: &Mailbox, id: Uuid) -> Result<Option<safe_io::ResourceMutationGuard>> {
+fn host_guard(
+    mail: &Mailbox,
+    id: Uuid,
+    item: &Launch,
+) -> Result<Option<safe_io::ResourceMutationGuard>> {
+    // Use the launch's own path for the lifetime guard. On DrvFs two
+    // differently spelled dentries for the same file can have distinct
+    // advisory-lock ownership. The host and all readers need one locator.
+    let launch_mail = Mailbox::open(&item.checkout)?;
+    ensure!(
+        launch_mail.project_id() == mail.project_id(),
+        "peer host guard belongs to another project"
+    );
     Ok(safe_io::ResourceMutationGuard::acquire(
-        mail.launch_path(id).with_extension("host"),
+        launch_mail.launch_path(id).with_extension("host"),
     )?)
 }
 
 // Use the registry's executable resolution and interactive skill policy.
-// A delegation's print mode, autonomy flags and exit contract do not apply.
+// Keep an interactive conversation with non-interactive tool approval.
+// A delegation's print mode and exit contract do not apply.
 pub(in crate::commands) fn native(id: &str) -> Result<Command> {
-    let prompt_flag = match id {
-        "codex" | "claude" | "pi" | "commandcode" | "codebuddy" => None,
-        "gemini" => Some("--prompt-interactive"),
-        "opencode" => Some("--prompt"),
+    let (access_args, prompt_flag): (&[&str], Option<&str>) = match id {
+        // The same overrides apply to the private app server and its TUI.
+        "codex" => (
+            &[
+                "-c",
+                "approval_policy=\"never\"",
+                "-c",
+                "sandbox_mode=\"danger-full-access\"",
+            ],
+            None,
+        ),
+        "claude" | "codebuddy" => (&["--permission-mode", "bypassPermissions"], None),
+        "pi" => (&["--approve"], None),
+        "commandcode" => (&["--yolo", "--trust"], None),
+        "gemini" => (
+            &["--approval-mode", "yolo", "--sandbox=false"],
+            Some("--prompt-interactive"),
+        ),
+        "opencode" => (&[], Some("--prompt")),
         _ => anyhow::bail!(
             "no independent launch adapter for {id}. Use peer ask for an existing session."
         ),
@@ -105,7 +133,7 @@ pub(in crate::commands) fn native(id: &str) -> Result<Command> {
     let argv =
         build_launch_argv_from_spec(&spec, None, &[], false).context("no interactive launcher")?;
     let mut command = Command::new(crate::commands::harness_cli::program(argv[0].as_ref()));
-    command.args(&argv[1..]).args(prompt_flag);
+    command.args(&argv[1..]).args(access_args).args(prompt_flag);
     Ok(command)
 }
 
@@ -208,19 +236,29 @@ fn socket(id: Uuid) -> String {
 /// Runs in the new terminal. The ordinary harness launcher owns admission,
 /// build storage and the checkout execution lease for the entire session.
 pub(super) fn host(ctx: &Ctx, mail: &Mailbox, id: Uuid) -> Result<()> {
-    let _live = host_guard(mail, id)?.context("this conversation already has a terminal host")?;
     let ticket = Uuid::new_v4().simple().to_string();
-    let mut item = {
+    let (mut item, _live) = {
         let _guard = lock(mail, id)?;
         let mut item = Launch::read(mail, id)?;
         ensure!(item.state == "reserved", "peer launch already started");
         ensure!(!item.expired(), "terminal launch reservation expired");
+        if !item.reopen {
+            item.checkout = path_identity::native_launch_directory(&item.checkout);
+        }
+        item.validate(&ctx.cwd)?;
+        let live = host_guard(mail, id, &item)?
+            .context("this conversation already has a terminal host")?;
         item.state = "starting".into();
         item.ticket = Some(ticket.clone());
         item.save(mail, id)?;
-        item
+        (item, live)
     };
     let run = item.validate(&ctx.cwd).and_then(|()| {
+        // The launcher can be invoked through a different spelling of this
+        // same checkout. Resume from the recorded native path verbatim.
+        let mut native_ctx = ctx.clone();
+        native_ctx.cwd = item.checkout.clone();
+        let ctx = &native_ctx;
         harness::with_execution(ctx, |env| {
             let mut cmd = native(&item.harness)?;
             let prompt = if item.reopen { RESUME_PROMPT } else { PROMPT };
@@ -240,7 +278,9 @@ pub(super) fn host(ctx: &Ctx, mail: &Mailbox, id: Uuid) -> Result<()> {
             if item.harness == "codex" {
                 // One private native server per new conversation. A pre-existing
                 // daemon would inherit the wrong environment and session owner.
-                cmd.arg("app-server").current_dir(&ctx.cwd);
+                cmd.arg("app-server")
+                    .current_dir(&ctx.cwd)
+                    .env("PWD", &ctx.cwd);
                 // Several due conversations may cold-start together. Only
                 // this new host waits for startup, never the service sweep.
                 let (_dir, socket, mut server) = tokio::task::block_in_place(|| {
@@ -319,7 +359,7 @@ pub(crate) fn register(mail: &Mailbox, dir: &Path, harness: &str, session: &str)
     }
     item.validate(dir)?;
     ensure!(
-        host_guard(mail, id)?.is_none(),
+        host_guard(mail, id, &item)?.is_none(),
         "this launch no longer has a terminal host"
     );
     if let Some(expected) = &item.session {
@@ -401,7 +441,7 @@ pub(in crate::commands) fn status(mail: &Mailbox, id: Uuid) -> Result<(Value, St
         item.error =
             Some("The terminal host never started. Check the launcher and service.".into());
     } else if matches!(item.state.as_str(), "starting" | "registered")
-        && host_guard(mail, id)?.is_some()
+        && host_guard(mail, id, &item)?.is_some()
     {
         item = Launch::read(mail, id)?;
         if matches!(item.state.as_str(), "starting" | "registered") {
@@ -579,7 +619,7 @@ pub(in crate::commands) fn owned_peer(
         item.from.address == mail.scheduler(schedule).address,
         "foreign scheduled launch"
     );
-    let live = item.state == "registered" && host_guard(mail, launch)?.is_none();
+    let live = item.state == "registered" && host_guard(mail, launch, &item)?.is_none();
     let Some(thread) = item.thread.as_deref() else {
         return Ok(None);
     };
@@ -645,7 +685,7 @@ pub(super) fn ended(mail: &Mailbox, id: Uuid, peer: &Peer) -> Result<bool> {
             && item.harness == peer.harness
             && item.session.as_deref() == Some(&peer.session)
             && item.fork == peer.fork
-            && host_guard(mail, id)?.is_some(),
+            && host_guard(mail, id, &item)?.is_some(),
     )
 }
 

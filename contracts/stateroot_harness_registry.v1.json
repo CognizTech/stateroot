@@ -386,6 +386,7 @@
         "argv": [
           "exec",
           "--skip-git-repo-check",
+          "--dangerously-bypass-approvals-and-sandbox",
           "{prompt}"
         ]
       },
@@ -512,6 +513,7 @@
         "print_mode": false,
         "handoff_only": false,
         "argv": [
+          "--auto",
         "--prompt",
           "{prompt}"
         ]
@@ -843,6 +845,9 @@
         "print_mode": false,
         "handoff_only": false,
         "argv": [
+          "--approval-mode",
+          "yolo",
+          "--sandbox=false",
           "-p",
           "{prompt}"
         ]
@@ -899,6 +904,7 @@
         "print_mode": false,
         "handoff_only": false,
         "argv": [
+          "--approve",
           "-p",
           "{prompt}"
         ],
@@ -1735,6 +1741,7 @@
         "argv": [
           "-p",
           "--yolo",
+          "--trust",
           "{prompt}"
         ]
       },

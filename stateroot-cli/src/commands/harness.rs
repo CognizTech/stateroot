@@ -78,6 +78,10 @@ pub fn run(
         .split_first()
         .ok_or_else(|| anyhow!("harness `{id}` produced an empty launch command"))?;
 
+    let mut launch_ctx = ctx.clone();
+    launch_ctx.cwd = stateroot_core::path_identity::native_launch_directory(&ctx.cwd);
+    let ctx = &launch_ctx;
+
     if dry_run {
         println!(
             "{}",
@@ -135,6 +139,7 @@ pub(super) fn with_execution(
 pub(super) fn launch(ctx: &Ctx, id: &str, command: &mut Command) -> Result<()> {
     let status = command
         .current_dir(&ctx.cwd)
+        .env("PWD", &ctx.cwd)
         .status()
         .with_context(|| format!("launching {id} via {:?}", command.get_program()))?;
     if !status.success() {
