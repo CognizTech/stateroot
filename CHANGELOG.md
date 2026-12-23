@@ -5,6 +5,28 @@ StateRoot is pre-1.0 and milestones land as minor versions.
 
 ## Unreleased
 
+## v0.2.25 — 2026-12-23
+
+- Fixed a staged merge bug that could restore old files from the original
+  trunk. `--resolve-ours` now keeps the accumulated changes and deletions
+  from earlier forks and reviewed resolutions.
+- Merges can retain concurrent worker updates, capture records and
+  metadata-only trunk snapshots. Staging performs fewer full scans.
+  Snapshot diagnostics identify nested generated directories.
+- Agents can start independent peer conversations and schedule one-time
+  or recurring work for another harness or a specific session. Supported
+  native clients can resume a verified closed conversation.
+- Fixed cross-project Codex wake delivery on Linux and WSL. Peer messaging
+  detects the sender's own conversation across projects and forks, even
+  when it has several addresses.
+- New peer and worker launches use supported unattended tool permissions.
+  Launchers preserve workspace path casing. Fixed Kimi prompt arguments,
+  Claude provider selection and headless shutdown, and repeated DeepSeek
+  Harness startup delays.
+- Added desktop integration and per-conversation diagnostics for ChatGPT
+  Work, WorkBuddy, Kimi Work and Claude Cowork. Hook and wake support
+  depends on the native client.
+
 ## v0.2.24 — 2026-12-19
 
 - Restored complete descriptions and input schemas for StateRoot's own MCP
