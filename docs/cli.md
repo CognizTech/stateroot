@@ -335,6 +335,11 @@ For asks and notices, `fork:<name>`, `plan:<open-plan-id>`, or
 require an exact address. A retry with the same selector and request ID stays
 bound to the original recipient. A one-way `peer notify` carries no request for a reply.
 
+For a cross-project notice, compare the harness and native session as well
+as the address. The same conversation can have a different address in every
+project. StateRoot refuses sends back to the sender's own native conversation.
+When it can identify the caller, `peer list --json` includes `is_self`.
+
 If you have an exchange ID, `peer show` reads that exchange from any checkout
 of its project. Without an ID, `peer inbox --session` checks the exact harness
 and native conversation across the project's forks in one call. It identifies
@@ -700,11 +705,20 @@ transition. `--status` is read-only and `--abort` removes only the local
 attempt record and its worktree. StateRoot never chooses a model or
 silently chooses a source side.
 
+During staging, `--resolve-ours <path>` selects the accumulated side of that
+specific conflict, including earlier forks, edits or deletion. Review the
+reported blob for each path. A sealed merge can advance over linear metadata-only
+snapshots. The current tip is the first parent and evidence retains the original
+trunk identity. Source changes still require a new preparation.
+
 The merge reconciles generated capture frontiers from the retained session
 segments. Competing observation evidence and acknowledgement identities
 retain their existing conflict rules. The trunk keeps its own delegation
 records, including their absence. A worker’s records and logs remain in
 its owning checkout and retained roots. Delegation locks stay machine-local.
+A running worker can append logs, advance its existing attempt and capture
+observations during publication. Independent native wiki index entries combine
+by page path. Competing authored page or memory edits remain explicit conflicts.
 
 Once all selected forks have folded, preparation and staging report
 `publication_blockers` for exact operational paths that lack a safe writer

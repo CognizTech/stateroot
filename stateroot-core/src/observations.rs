@@ -890,6 +890,101 @@ fn stream_frontier(segment: &Path, file: &str) -> std::io::Result<SessionFrontie
     Ok(frontier)
 }
 
+fn valid_segment_row(file: &str, line: &[u8]) -> Option<String> {
+    let row = serde_json::from_slice::<ObservationRecord>(line).ok()?;
+    (row.schema == OBSERVATION_SCHEMA_V2
+        && !row.capture_id.is_empty()
+        && matches!(
+            row.capture.status.as_str(),
+            "captured" | "conflict" | "replay"
+        )
+        && segment_file(&row.harness, row.session_id.as_deref()) == file
+        && (row.capture.status == "replay"
+            || (row.text_len == row.text.len() && row.text_digest == sha256_hex(&row.text))))
+    .then_some(row.capture_id)
+}
+
+/// Exact append-only advances and their small, replaceable writer projections.
+pub(crate) fn valid_capture_advance(path: &str, old: &[u8], new: &[u8]) -> bool {
+    if path == ".stateroot/spool/current.json" {
+        return serde_json::from_slice::<Projection>(new)
+            .is_ok_and(|p| p.schema == PROJECTION_SCHEMA_V1);
+    }
+    let Some(file) = path.strip_prefix(".stateroot/spool/segments/") else {
+        return false;
+    };
+    if file.ends_with(".jsonl") {
+        return new.strip_prefix(old).is_some_and(|suffix| {
+            !suffix.is_empty()
+                && (old.is_empty() || old.ends_with(b"\n"))
+                && suffix.ends_with(b"\n")
+                && suffix
+                    .split_inclusive(|b| *b == b'\n')
+                    .all(|line| valid_segment_row(file, line).is_some())
+        });
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(new) else {
+        return false;
+    };
+    let (stem, schema) = if let Some(stem) = file.strip_suffix(".frontier.json") {
+        (stem, FRONTIER_SCHEMA_V1)
+    } else if let Some(stem) = file.strip_suffix(".sealed.json") {
+        (stem, "stateroot.observations.seal.v1")
+    } else {
+        return false;
+    };
+    v["schema"] == schema && v["segment"] == format!("{stem}.jsonl") && v["records"].is_u64()
+}
+
+/// Each producer appends one complete native record per capture. Preserve
+/// byte order and exact replay sightings. A reused ID with different bytes,
+/// an invalid record or a non-prefix rewrite requires explicit reconciliation.
+pub(crate) fn merge_segment(
+    file: &str,
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+) -> Option<Vec<u8>> {
+    if !ours.starts_with(base)
+        || !theirs.starts_with(base)
+        || (!base.is_empty() && !base.ends_with(b"\n"))
+    {
+        return None;
+    }
+    let mut seen = std::collections::HashMap::new();
+    let mut merged = Vec::new();
+    for bytes in [ours, &theirs[base.len()..]] {
+        for line in bytes.split_inclusive(|b| *b == b'\n') {
+            if !line.ends_with(b"\n") {
+                return None;
+            }
+            let id = valid_segment_row(file, line)?;
+            if let Some(existing) = seen.insert(id, line) {
+                if existing != line {
+                    return None;
+                }
+            } else {
+                merged.extend_from_slice(line);
+            }
+        }
+    }
+    Some(merged)
+}
+
+pub(crate) fn seal_matches(file: &str, segment: &[u8], seal: &[u8]) -> Option<bool> {
+    let marker: Value = serde_json::from_slice(seal).ok()?;
+    if marker["schema"] != "stateroot.observations.seal.v1" || marker["segment"] != file {
+        return None;
+    }
+    let frontier = frontier_from_segment(file, std::str::from_utf8(segment).ok()?);
+    Some(
+        marker["bytes"] == segment.len()
+            && marker["records"] == frontier.records
+            && marker["last_capture_id"] == serde_json::json!(frontier.last_capture_id)
+            && marker["last_ts"] == serde_json::json!(frontier.last_ts),
+    )
+}
+
 /// Rebuild a known frontier from the segment the merge actually retained.
 /// Prefer an exact matching record so the bookkeeping timestamp is preserved.
 pub(crate) fn merge_frontier(

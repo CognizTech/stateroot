@@ -681,7 +681,13 @@ pub fn merge(
                 println!("agent reconciliation required:");
                 for conflict in &attempt.conflicts {
                     let kind = conflict.kind.as_deref().unwrap_or("other");
-                    println!("  {} ({}, {})", conflict.path, conflict.fork, kind);
+                    println!(
+                        "  {} ({}, {}, accumulated ours: {})",
+                        conflict.path,
+                        conflict.fork,
+                        kind,
+                        conflict.ours.as_deref().unwrap_or("deleted")
+                    );
                 }
                 if let Some(worktree) = &attempt.worktree {
                     println!("reconciliation worktree: {worktree}");

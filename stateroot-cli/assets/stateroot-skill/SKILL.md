@@ -217,6 +217,12 @@ the blocker and recover the existing conversation before creating another.
 An issued peer message or a running process alone is insufficient evidence
 that the worker is progressing.
 
+Kimi prompt mode already runs unattended. Use the registered launcher, which
+selects legacy print mode when advertised. Claude workers use the provider
+from their selected Claude profile. Set `STATEROOT_CLAUDE_SETTINGS`
+to an absolute native settings file for a deliberate per-launch override. Inspect the worker status
+and snapshot separately when a session-end hook is cancelled.
+
 Before a headless DSH launch, verify its provider credential and make the
 configured `DEEPSEEK_API_KEY` available to the worker if needed. See
 [DeepSeek Harness](#deepseek-harness-dsh).
@@ -325,7 +331,12 @@ another project or contact its lead already settles the routing question.
 Use `stateroot projects --json` to find the registered destination and
 `stateroot --project <dir> peer list` to identify the session that owns
 the work. Registrations can outlive their sessions. Resolve the lead from
-known ownership and the exact session address.
+known ownership and the exact session address. Exclude your own native
+conversation even if it has a different address in that project. Check the
+harness and session together. When the caller is known, `peer list --json`
+marks your registrations with `is_self`. A matching registration establishes
+identity only. Use the last confirmed lead address or the project's assignment
+to identify who actually owns the task.
 
 - To forward an approved request, stay in your own checkout and run
   `stateroot peer notify <lead-address> '<request and intended context>' --as <self> --to-project <dir>`.
@@ -350,7 +361,8 @@ When fork lineages are ready to fold into the trunk and the user appoints you to
 7. For a reviewed reconciliation, `stateroot merge --stage <attempt>` folds the candidate without publishing and seals its tree for gates and exact `--continue`. Resolve reported publication blockers and stage again before running gates. Once all source conflicts are resolved and the candidate is fully folded, `--keep-main <path>` can retain an eligible reviewed live record, including one whose incoming copy blocks publication.
 8. Run `plan verify` inside the candidate to observe its source, then restage verification metadata and publish from the owning project. Candidate lineage mutations refuse; verification never creates a private repository or moves the frozen trunk/fork tips. Metadata-only changes preserve source identity. If a legacy candidate already has a private `.git`, preserve its evidence and prepare a new attempt from the owner before rerunning verification.
 9. Parent declarations, fork binding versions, and worker evidence remain in their owning history. Merge derives known capture frontiers from the accepted segments and keeps the receiver’s live delegation records, including absence. Delegation locks stay local. Immutable acknowledgements keep their exact captured frontier and competing evidence stays visible for reconciliation.
-10. A running delegation can keep appending to its existing receiver log during merge. Publication checks the original bytes and permissions. If other workspace changes block the merge, inspect the reported paths and prepare from the updated state.
+10. During staging, `--resolve-ours <path>` selects the reported accumulated side, including earlier forks and edits. Review the path, fork, and `ours` blob or deletion for each selection. Resolve competing source, authored memory and conflicting plan declarations explicitly.
+11. Worker lifecycle updates and validated journal appends can continue during a merge. A linear metadata-only trunk advance becomes the new first parent while the original base stays in evidence. Source drift or a moved fork requires fresh reconciliation. Inspect the sealed attempt before retrying.
 
 ### 2b) Work-state lineage -> automatic snap
 
@@ -466,7 +478,7 @@ submission for the exact conversation. If no digest appears, run
 
 DSH has no hook config file. `stateroot install` writes `$DSH_HOME/AGENTS.md`, a generated `$DSH_HOME/stateroot/hooks.mjs`, and a marked `stateroot-hooks` + `stateroot-mcp` block in `$DSH_HOME/cordis.patch.yml` (the home layer applies to every profile). The plugin injects the resume digest through `agent/pre-step`, checkpoints at turn stop, re-anchors after compaction, and registers `stateroot mcp-stdio` through `@deepseek-ai/dsh-mcp-client`. Consume the digest normally; `resume --harness dsh` is the fallback.
 
-Failed identity delivery remains retryable; prompt-hook fallback output is consumed, and compaction recovery is awaited before the next model step, including within the same turn. Tool observations retain full payloads and native call IDs, queue under load, and finish before stop/finalization. Hook failures are reported in DSH's log.
+DSH accepts the flushed digest while startup maintenance continues. A slow initial read stays in flight across steps. The bridge retries a failure once on the next step, then backs off for 30 seconds. Failed identity delivery remains retryable; prompt-hook fallback output is consumed, and compaction recovery is awaited before the next model step, including within the same turn. Tool observations retain full payloads and native call IDs, queue under load, and finish before stop/finalization. Hook failures are reported in DSH's log.
 
 `mcp sync` projects pooled global tools into separate marked Cordis entries while preserving operator entries and the lifecycle bridge. DSH natively supports stdio and Streamable HTTP; unsupported transports/names are reported rather than rewritten into another protocol. Native `todo/write` snapshots federate as session lists, including explicit clearing; only an existing verified session binding associates them with a plan.
 

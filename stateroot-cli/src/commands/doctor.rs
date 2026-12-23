@@ -121,38 +121,47 @@ pub async fn run(
                 repair: Some("stateroot snap".into()),
             });
         }
-        // Common generated directories that are large and NOT excluded are
-        // the usual cause of a blown automatic-snapshot budget. Entries AND
-        // bytes are summed with a hard cap so doctor stays fast on huge
-        // trees; one level of nesting is checked because monorepo layouts
-        // hide these dirs below the root (server/.venv, app/node_modules).
+        // A bounded discovery walk catches nested generated directories
+        // such as frontend/documentation/node_modules without descending
+        // into dependencies or scanning the workspace once per candidate.
         let rules = stateroot_core::sync_engine::ignore::IgnoreRules::load(&ctx.cwd);
-        let mut candidates: Vec<String> = Vec::new();
-        for name in [
-            "node_modules",
-            ".venv",
-            "dist",
-            "target",
-            "build",
-            "__pycache__",
-        ] {
-            candidates.push(name.to_string());
-            if let Ok(top) = std::fs::read_dir(&ctx.cwd) {
-                for entry in top.flatten() {
-                    let entry_name = entry.file_name().to_string_lossy().into_owned();
-                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
-                        && !entry_name.starts_with('.')
-                    {
-                        candidates.push(format!("{entry_name}/{name}"));
-                    }
+        let mut candidates = Vec::new();
+        let mut dirs = std::collections::VecDeque::from([(ctx.cwd.clone(), 0)]);
+        let mut remaining = 4096;
+        while let Some((dir, depth)) = dirs.pop_front() {
+            if remaining == 0 {
+                break;
+            }
+            let Ok(children) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in children.flatten().take(remaining) {
+                remaining -= 1;
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(rel) = path.strip_prefix(&ctx.cwd) else {
+                    continue;
+                };
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if rules.is_ignored(&rel, true) {
+                    continue;
+                }
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if matches!(
+                    name.as_ref(),
+                    "node_modules" | ".venv" | "dist" | "target" | "build" | "__pycache__"
+                ) {
+                    candidates.push(rel);
+                } else if depth < 2 && !name.starts_with('.') {
+                    dirs.push_back((path, depth + 1));
                 }
             }
         }
         for name in candidates {
             let dir = ctx.cwd.join(&name);
-            if !dir.is_dir() || rules.is_ignored(&name, true) {
-                continue;
-            }
             let mut entries = 0u64;
             let mut bytes = 0u64;
             let mut stack = vec![dir];

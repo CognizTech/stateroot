@@ -575,12 +575,42 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
         }
         PeerAction::List => {
             let peers = mail.peers()?;
-            let rows = peers
-                .iter()
-                .map(|p| format!("{}  {}  session {}", p.address, location(p), p.session))
-                .collect::<Vec<_>>();
+            let caller = if args.address.is_some() {
+                let peer = own()?;
+                Some((peer.harness, peer.session))
+            } else {
+                std::env::var("CODEX_THREAD_ID")
+                    .ok()
+                    .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+                    .map(|id| {
+                        (
+                            super::desktop::resolve_harness(Some("codex"))
+                                .unwrap()
+                                .to_owned(),
+                            id,
+                        )
+                    })
+            };
+            let mut data = json!(peers);
+            let mut rows = Vec::new();
+            for (i, peer) in peers.iter().enumerate() {
+                let mut row = format!(
+                    "{}  {}  session {}",
+                    peer.address,
+                    location(peer),
+                    peer.session
+                );
+                if let Some((harness, session)) = &caller {
+                    let own_session = peer.harness == *harness && peer.session == *session;
+                    data[i]["is_self"] = json!(own_session);
+                    if own_session {
+                        row.push_str("  (your current session)");
+                    }
+                }
+                rows.push(row);
+            }
             print(
-                json!(peers),
+                data,
                 if rows.is_empty() {
                     "No sessions registered in this project yet.".into()
                 } else {

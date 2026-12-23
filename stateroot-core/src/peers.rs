@@ -809,11 +809,13 @@ impl Mailbox {
         mode: DeliveryMode,
         one_way: bool,
     ) -> io::Result<Message> {
-        if self.registration(to)?.is_none() {
-            return Err(io::Error::other("unknown recipient in this project"));
-        }
+        let sender = self.own(&from.address, Some(&from.harness))?;
+        let recipient = self
+            .registration(to)?
+            .ok_or_else(|| io::Error::other("unknown recipient in this project"))?;
+        Self::require_distinct_session(&sender, &recipient)?;
         self.send(
-            self.own(&from.address, Some(&from.harness))?,
+            sender,
             to,
             &format!("{}@{to}", request_id.simple()),
             Kind::Question,
@@ -822,6 +824,18 @@ impl Mailbox {
             one_way,
             None,
         )
+    }
+
+    fn require_distinct_session(sender: &Peer, recipient: &Peer) -> io::Result<()> {
+        // Addresses are scoped to project and fork. Check native identity
+        // before replacing the sender with the destination's relay address.
+        if sender.harness == recipient.harness && sender.session == recipient.session {
+            return Err(io::Error::other(format!(
+                "Peer {} is your own {} session {}. Select a different recipient from the destination project's peer list. No message sent.",
+                recipient.address, sender.harness, sender.session
+            )));
+        }
+        Ok(())
     }
 
     /// Copy only the supplied notice and sender identity into the destination.
@@ -846,11 +860,10 @@ impl Mailbox {
                 "cross-project notices require an exact peer address from the destination project",
             ));
         }
-        if self.registration(to)?.is_none() {
-            return Err(io::Error::other(
-                "unknown peer address in the destination project",
-            ));
-        }
+        let recipient = self
+            .registration(to)?
+            .ok_or_else(|| io::Error::other("unknown peer address in the destination project"))?;
+        Self::require_distinct_session(&sender, &recipient)?;
         // Keep a valid local one-way envelope so older hook readers can still
         // present it. The origin carries the verified remote session identity.
         let session = format!("project-notice-{}", sender.address);

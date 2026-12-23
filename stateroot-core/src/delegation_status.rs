@@ -212,6 +212,90 @@ pub fn interpret(record: &Value) -> DelegationStatus {
     })
 }
 
+/// A detached worker may append events or settle an attempt while a merge
+/// runs. The request identity and all overlapping event history must agree.
+pub(crate) fn valid_advance(name: &str, old: &[u8], new: &[u8]) -> bool {
+    fn parse(name: &str, bytes: &[u8]) -> Option<Value> {
+        let v: Value = serde_json::from_slice(bytes).ok()?;
+        let events = v["events"].as_array()?;
+        let dropped = v["dropped_events"].as_u64().unwrap_or(0);
+        (v["schema_version"] == SCHEMA_V2
+            && v["id"] == name
+            && v["attempt"].as_u64()? > 0
+            && v["fingerprint"].is_object()
+            && !events.is_empty()
+            && events.iter().enumerate().all(|(i, e)| {
+                e["seq"].as_u64() == dropped.checked_add(i as u64 + 1) && e["event"].is_string()
+            }))
+        .then_some(v)
+    }
+    let Some(next) = parse(name, new) else {
+        return false;
+    };
+    if old.is_empty() {
+        return true;
+    }
+    let Some(prev) = parse(name, old) else {
+        return false;
+    };
+    for key in [
+        "attempt",
+        "fingerprint",
+        "task",
+        "harness",
+        "fork_binding",
+        "fork_id",
+        "plan_id",
+        "command",
+        "ts",
+        "log",
+        "process_namespace",
+        "history",
+    ] {
+        if prev[key] != next[key] {
+            return false;
+        }
+    }
+    if !prev["pid"].is_null() && prev["pid"] != next["pid"] {
+        return false;
+    }
+    if !prev["outcome"].is_null()
+        && prev["outcome"] != "cancelling"
+        && prev["outcome"] != next["outcome"]
+    {
+        return false;
+    }
+    let first = prev["dropped_events"].as_u64().unwrap_or(0);
+    let last = next["dropped_events"].as_u64().unwrap_or(0);
+    let before = prev["events"].as_array().unwrap();
+    let after = next["events"].as_array().unwrap();
+    let Some(start) = last
+        .checked_sub(first)
+        .and_then(|n| usize::try_from(n).ok())
+    else {
+        return false;
+    };
+    if start >= before.len() || !after.starts_with(&before[start..]) {
+        return false;
+    }
+    if after.len() > before.len() - start {
+        return true;
+    }
+    // These two writes do not append an event. Everything else in this
+    // generation, including the outcome root, must still match exactly.
+    if prev == next {
+        return false;
+    }
+    let mut expected = prev;
+    if next["build_storage"].is_object() {
+        expected["build_storage"] = next["build_storage"].clone();
+    }
+    if expected["outcome"] == "cancelling" && next["cancel_confirmed"] == false {
+        expected["cancel_confirmed"] = Value::Bool(false);
+    }
+    expected == next
+}
+
 /// One delegation-store entry, exactly as found. Reads never rewrite,
 /// reclassify or delete anything.
 #[derive(Debug)]

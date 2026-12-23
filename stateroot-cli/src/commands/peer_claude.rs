@@ -434,6 +434,11 @@ pub(super) async fn hook(payload: &Value, cwd_waiter: bool) -> Result<u8> {
             return Ok(code);
         }
     }
+    // Print mode exits with its answer. Waiting here for the next turn
+    // keeps the child alive after the answer and blocks its delegation.
+    if std::env::var("STATEROOT_CLAUDE_ONESHOT").as_deref() == Ok("1") {
+        return Ok(0);
+    }
     // DrvFs can accept a native file watch without reporting an external
     // write. A single Claude-owned background hook covers that case and
     // sessions which were already running before SessionStart was installed.

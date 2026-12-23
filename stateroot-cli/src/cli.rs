@@ -1439,8 +1439,8 @@ pub struct MergeArgs {
     /// coordinating agent uses `--continue` only after a clean preparation.
     #[arg(long, conflicts_with_all = ["continue_attempt", "stage", "status", "abort", "cleanup", "resolve_ours"])]
     pub prepare: bool,
-    /// Publish a previously prepared attempt if every frozen ref is
-    /// unchanged. Conflicted attempts publish the reconciled worktree.
+    /// Publish a reconciled attempt after validating source and fork tips.
+    /// Metadata-only trunk snapshots retain their lineage.
     #[arg(long = "continue", value_name = "ATTEMPT", conflicts_with_all = ["prepare", "stage", "status", "abort", "cleanup", "resolve_ours"])]
     pub continue_attempt: Option<String>,
     /// Fold into the local candidate without publishing. Resolve only
@@ -1458,8 +1458,8 @@ pub struct MergeArgs {
     /// merge transition. Repeatable; meaningful only with `--continue`.
     #[arg(long, value_name = "TEXT", requires = "continue_attempt")]
     pub evidence: Vec<String>,
-    /// Keep the already-reconciled trunk version of one reported source
-    /// conflict. Repeat only after inspecting each conflict.
+    /// Keep the accumulated side at this fold, including earlier reconciliations
+    /// or deletion. Inspect the reported ours blob before selecting each path.
     #[arg(long = "resolve-ours", value_name = "PATH")]
     pub resolve_ours: Vec<String>,
     /// Retain one reviewed live operational record that the fully staged

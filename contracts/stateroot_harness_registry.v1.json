@@ -513,8 +513,7 @@
         "print_mode": false,
         "handoff_only": false,
         "argv": [
-          "--auto",
-        "--prompt",
+          "--prompt",
           "{prompt}"
         ]
       },

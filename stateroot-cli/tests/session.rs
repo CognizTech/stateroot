@@ -275,10 +275,43 @@ fn peer_notify_crosses_only_the_explicit_project_to_an_exact_session() {
     init_project(config.path(), user.path(), &target);
     let source_mail = Mailbox::open(&source).unwrap();
     let target_mail = Mailbox::open(&target).unwrap();
-    let sender = source_mail.join("codex", "requester").unwrap();
+    let native = uuid::Uuid::new_v4().to_string();
+    let sender = source_mail.join("codex", &native).unwrap();
     let lead = target_mail.join("cursor", "project-lead").unwrap();
     let other = target_mail.join("cursor", "other-session").unwrap();
     let cli = |cwd: &Path| stateroot(config.path(), user.path(), cwd);
+    let alias = target_mail.join("codex", &native).unwrap();
+    assert_ne!(alias.address, sender.address);
+    let listed = cli(&target)
+        .env("CODEX_THREAD_ID", &native)
+        .env_remove("CODEX_INTERNAL_ORIGINATOR_OVERRIDE")
+        .args(["peer", "list", "--json"])
+        .assert()
+        .success();
+    let peers: Vec<Value> = serde_json::from_slice(&listed.get_output().stdout).unwrap();
+    assert_eq!(
+        peers
+            .iter()
+            .filter(|p| p["is_self"] == true)
+            .map(|p| p["address"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [alias.address.as_str()]
+    );
+    cli(&source)
+        .args([
+            "peer",
+            "notify",
+            &alias.address,
+            "misdirected",
+            "--as",
+            &sender.address,
+            "--to-project",
+        ])
+        .arg(&target)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("your own codex session"));
+    assert!(target_mail.inbox(&alias, 10).unwrap().is_empty());
     let send = [
         "peer",
         "notify",
@@ -1746,6 +1779,11 @@ fn claude_rewake_requires_exact_native_transcript_evidence() {
         command
     };
     let output = hook("SessionStart", None).assert().success();
+    hook("Stop", None)
+        .env("STATEROOT_CLAUDE_ONESHOT", "1")
+        .timeout(std::time::Duration::from_secs(8))
+        .assert()
+        .success();
     let response: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
     let signal = Path::new(
         response

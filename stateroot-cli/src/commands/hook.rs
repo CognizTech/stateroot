@@ -1784,6 +1784,19 @@ pub(super) async fn resume_output(
         }
     }
     drop(output_guard);
+    if quirk.id == "dsh" && canonical == "session_start" {
+        // Only the managed DSH bridge requests a framed response. Legacy
+        // plugins and ordinary invocations retain their original stdout.
+        if let Some(frame) = std::env::var("STATEROOT_DSH_FRAME")
+            .ok()
+            .and_then(|raw| uuid::Uuid::parse_str(&raw).ok())
+        {
+            use std::io::Write;
+            let mut output = std::io::stdout().lock();
+            write!(output, "{frame}")?;
+            output.flush()?;
+        }
+    }
     // Maintenance is eligible at the session boundary whether or not this
     // event printed — a silent dedupe repeat must not skip the intended
     // automatic syncs or boundary recovery. It still runs AFTER any output:

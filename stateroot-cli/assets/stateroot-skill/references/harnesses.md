@@ -67,6 +67,13 @@ Automatic harnesses inject persona + USER.md + work context onto the first usabl
 
 ## Claude Code
 
+StateRoot-launched print workers exit after their answer and boundary processing.
+Interactive conversations retain their idle listener. When the selected profile
+configures a provider, its settings take precedence over a conflicting inherited
+endpoint. Use `CLAUDE_CONFIG_DIR` for a different profile. To override settings
+for one launch, set `STATEROOT_CLAUDE_SETTINGS` to the absolute path of a
+Claude settings file with the intended provider and credentials.
+
 - Skill: `.claude/skills/stateroot/SKILL.md` (copy of this skill).
 - Slash command: `.claude/commands/stateroot.md` — the `/stateroot` stub from `assets/claude-command.md`.
 - Effect: running `/stateroot` (or starting a session that loads the skill) triggers `stateroot resume` and binds the hard rules for the session.

@@ -133,6 +133,7 @@ pub(in crate::commands) fn native(id: &str) -> Result<Command> {
     let argv =
         build_launch_argv_from_spec(&spec, None, &[], false).context("no interactive launcher")?;
     let mut command = Command::new(crate::commands::harness_cli::program(argv[0].as_ref()));
+    crate::commands::harness_cli::configure_native(&mut command, id, false)?;
     command.args(&argv[1..]).args(access_args).args(prompt_flag);
     Ok(command)
 }

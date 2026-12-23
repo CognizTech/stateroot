@@ -418,6 +418,51 @@ fn parse_index_entries(text: &str) -> std::collections::HashMap<String, (String,
     out
 }
 
+/// Reconcile only native index entries. A competing edit to the same
+/// page or an authored change to the index body remains a conflict.
+pub(crate) fn merge_index(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    fn rows(text: &str) -> Option<std::collections::BTreeMap<String, String>> {
+        let mut entries = std::collections::BTreeMap::new();
+        let body = text.strip_prefix(DEFAULT_INDEX)?;
+        for line in body.lines().filter(|l| !l.is_empty()) {
+            let (path, (summary, kind)) = parse_index_entries(line).into_iter().next()?;
+            if !path.starts_with("wiki/pages/")
+                || render_index_entry(&path, &summary, &kind) != line
+                || entries.insert(path, line.to_owned()).is_some()
+            {
+                return None;
+            }
+        }
+        Some(entries)
+    }
+    let base = rows(base)?;
+    let mut merged = rows(ours)?;
+    let incoming = rows(theirs)?;
+    if base
+        .keys()
+        .any(|p| !merged.contains_key(p) || !incoming.contains_key(p))
+    {
+        return None;
+    }
+    for (path, line) in incoming {
+        let previous = base.get(&path);
+        let current = merged.get(&path);
+        if Some(&line) == previous || Some(&line) == current {
+            continue;
+        }
+        if current != previous {
+            return None;
+        }
+        merged.insert(path, line);
+    }
+    let mut result = DEFAULT_INDEX.to_owned();
+    result.push_str(&merged.into_values().collect::<Vec<_>>().join("\n\n"));
+    if !result.ends_with('\n') {
+        result.push('\n');
+    }
+    Some(result)
+}
+
 /// True when the bundle-root index carries the `okf_version` frontmatter key.
 fn index_declares_okf(raw: &str) -> bool {
     let (fm, _) = split_frontmatter(raw);

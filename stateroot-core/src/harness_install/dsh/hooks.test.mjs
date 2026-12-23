@@ -26,7 +26,10 @@ process.stdin.on('end', () => {
     fs.appendFileSync('calls.jsonl', JSON.stringify({ event, payload }) + '\\n')
     if (event === 'session_start') {
       if (mode.failStart === 'always' || (mode.failStart === 'once' && !calls.some(c => c.event === event))) process.exitCode = 1
-      else process.stdout.write('SESSION-DIGEST')
+      else {
+        process.stdout.write('SESSION-DIGEST' + (mode.frame ? process.env.STATEROOT_DSH_FRAME : ''))
+        if (mode.frame) setTimeout(() => fs.writeFileSync('finished', 'done'), 800)
+      }
     }
     if (event === 'user_prompt_submit' && mode.fallback) process.stdout.write('FALLBACK-DIGEST')
     if (event === 'post_compaction') process.stdout.write('COMPACTION-DIGEST')
@@ -70,6 +73,21 @@ test('failed initial delivery retries, and prompt fallback is actually injected'
   assert.equal(digests(await fallback.pre())[0].content[0].text, 'FALLBACK-DIGEST')
   const prompt = (await fallback.calls()).find(call => call.event === 'user_prompt_submit')
   assert.equal(prompt.payload.prompt, 'Keep working')
+
+  const unavailable = await fixture(t, { failStart: 'always' })
+  for (let step = 1; step <= 6; step++) await unavailable.pre(step)
+  assert.equal((await unavailable.calls()).filter(call => call.event === 'session_start').length, 2)
+})
+
+test('a flushed DSH context arrives once while post-output maintenance is running', async t => {
+  const f = await fixture(t, { frame: true })
+  const decisions = await Promise.all([f.pre(2), f.pre(3)])
+  assert.deepEqual(decisions.flatMap(digests).map(m => m.content[0].text), ['SESSION-DIGEST'])
+  const finished = join(f.session.header.cwd, 'finished')
+  await assert.rejects(readFile(finished), { code: 'ENOENT' })
+  for (let i = 0; i < 60 && !(await readFile(finished).catch(() => null)); i++) await delay(50)
+  assert.equal(await readFile(finished, 'utf8'), 'done')
+  assert.equal((await f.calls()).filter(c => c.event === 'session_start').length, 1)
 })
 
 test('compaction reanchors on the next step of the same turn, even while the hook is pending', async t => {

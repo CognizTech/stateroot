@@ -543,6 +543,7 @@ struct ScanBudget {
     entries: u64,
     bytes: u64,
     top_level: BTreeSet<String>,
+    generated: BTreeSet<String>,
 }
 
 impl ScanBudget {
@@ -553,6 +554,7 @@ impl ScanBudget {
             entries: 0,
             bytes: 0,
             top_level: BTreeSet::new(),
+            generated: BTreeSet::new(),
         }
     }
 
@@ -591,8 +593,19 @@ impl ScanBudget {
             .cloned()
             .collect::<Vec<_>>()
             .join(", ");
+        let generated = self
+            .generated
+            .iter()
+            .take(4)
+            .map(|s| format!("`/{s}/`"))
+            .collect::<Vec<_>>();
+        let hint = if generated.is_empty() {
+            String::new()
+        } else {
+            format!("; review generated paths {}", generated.join(", "))
+        };
         Err(RootsError::SnapshotBudget(format!(
-            "{reason}; review root .gitignore or .staterootignore (top-level paths seen: {top_level})"
+            "{reason}; review root .gitignore or .staterootignore (top-level paths seen: {top_level}){hint}"
         )))
     }
 }
@@ -770,6 +783,7 @@ fn build_tree_with_budget(
     fn walk(
         repo: &Repository,
         odb: &git2::Odb<'_>,
+        known_blobs: &mut std::collections::HashSet<(git2::Oid, u64)>,
         root: &Path,
         dir: &Path,
         rules: &IgnoreRules,
@@ -816,9 +830,19 @@ fn build_tree_with_budget(
                 continue;
             }
             if meta.is_dir() {
+                if let Some(budget) = budget.as_deref_mut() {
+                    if matches!(
+                        name.as_str(),
+                        "node_modules" | ".venv" | "target" | "__pycache__"
+                    ) && budget.generated.len() < 4
+                    {
+                        budget.generated.insert(rel.clone());
+                    }
+                }
                 if let Some(sub) = walk(
                     repo,
                     odb,
+                    known_blobs,
                     root,
                     &path,
                     rules,
@@ -835,9 +859,6 @@ fn build_tree_with_budget(
                 }
             } else if meta.is_file() {
                 let len = meta.len();
-                if let Some(budget) = budget.as_deref_mut() {
-                    budget.observe_bytes(len)?;
-                }
                 let mtime = meta
                     .modified()
                     .ok()
@@ -853,9 +874,10 @@ fn build_tree_with_budget(
                     })
                     .and_then(|(_, _, oid)| git2::Oid::from_str(oid).ok())
                     .filter(|oid| {
-                        odb.read_header(*oid).is_ok_and(|(size, kind)| {
-                            kind == git2::ObjectType::Blob && size as u64 == len
-                        })
+                        known_blobs.contains(&(*oid, len))
+                            || odb.read_header(*oid).is_ok_and(|(size, kind)| {
+                                kind == git2::ObjectType::Blob && size as u64 == len
+                            })
                     });
                 let blob = match reused {
                     Some(oid) => {
@@ -867,14 +889,31 @@ fn build_tree_with_budget(
                     }
                     None => {
                         *misses += 1;
-                        let bytes = read_validated(&path, len, mtime)?;
-                        let oid = repo.blob(&bytes)?;
-                        next_index
-                            .entries
-                            .insert(rel.clone(), (mtime, len, oid.to_string()));
+                        // Charge the byte budget for reads, not stat-index hits.
+                        if let Some(budget) = budget.as_deref_mut() {
+                            budget.observe_bytes(len)?;
+                        }
+                        let (bytes, cacheable) = read_validated(&path, len, mtime, &rel)?;
+                        let oid = if bytes.len() <= 65536 {
+                            let id = git2::Oid::hash_object(git2::ObjectType::Blob, &bytes)?;
+                            if !known_blobs.contains(&(id, bytes.len() as u64)) {
+                                repo.blob(&bytes)?;
+                            }
+                            id
+                        } else {
+                            repo.blob(&bytes)?
+                        };
+                        if cacheable {
+                            next_index
+                                .entries
+                                .insert(rel.clone(), (mtime, len, oid.to_string()));
+                        }
                         oid
                     }
                 };
+                if next_index.entries.contains_key(&rel) {
+                    known_blobs.insert((blob, len));
+                }
                 builder.insert(&name, blob, 0o100644)?;
                 any = true;
                 if !rel.starts_with(".stateroot/") && rel != ".stateroot" {
@@ -893,6 +932,7 @@ fn build_tree_with_budget(
     let walked = walk(
         repo,
         &odb,
+        &mut std::collections::HashSet::new(),
         dir,
         dir,
         &rules,
@@ -943,9 +983,21 @@ fn read_validated(
     path: &Path,
     expected_len: u64,
     expected_mtime: (u64, u32),
-) -> std::io::Result<Vec<u8>> {
+    relative: &str,
+) -> std::io::Result<(Vec<u8>, bool)> {
     for attempt in 0..4 {
-        let bytes = crate::fs_lock::read_with_retry(path)?;
+        let journal = relative.starts_with(SPOOL_SEGMENTS_PREFIX) && relative.ends_with(".jsonl");
+        let log = receiver_delegation_log_path(relative);
+        let bytes = if journal || log {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?
+                .take(expected_len)
+                .read_to_end(&mut bytes)?;
+            bytes
+        } else {
+            crate::fs_lock::read_with_retry(path)?
+        };
         let after = std::fs::metadata(path)?;
         let after_len = after.len();
         let after_mtime = after
@@ -958,7 +1010,46 @@ fn read_validated(
             && after_mtime == expected_mtime
             && bytes.len() as u64 == expected_len
         {
-            return Ok(bytes);
+            return Ok((bytes, true));
+        }
+        if log && after_len > expected_len && bytes.len() as u64 == expected_len {
+            use std::io::Read;
+            let mut check = Vec::new();
+            std::fs::File::open(path)?
+                .take(expected_len)
+                .read_to_end(&mut check)?;
+            if bytes == check {
+                return Ok((bytes, false));
+            }
+            break;
+        }
+        if journal && after_len > expected_len {
+            // Capture owns this lock through append, fsync and frontier
+            // replacement. Read one complete generation on contention. Never
+            // cache its bytes against the earlier stat or edit the live file.
+            let _guard = crate::safe_io::ResourceLock::acquire(path.with_extension("lock"))
+                .map_err(std::io::Error::other)?;
+            let generation = crate::fs_lock::read_with_retry(path)?;
+            if generation.len() as u64 >= after_len
+                && generation.starts_with(&bytes)
+                && generation.ends_with(b"\n")
+            {
+                return Ok((generation, false));
+            }
+            break;
+        }
+        if relative.starts_with(".stateroot/delegations/") && relative.ends_with(".json")
+            || relative == SPOOL_CURRENT_PATH
+            || (relative.starts_with(SPOOL_SEGMENTS_PREFIX) && relative.ends_with(".json"))
+        {
+            // These writers replace a complete file atomically. Only accept
+            // a stable re-read, never cache it with the previous metadata.
+            let generation = crate::fs_lock::read_with_retry(path)?;
+            if generation.len() as u64 == after_len
+                && std::fs::metadata(path)?.modified()? == after.modified()?
+            {
+                return Ok((generation, false));
+            }
         }
         if attempt < 3 {
             std::thread::sleep(std::time::Duration::from_millis(25));
@@ -3256,7 +3347,7 @@ pub struct MergeAttempt {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolved_conflicts: Vec<MergeAttemptConflict>,
     /// Explicit live operational records retained by staging. Source-file
-    /// conflicts still use resolved_conflicts and the frozen trunk version.
+    /// conflicts retain the accumulated input recorded at each fold.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retained_main_paths: Vec<RetainedMainPath>,
 }
@@ -3382,6 +3473,12 @@ pub struct MergeAttemptConflict {
     pub ancestor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ours: Option<String>,
+    /// Stage 2 of this particular fold, including prior reconciliations.
+    /// Older v1 attempts stored normalized regular blobs only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ours_mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub selected_ours: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theirs: Option<String>,
 }
@@ -3742,6 +3839,8 @@ fn collect_attempt_conflicts(
             path,
             kind: Some(kind.into()),
             ancestor: conflict.ancestor.map(|entry| entry.id.to_string()),
+            ours_mode: conflict.our.as_ref().map(|entry| entry.mode),
+            selected_ours: false,
             ours: conflict.our.map(|entry| entry.id.to_string()),
             theirs: conflict.their.map(|entry| entry.id.to_string()),
         });
@@ -3998,11 +4097,31 @@ pub fn continue_merge_attempt(
     }
 }
 
+// Only linear, metadata-only advances can carry a frozen source fold forward.
+// An intervening merge, a source change (even if later reverted), or a
+// rewritten ref requires a new preparation. Publication repeats this under CAS.
+fn metadata_successor(
+    repo: &Repository,
+    frozen: git2::Oid,
+    mut head: git2::Oid,
+) -> Result<bool, RootsError> {
+    while head != frozen {
+        let commit = repo.find_commit(head)?;
+        if commit.parent_count() != 1
+            || project_files_changed(repo, commit.parent_id(0)?, commit.tree_id())?
+        {
+            return Ok(false);
+        }
+        head = commit.parent_id(0)?;
+    }
+    Ok(true)
+}
+
 fn verify_attempt_inputs(repo: &Repository, attempt: &MergeAttempt) -> Result<(), RootsError> {
     let actual_trunk = repo
         .refname_to_id(LATEST_REF)
         .map_err(|_| RootsError::NotFound("no roots yet — nothing to merge into".into()))?;
-    if actual_trunk.to_string() != attempt.trunk_tip {
+    if !metadata_successor(repo, attempt.trunk_tip.parse()?, actual_trunk)? {
         return Err(RootsError::Merge(format!(
             "merge attempt {} is stale: trunk moved from {} to {}; prepare again",
             attempt.id, attempt.trunk_tip, actual_trunk
@@ -4156,83 +4275,99 @@ pub fn stage_merge_attempt_retaining_main(
     let mut index = git2::Index::new()?;
     index.read_tree(&repo.find_tree(before)?)?;
     let trunk_tree = repo.find_commit(trunk)?.tree()?;
-    let live = build_tree(&repo, project)?.tree;
-    let live_tree = repo.find_tree(live)?;
-    let candidate_tree = repo.find_tree(before)?;
-    let changed = repo.diff_tree_to_tree(Some(&trunk_tree), Some(&candidate_tree), None)?;
-    let changed_paths: BTreeSet<_> = changed
-        .deltas()
-        .filter_map(|delta| {
-            delta
-                .new_file()
-                .path()
-                .or_else(|| delta.old_file().path())
-                .map(Path::to_path_buf)
-        })
-        .collect();
-    for path in keep_main_paths {
-        if !retained_main_path_allowed(path)
-            || (!changed_paths.contains(Path::new(path))
-                && !attempt
-                    .retained_main_paths
-                    .iter()
-                    .any(|selection| selection.path == *path))
-        {
-            return Err(RootsError::Merge(format!(
+    if !keep_main_paths.is_empty() || !attempt.retained_main_paths.is_empty() {
+        let live_tree = repo.find_tree(build_tree(&repo, project)?.tree)?;
+        let candidate_tree = repo.find_tree(before)?;
+        let changed = repo.diff_tree_to_tree(Some(&trunk_tree), Some(&candidate_tree), None)?;
+        let changed_paths: BTreeSet<_> = changed
+            .deltas()
+            .filter_map(|delta| {
+                delta
+                    .new_file()
+                    .path()
+                    .or_else(|| delta.old_file().path())
+                    .map(Path::to_path_buf)
+            })
+            .collect();
+        for path in keep_main_paths {
+            if !retained_main_path_allowed(path)
+                || (!changed_paths.contains(Path::new(path))
+                    && !attempt
+                        .retained_main_paths
+                        .iter()
+                        .any(|selection| selection.path == *path))
+            {
+                return Err(RootsError::Merge(format!(
                 "unreported or invalid operational keep-main selection `{path}` — nothing staged"
             )));
-        }
-        let (blob, mode) = match live_tree.get_path(Path::new(path)) {
-            Ok(entry) if entry.kind() == Some(git2::ObjectType::Blob) => {
-                (Some(entry.id().to_string()), Some(entry.filemode()))
             }
-            Err(error) if error.code() == git2::ErrorCode::NotFound => (None, None),
-            Err(error) => return Err(error.into()),
-            _ => {
+            let (blob, mode) = match live_tree.get_path(Path::new(path)) {
+                Ok(entry) if entry.kind() == Some(git2::ObjectType::Blob) => {
+                    (Some(entry.id().to_string()), Some(entry.filemode()))
+                }
+                Err(error) if error.code() == git2::ErrorCode::NotFound => (None, None),
+                Err(error) => return Err(error.into()),
+                _ => {
+                    return Err(RootsError::Merge(format!(
+                        "keep-main path `{path}` is not a file; nothing staged"
+                    )))
+                }
+            };
+            attempt
+                .retained_main_paths
+                .retain(|selection| selection.path != *path);
+            attempt.retained_main_paths.push(RetainedMainPath {
+                path: path.clone(),
+                blob,
+                mode,
+            });
+        }
+        verify_retained_main_paths(&live_tree, &attempt.retained_main_paths)?;
+        apply_retained_main_paths(&mut index, &attempt.retained_main_paths)?;
+    }
+    for conflict in &mut attempt.conflicts {
+        if !requested.contains(conflict.path.as_str()) {
+            continue;
+        }
+        let path = Path::new(&conflict.path);
+        let child_prefix = format!("{}/", conflict.path);
+        if index.get_path(path, 0).is_none()
+            && (index
+                .iter()
+                .any(|entry| entry.path.starts_with(child_prefix.as_bytes()))
+                || path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|parent| !parent.as_os_str().is_empty())
+                    .any(|parent| index.get_path(parent, 0).is_some()))
+        {
+            return Err(RootsError::Merge(format!(
+                "file/directory collision at `{}`; reconcile the shape in the candidate",
+                conflict.path
+            )));
+        }
+        let mode = match conflict.ours.as_deref() {
+            Some(id) => {
+                repo.find_blob(id.parse()?)?;
+                Some(conflict.ours_mode.unwrap_or(0o100644) as i32)
+            }
+            None if conflict.ours_mode.is_none() && conflict.theirs.is_some() => None,
+            None => {
                 return Err(RootsError::Merge(format!(
-                    "keep-main path `{path}` is not a file; nothing staged"
+                    "missing conflict identity for `{}`",
+                    conflict.path
                 )))
             }
         };
-        attempt
-            .retained_main_paths
-            .retain(|selection| selection.path != *path);
-        attempt.retained_main_paths.push(RetainedMainPath {
-            path: path.clone(),
-            blob,
-            mode,
-        });
-    }
-    verify_retained_main_paths(&live_tree, &attempt.retained_main_paths)?;
-    apply_retained_main_paths(&mut index, &attempt.retained_main_paths)?;
-    for path in &requested {
-        match trunk_tree.get_path(Path::new(path)) {
-            Ok(entry) => {
-                if entry.kind() != Some(git2::ObjectType::Blob) {
-                    return Err(RootsError::Merge(format!(
-                        "selection `{path}` is not a file; resolve explicitly in candidate"
-                    )));
-                }
-                index.add(&git2::IndexEntry {
-                    ctime: git2::IndexTime::new(0, 0),
-                    mtime: git2::IndexTime::new(0, 0),
-                    dev: 0,
-                    ino: 0,
-                    mode: entry.filemode() as u32,
-                    uid: 0,
-                    gid: 0,
-                    file_size: 0,
-                    id: entry.id(),
-                    flags: 0,
-                    flags_extended: 0,
-                    path: path.as_bytes().to_vec(),
-                })?;
-            }
-            Err(err) if err.code() == git2::ErrorCode::NotFound => {
-                index.remove_path(Path::new(path))?;
-            }
-            Err(err) => return Err(err.into()),
-        }
+        apply_retained_main_paths(
+            &mut index,
+            &[RetainedMainPath {
+                path: conflict.path.clone(),
+                blob: conflict.ours.clone(),
+                mode,
+            }],
+        )?;
+        conflict.selected_ours = true;
     }
     let mut current = repo.find_tree(index.write_tree_to(&repo)?)?;
     let mut remaining = Vec::new();
@@ -4323,12 +4458,9 @@ pub fn stage_merge_attempt_retaining_main(
         Vec::new()
     };
     verify_attempt_inputs(&repo, &attempt)?;
-    let live_now = build_tree(&repo, project)?.tree;
-    verify_retained_main_paths(&repo.find_tree(live_now)?, &attempt.retained_main_paths)?;
-    if build_tree(&repo, &dir)?.tree != before {
-        return Err(RootsError::Merge(
-            "candidate changed during staging; nothing applied, retry after writers stop".into(),
-        ));
+    if !attempt.retained_main_paths.is_empty() {
+        let live_now = build_tree(&repo, project)?.tree;
+        verify_retained_main_paths(&repo.find_tree(live_now)?, &attempt.retained_main_paths)?;
     }
     update_staged_worktree(&repo, &dir, before, current.id())?;
     attempt.state = if fully_folded && attempt.publication_blockers.is_empty() {
@@ -4354,6 +4486,11 @@ fn update_staged_worktree(
     after: git2::Oid,
 ) -> Result<(), RootsError> {
     if before == after {
+        if build_tree(repo, dir)?.tree != before {
+            return Err(RootsError::Merge(
+                "candidate changed during staging; retry after writers stop".into(),
+            ));
+        }
         return Ok(());
     }
     let a = repo.find_tree(before)?;
@@ -4363,6 +4500,22 @@ fn update_staged_worktree(
     let mut removed = Vec::new();
     for delta in diff.deltas() {
         if let Some(path) = delta.new_file().path().or(delta.old_file().path()) {
+            let target = dir.join(path);
+            let unchanged = match std::fs::symlink_metadata(&target) {
+                Ok(meta) if meta.is_file() && delta.old_file().exists() => {
+                    std::fs::read(&target)? == repo.find_blob(delta.old_file().id())?.content()
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    !delta.old_file().exists()
+                }
+                _ => false,
+            };
+            if !unchanged {
+                return Err(RootsError::Merge(format!(
+                    "candidate changed during staging at {}; retry after writers stop",
+                    path.display()
+                )));
+            }
             paths.insert(path.to_path_buf());
             if delta.status() == git2::Delta::Deleted {
                 removed.push(path.to_path_buf());
@@ -4408,15 +4561,13 @@ fn continue_staged_attempt(
         ));
     }
     let dir = attempt_worktree(project, attempt)?;
+    let candidate_start = Instant::now();
     let built = build_tree(repo, &dir)?;
     if attempt.staged_tree.as_deref() != Some(built.tree.to_string().as_str()) {
         return Err(RootsError::Merge("candidate differs from sealed staged tree; stage again and rerun gates before continue".into()));
     }
     verify_attempt_inputs(repo, attempt)?;
-    verify_retained_main_paths(
-        &repo.find_tree(build_tree(repo, project)?.tree)?,
-        &attempt.retained_main_paths,
-    )?;
+    // publish_merge verifies retained records against the locked live capture.
     let trunk = git2::Oid::from_str(&attempt.trunk_tip)?;
     let mut parents = vec![trunk];
     let mut merged = Vec::new();
@@ -4433,7 +4584,10 @@ fn continue_staged_attempt(
         .filter(|f| !attempt.folded_forks.iter().any(|m| m.name == f.name))
         .map(|f| f.name.clone())
         .collect();
-    let mut phases = vec![("staged_candidate".to_string(), 0)];
+    let mut phases = vec![(
+        "staged_candidate".to_string(),
+        candidate_start.elapsed().as_millis(),
+    )];
     let result = publish_merge(
         repo,
         project,
@@ -4846,13 +5000,39 @@ fn receiver_delegation_log_path(path: &str) -> bool {
     })
 }
 
-/// Sorted receiver delegation logs whose only live change since the frozen
-/// capture is an appended suffix. `None` means the drift is anything else and
-/// publication must fail closed exactly as before. The fold always keeps the
-/// receiver's copy of these paths and the forward checkout delta is computed
-/// from the frozen capture, so they are never written forward; the callers
-/// must additionally retain them across a rollback checkout.
-fn late_receiver_log_appends(
+// Only receiver-owned writers can advance between the two scans. A
+// generation is eligible only when neither checkout will write its path.
+fn concurrent_record(path: &str) -> bool {
+    receiver_delegation_log_path(path)
+        || path
+            .strip_prefix(".stateroot/delegations/")
+            .is_some_and(|name| !name.contains('/') && name.ends_with(".json"))
+        || path == SPOOL_CURRENT_PATH
+        || path
+            .strip_prefix(SPOOL_SEGMENTS_PREFIX)
+            .is_some_and(|name| {
+                name.contains("__")
+                    && !name.contains('/')
+                    && (name.ends_with(".jsonl")
+                        || name.ends_with(".frontier.json")
+                        || name.ends_with(".sealed.json"))
+            })
+}
+
+fn valid_receiver_advance(path: &str, old: &[u8], new: &[u8]) -> bool {
+    if receiver_delegation_log_path(path) {
+        return new.len() > old.len() && new.starts_with(old);
+    }
+    if let Some(name) = path
+        .strip_prefix(".stateroot/delegations/")
+        .and_then(|name| name.strip_suffix(".json"))
+    {
+        return crate::delegation_status::valid_advance(name, old, new);
+    }
+    crate::observations::valid_capture_advance(path, old, new)
+}
+
+fn late_receiver_changes(
     repo: &Repository,
     frozen: git2::Oid,
     folded: git2::Oid,
@@ -4862,45 +5042,47 @@ fn late_receiver_log_appends(
     let folded = repo.find_tree(folded)?;
     let rebuilt = repo.find_tree(rebuilt)?;
     let delta = repo.diff_tree_to_tree(Some(&frozen), Some(&rebuilt), None)?;
-    let mut paths = BTreeSet::new();
+    let mut paths = Vec::new();
     for change in delta.deltas() {
-        let Some(path) = change
-            .new_file()
-            .path()
-            .or_else(|| change.old_file().path())
-        else {
+        let Some(path) = change.new_file().path().and_then(|p| p.to_str()) else {
             return Ok(None);
         };
-        let path = path.to_string_lossy().replace('\\', "/");
-        if !receiver_delegation_log_path(&path) {
-            return Ok(None);
-        }
-        paths.insert(path);
-    }
-    if paths.is_empty() {
-        return Ok(None);
-    }
-    for path in &paths {
-        let (Ok(frozen_entry), Ok(folded_entry), Ok(rebuilt_entry)) = (
-            frozen.get_path(Path::new(path)),
-            folded.get_path(Path::new(path)),
-            rebuilt.get_path(Path::new(path)),
-        ) else {
-            return Ok(None);
-        };
-        if frozen_entry.id() != folded_entry.id()
-            || frozen_entry.filemode() != folded_entry.filemode()
-            || rebuilt_entry.filemode() != frozen_entry.filemode()
+        if !concurrent_record(path)
+            || !matches!(change.status(), git2::Delta::Added | git2::Delta::Modified)
         {
             return Ok(None);
         }
-        let frozen = repo.find_blob(frozen_entry.id())?;
-        let rebuilt = repo.find_blob(rebuilt_entry.id())?;
-        if rebuilt.size() <= frozen.size() || !rebuilt.content().starts_with(frozen.content()) {
+        let entry = folded.get_path(Path::new(path));
+        let old = match change.status() {
+            git2::Delta::Added
+                if entry
+                    .as_ref()
+                    .is_err_and(|e| e.code() == git2::ErrorCode::NotFound) =>
+            {
+                None
+            }
+            git2::Delta::Modified
+                if entry.is_ok_and(|e| {
+                    e.id() == change.old_file().id()
+                        && e.filemode() == i32::from(change.new_file().mode())
+                        && change.old_file().mode() == change.new_file().mode()
+                }) =>
+            {
+                Some(repo.find_blob(change.old_file().id())?)
+            }
+            _ => return Ok(None),
+        };
+        let new = repo.find_blob(change.new_file().id())?;
+        if !valid_receiver_advance(
+            path,
+            old.as_ref().map_or(&[], |blob| blob.content()),
+            new.content(),
+        ) {
             return Ok(None);
         }
+        paths.push(path.to_owned());
     }
-    Ok(Some(paths.into_iter().collect()))
+    Ok(Some(paths))
 }
 
 /// Materialize the merged tree into the trunk, verify it byte-for-byte, and
@@ -4926,13 +5108,38 @@ fn publish_merge(
 ) -> Result<(RootManifest, Transition, Vec<MergedFork>), RootsError> {
     let lock_dir = local_store::root(project_dir).join("local/locks");
     let lineage = lineage_refname_checked(project_dir)?;
+    let lock_start = Instant::now();
+    let mut fork_refs = merged
+        .iter()
+        .map(|fork| (format!("{FORKS_REF_PREFIX}{}", fork.name), &fork.tip))
+        .collect::<Vec<_>>();
+    fork_refs.sort_unstable();
+    let mut fork_guards = Vec::new();
+    for (name, tip) in fork_refs {
+        fork_guards.push(
+            crate::safe_io::ResourceLock::acquire(crate::safe_io::ref_lock_path(&lock_dir, &name))
+                .map_err(crate::safe_io::RefCasError::from)?,
+        );
+        if repo.refname_to_id(&name)?.to_string() != *tip {
+            return Err(RootsError::Merge(format!(
+                "fork `{name}` moved before publication; prepare again"
+            )));
+        }
+    }
     let guard =
         crate::safe_io::ResourceLock::acquire(crate::safe_io::ref_lock_path(&lock_dir, &lineage))
             .map_err(crate::safe_io::RefCasError::from)?;
-    if repo.refname_to_id(&lineage).ok() != Some(base_oid) {
+    phases.push(("lock_wait".into(), lock_start.elapsed().as_millis()));
+    let published_base = repo.refname_to_id(&lineage)?;
+    if !metadata_successor(repo, base_oid, published_base)? {
         return Err(RootsError::Merge(
             "trunk moved before materialization; nothing applied; prepare again".into(),
         ));
+    }
+    let mut parents = parents;
+    if published_base != base_oid {
+        require_supported_root_metadata(project_dir, &published_base.to_string())?;
+        parents[0] = published_base;
     }
     // Rebase unpinned live intelligence onto the frozen product fold. Clean
     // three-way additions (learning IDs, checkpoints, child receipts) survive;
@@ -4947,6 +5154,13 @@ fn publish_merge(
         keep_main,
     )?;
     let live = build_tree(repo, project_dir)?;
+    if evidence_extra
+        .as_ref()
+        .is_some_and(|v| v["staged_tree"].is_string())
+        && project_files_changed(repo, base_oid, live.tree)?
+    {
+        return Err(RootsError::Merge(format!("source drift since preparation; sealed candidate retained; snapshot and prepare again. {}",live_drift_detail(repo, frozen.id(), live.tree).unwrap_or_default())));
+    }
     let folded = repo.find_tree(merge_tree_oid)?;
     let live_tree = repo.find_tree(live.tree)?;
     verify_retained_main_paths(&live_tree, keep_main)?;
@@ -4995,6 +5209,11 @@ fn publish_merge(
             if let Some(mut entry) = selected {
                 live_index.conflict_remove(Path::new(&path))?;
                 entry.flags &= !0x3000;
+                live_index.add(&entry)?;
+            }
+        } else if path == ".stateroot/wiki/index.md" {
+            if let Some(entry) = merge_wiki_index(repo, conflict)? {
+                live_index.conflict_remove(Path::new(&path))?;
                 live_index.add(&entry)?;
             }
         } else if path == ".stateroot/memories/episodic.jsonl" {
@@ -5147,10 +5366,9 @@ fn publish_merge(
             "{LIVE_DRIFT_MESSAGE} Changed permissions: {path}"
         )));
     }
-    let mut late_logs = Vec::new();
+    let mut late_changes = Vec::new();
     if rebuilt != live.tree {
-        let Some(paths) = late_receiver_log_appends(repo, live.tree, merge_tree_oid, rebuilt)?
-        else {
+        let Some(paths) = late_receiver_changes(repo, live.tree, merge_tree_oid, rebuilt)? else {
             return Err(RootsError::Merge(
                 match live_drift_detail(repo, live.tree, rebuilt) {
                     Some(detail) => format!("{LIVE_DRIFT_MESSAGE} {detail}"),
@@ -5158,7 +5376,7 @@ fn publish_merge(
                 },
             ));
         };
-        late_logs = paths;
+        late_changes = paths;
     }
     // Verified late appends are not merge inputs and stay untouched by the
     // forward checkout (live and folded entries are identical). Retaining
@@ -5171,16 +5389,19 @@ fn publish_merge(
         mode: None,
     }));
     let checkout = |tree: git2::Oid| -> Result<(), RootsError> {
-        checkout_root_tree_retaining_main(
+        checkout_tree_delta(
             repo,
             project_dir,
             tree,
-            if tree == merge_tree_oid {
-                Some(live.tree)
+            // Roll back only the forward delta, including a partial checkout.
+            // A fresh scan here would make unrelated concurrent arrivals deletions.
+            Some(if tree == merge_tree_oid {
+                live.tree
             } else {
-                None
-            },
+                merge_tree_oid
+            }),
             &checkout_keep_main,
+            true,
         )
     };
     let phase_start = Instant::now();
@@ -5399,9 +5620,19 @@ fn publish_merge(
             }
         }
     }
-    if !late_logs.is_empty() {
-        if let Some(base) = evidence.as_object_mut() {
-            base.insert("late_receiver_logs".into(), json!(late_logs));
+    if published_base != base_oid {
+        evidence["frozen_trunk"] = json!(base_oid.to_string());
+        evidence["base"] = json!(published_base.to_string());
+    }
+    if !late_changes.is_empty() {
+        let (logs, records): (Vec<_>, Vec<_>) = late_changes
+            .iter()
+            .partition(|p| receiver_delegation_log_path(p));
+        if !logs.is_empty() {
+            evidence["late_receiver_logs"] = json!(logs);
+        }
+        if !records.is_empty() {
+            evidence["late_receiver_records"] = json!(records);
         }
     }
     let (manifest, transition) = persist_root(
@@ -5698,6 +5929,17 @@ pub(crate) fn checkout_root_tree_retaining_main(
     expected_before: Option<git2::Oid>,
     keep_main: &[RetainedMainPath],
 ) -> Result<(), RootsError> {
+    checkout_tree_delta(repo, project_dir, tree, expected_before, keep_main, false)
+}
+
+fn checkout_tree_delta(
+    repo: &Repository,
+    project_dir: &Path,
+    tree: git2::Oid,
+    expected_before: Option<git2::Oid>,
+    keep_main: &[RetainedMainPath],
+    merge: bool,
+) -> Result<(), RootsError> {
     let before = repo.find_tree(match expected_before {
         Some(tree) => tree,
         None => build_tree(repo, project_dir)?.tree,
@@ -5842,8 +6084,16 @@ pub(crate) fn checkout_root_tree_retaining_main(
     target.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
         if entry.kind() == Some(git2::ObjectType::Blob) {
             let relative = format!("{dir}{}", entry.name().unwrap_or_default());
+            // In a merge the caller verifies every product byte separately.
+            // This pass verifies the delta it actually wrote, plus immutable
+            // store files. Restore still verifies its complete target.
             if relative.starts_with(".stateroot/local/")
                 || keep_main.iter().any(|selection| selection.path == relative)
+                || (merge
+                    && (concurrent_record(&relative) || !relative.starts_with(".stateroot/"))
+                    && before
+                        .get_path(Path::new(&relative))
+                        .is_ok_and(|e| e.id() == entry.id() && e.filemode() == entry.filemode()))
             {
                 return git2::TreeWalkResult::Ok;
             }
@@ -6056,7 +6306,10 @@ const INGEST_GOV_PATH: &str = ".stateroot/ingest-gov.json";
 
 pub(crate) fn receiver_owned_path(path: &str, controls: bool) -> bool {
     crate::todo_federation::current_binding_path(path)
-        || matches!(path, INGEST_GOV_PATH | SPOOL_CURRENT_PATH)
+        || matches!(
+            path,
+            INGEST_GOV_PATH | SPOOL_CURRENT_PATH | ".stateroot/synthesis-gov.json"
+        )
         || (controls
             && (matches!(
                 path,
@@ -6128,6 +6381,88 @@ fn reconcile_capture_frontier(
     Ok(())
 }
 
+fn reconcile_segment(
+    repo: &Repository,
+    index: &mut git2::Index,
+    sources: &[git2::Index; 3],
+    path: &Path,
+) -> Result<(), RootsError> {
+    let file = path.file_name().unwrap().to_str().unwrap();
+    let entries = sources.each_ref().map(|s| s.get_path(path, 0));
+    let [base, Some(mut left), Some(right)] = entries else {
+        return Ok(());
+    };
+    if left.id != right.id
+        && base
+            .as_ref()
+            .is_none_or(|old| old.id != left.id && old.id != right.id)
+    {
+        let ancestor = base
+            .as_ref()
+            .map(|entry| repo.find_blob(entry.id))
+            .transpose()?;
+        let ours = repo.find_blob(left.id)?;
+        let theirs = repo.find_blob(right.id)?;
+        if let Some(merged) = crate::observations::merge_segment(
+            file,
+            ancestor.as_ref().map_or(&[], |b| b.content()),
+            ours.content(),
+            theirs.content(),
+        ) {
+            if index.conflict_get(path).is_ok() {
+                index.conflict_remove(path)?;
+            }
+            left.id = repo.blob(&merged)?;
+            index.add(&left)?;
+        } else {
+            // libgit2 can line-merge two rewrites of an immutable journal.
+            // Preserve the original stages for explicit reconciliation.
+            if index.get_path(path, 0).is_some() {
+                index.remove_path(path)?;
+            }
+            if index.conflict_get(path).is_err() {
+                for (stage, entry) in [base, Some(left), Some(right)].into_iter().enumerate() {
+                    if let Some(mut entry) = entry {
+                        entry.flags = (entry.flags & !0x3000) | (((stage + 1) as u16) << 12);
+                        index.add(&entry)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+    let seal_path = path.with_extension("sealed.json");
+    if index.get_path(&seal_path, 0).is_none() && index.conflict_get(&seal_path).is_err() {
+        return Ok(());
+    }
+    let Some(segment) = index.get_path(path, 0) else {
+        return Ok(());
+    };
+    let segment = repo.find_blob(segment.id)?;
+    let mut matching = None;
+    for src in [&sources[1], &sources[2], &sources[0]] {
+        if let Some(entry) = src.get_path(&seal_path, 0) {
+            let bytes = repo.find_blob(entry.id)?;
+            match crate::observations::seal_matches(file, segment.content(), bytes.content()) {
+                Some(true) => {
+                    matching.get_or_insert(entry);
+                }
+                Some(false) => {}
+                None => return Ok(()),
+            }
+        }
+    }
+    if index.conflict_get(&seal_path).is_ok() {
+        index.conflict_remove(&seal_path)?;
+    }
+    if let Some(entry) = matching {
+        index.add(&entry)?;
+    } else if index.get_path(&seal_path, 0).is_some() {
+        index.remove_path(&seal_path)?;
+    }
+    Ok(())
+}
+
 /// Retention and execution ownership are independent. Preserve exact binding
 /// versions as domain history, keep receiver routing/cursors (including
 /// absence), and never three-way-edit an immutable evidence identity.
@@ -6146,6 +6481,21 @@ fn apply_receiver_records(
     ];
     for (source, tree) in sources.iter_mut().zip([base, receiver, incoming]) {
         source.read_tree(tree)?;
+    }
+    // Resolve append-only segments before their frontiers, including
+    // collisions introduced by the final live-tree rebase.
+    if controls {
+        for entry in sources[1].iter() {
+            let Ok(path) = std::str::from_utf8(&entry.path) else {
+                continue;
+            };
+            if path.starts_with(SPOOL_SEGMENTS_PREFIX)
+                && path.ends_with(".jsonl")
+                && concurrent_record(path)
+            {
+                reconcile_segment(repo, index, &sources, Path::new(path))?;
+            }
+        }
     }
     let paths: BTreeSet<String> = sources
         .iter()
@@ -6285,6 +6635,11 @@ fn resolve_control_plane_conflicts(
                 Some(entry) => Some(entry),
                 None => continue,
             }
+        } else if path_text == ".stateroot/wiki/index.md" {
+            let Some(entry) = merge_wiki_index(repo, conflict)? else {
+                continue;
+            };
+            Some(entry)
         } else if path_text == WIKI_INBOX_PATH || path_text == WIKI_LOG_PATH {
             // StateRoot's own generated records merge by content, but only
             // when both sides changed the shared base in exactly the shape
@@ -6312,6 +6667,32 @@ fn resolve_control_plane_conflicts(
         }
     }
     Ok(())
+}
+
+fn merge_wiki_index(
+    repo: &Repository,
+    conflict: git2::IndexConflict,
+) -> Result<Option<git2::IndexEntry>, RootsError> {
+    let (Some(mut ours), Some(theirs)) = (conflict.our, conflict.their) else {
+        return Ok(None);
+    };
+    let base = match conflict.ancestor {
+        Some(ref ancestor) => conflict_blob_text(repo, ancestor),
+        None => Some(String::new()),
+    };
+    let (Some(base), Some(a), Some(b)) = (
+        base,
+        conflict_blob_text(repo, &ours),
+        conflict_blob_text(repo, &theirs),
+    ) else {
+        return Ok(None);
+    };
+    let Some(text) = crate::wiki::merge_index(&base, &a, &b) else {
+        return Ok(None);
+    };
+    ours.id = repo.blob(text.as_bytes())?;
+    ours.flags &= !0x3000;
+    Ok(Some(ours))
 }
 
 fn conflict_blob_text(repo: &git2::Repository, entry: &git2::IndexEntry) -> Option<String> {
@@ -6598,7 +6979,8 @@ fn newest_plan_entry(
 fn tree_stats(repo: &Repository, tree_oid: git2::Oid) -> (i64, u64) {
     let mut files: i64 = 0;
     let mut bytes: u64 = 0;
-    if let Ok(tree) = repo.find_tree(tree_oid) {
+    let mut sizes = std::collections::HashMap::new();
+    if let (Ok(tree), Ok(odb)) = (repo.find_tree(tree_oid), repo.odb()) {
         let _ = tree.walk(git2::TreeWalkMode::PreOrder, |directory, entry| {
             if entry.kind() == Some(git2::ObjectType::Blob) {
                 if !format!("{directory}{}", entry.name().unwrap_or_default())
@@ -6606,9 +6988,10 @@ fn tree_stats(repo: &Repository, tree_oid: git2::Oid) -> (i64, u64) {
                 {
                     files += 1;
                 }
-                if let Ok(blob) = entry.to_object(repo).and_then(|o| o.peel_to_blob()) {
-                    bytes += blob.size() as u64;
-                }
+                bytes += *sizes.entry(entry.id()).or_insert_with(|| {
+                    odb.read_header(entry.id())
+                        .map_or(0, |(size, _)| size as u64)
+                });
             }
             git2::TreeWalkResult::Ok
         });
@@ -11003,6 +11386,110 @@ mod tests {
     }
 
     #[test]
+    fn staged_ours_binds_accumulated_fold_with_deletion_and_newer_metadata() {
+        let (_tmp, dir) = project();
+        write(&dir, "x", "X\n");
+        write(&dir, "gone", "base");
+        let (base, _) = create_root(&dir, "cli", "base", None).unwrap();
+        let (_a, a) = fork_with_work(&dir, &base.id, "first", |wt| {
+            write(wt, "x", "Y\n");
+            std::fs::remove_file(wt.join("gone")).unwrap();
+        });
+        let (_b, b) = fork_with_work(&dir, &base.id, "second", |wt| {
+            write(wt, "x", "Z\n");
+            write(wt, "gone", "fork change");
+        });
+        let attempt =
+            prepare_merge_attempt(&dir, &["first".into(), "second".into()], "cli").unwrap();
+        assert_eq!(attempt.conflicts.len(), 2);
+        let staged = stage_merge_attempt(&dir, &attempt.id, &["x".into(), "gone".into()]).unwrap();
+        assert_eq!(staged.state, "staged");
+        let candidate = PathBuf::from(staged.worktree.unwrap());
+        assert_eq!(std::fs::read(candidate.join("x")).unwrap(), b"Y\n");
+        assert!(!candidate.join("gone").exists());
+        let repo = ensure_repo(&dir).unwrap();
+        let expected = repo
+            .find_commit(a.parse().unwrap())
+            .unwrap()
+            .tree()
+            .unwrap()
+            .get_path(Path::new("x"))
+            .unwrap();
+        let sealed = repo
+            .find_tree(staged.staged_tree.unwrap().parse().unwrap())
+            .unwrap();
+        let selected = sealed.get_path(Path::new("x")).unwrap();
+        assert_eq!(
+            (selected.id(), selected.filemode()),
+            (expected.id(), expected.filemode())
+        );
+        drop(sealed);
+        drop(repo);
+        write(&dir, ".stateroot/delegations/worker.log", "started\n");
+        let (metadata, _) = create_root(&dir, "cli", "metadata only", None).unwrap();
+        let (root, transition, _) = continue_merge_attempt(&dir, &attempt.id, &[]).unwrap();
+        assert_eq!(root.parents, [metadata.id, a, b]);
+        assert_eq!(transition.evidence["frozen_trunk"], base.id);
+        assert_eq!(
+            transition.evidence["resolved_conflicts"][0]["selected_ours"],
+            true
+        );
+        assert_eq!(std::fs::read(dir.join("x")).unwrap(), b"Y\n");
+        assert!(!dir.join("gone").exists());
+        let repo = ensure_repo(&dir).unwrap();
+        let tree = repo
+            .find_commit(root.id.parse().unwrap())
+            .unwrap()
+            .tree()
+            .unwrap();
+        let entry = tree.get_path(Path::new("x")).unwrap();
+        assert_eq!(
+            (entry.id(), entry.filemode()),
+            (expected.id(), expected.filemode())
+        );
+        assert!(tree.get_path(Path::new("gone")).is_err());
+    }
+
+    #[test]
+    fn staged_ours_carries_a_manual_resolution_across_a_later_fold() {
+        let (_tmp, dir) = project();
+        write(&dir, "item", "base\n");
+        let (base, _) = create_root(&dir, "cli", "base", None).unwrap();
+        let (_a, a) = fork_with_change(&dir, &base.id, "a", "item", "A\n");
+        let (_b, b) = fork_with_change(&dir, &base.id, "b", "item", "B\n");
+        let (_c, c) = fork_with_change(&dir, &base.id, "c", "item", "C\n");
+        let attempt =
+            prepare_merge_attempt(&dir, &["a".into(), "b".into(), "c".into()], "cli").unwrap();
+        let candidate = PathBuf::from(attempt.worktree.unwrap());
+        write(&candidate, "item", "accepted A+B\n");
+        let next = stage_merge_attempt(&dir, &attempt.id, &[]).unwrap();
+        assert_eq!(next.conflicts[0].fork, "c");
+        std::fs::remove_file(candidate.join("item")).unwrap();
+        write(&candidate, "item/child", "preserve this edit");
+        assert!(stage_merge_attempt(&dir, &attempt.id, &["item".into()]).is_err());
+        assert_eq!(
+            std::fs::read(candidate.join("item/child")).unwrap(),
+            b"preserve this edit"
+        );
+        std::fs::remove_dir_all(candidate.join("item")).unwrap();
+        let staged = stage_merge_attempt(&dir, &attempt.id, &["item".into()]).unwrap();
+        assert_eq!(staged.state, "staged");
+        write(&dir, "drift", "unreviewed");
+        assert!(continue_merge_attempt(&dir, &attempt.id, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("source drift"));
+        assert_eq!(
+            merge_attempt(&dir, &attempt.id).unwrap().staged_tree,
+            staged.staged_tree
+        );
+        std::fs::remove_file(dir.join("drift")).unwrap();
+        let (root, _, _) = continue_merge_attempt(&dir, &attempt.id, &[]).unwrap();
+        assert_eq!(root.parents, [base.id, a, b, c]);
+        assert_eq!(std::fs::read(dir.join("item")).unwrap(), b"accepted A+B\n");
+    }
+
+    #[test]
     fn merge_attempt_reports_conflict_at_every_fold_position() {
         for position in 0..3usize {
             let (_tmp, dir) = project();
@@ -11156,6 +11643,64 @@ mod tests {
                 file.write_all(suffix.as_bytes()).expect("append");
             }));
         });
+    }
+
+    #[test]
+    fn worker_lifecycle_and_capture_advance_during_staged_publication() {
+        let _hooks = TestCleanupHooks;
+        let (_tmp, dir, _wt, attempt) = staged_merge_with_receiver_log();
+        let mut record = json!({"schema_version":"stateroot.delegation.v2","id":"portraits",
+            "attempt":1,"fingerprint":{"task":"test"},"status":"running","pid":23,
+            "events":[{"seq":1,"event":"spawn"}]});
+        write(&dir, RECEIVER_METADATA, &record.to_string());
+        record.as_object_mut().unwrap().remove("status");
+        record["outcome"] = json!("completed");
+        record["events"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"seq":2,"event":"finalize"}));
+        let settled = record.to_string();
+        let snapshot = settled.clone();
+        TEST_BEFORE_LIVE_REBUILD.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |root| {
+                write(root, RECEIVER_METADATA, &snapshot);
+                write(root, RECEIVER_LOG, "worker started\nsettled\n");
+                crate::observations::capture(
+                    root,
+                    crate::observations::CaptureRequest {
+                        ts: "2026-12-22T15:00:00Z".into(),
+                        event: "post_tool_use".into(),
+                        harness: "codex".into(),
+                        session_id: Some("concurrent".into()),
+                        session_identity: "native".into(),
+                        text: "worker reported".into(),
+                        event_identity: None,
+                        kind_hint: None,
+                        tool: None,
+                        excerpt: None,
+                        source: None,
+                        local_payload: None,
+                        source_status: "complete".into(),
+                        meta: None,
+                    },
+                )
+                .unwrap();
+            }))
+        });
+        let (root, transition, _) = continue_merge_attempt(&dir, &attempt.id, &[]).unwrap();
+        let repo = ensure_repo(&dir).unwrap();
+        assert_eq!(tree_text(&repo, &root.id, RECEIVER_METADATA), settled);
+        assert_eq!(
+            tree_text(&repo, &root.id, RECEIVER_LOG),
+            "worker started\nsettled\n"
+        );
+        assert!(tree_text(
+            &repo,
+            &root.id,
+            ".stateroot/spool/segments/codex__concurrent.jsonl"
+        )
+        .contains("worker reported"));
+        assert!(transition.evidence["late_receiver_records"].is_array());
     }
 
     #[test]
@@ -12509,7 +13054,7 @@ mod tests {
         let (_tmp, dir) = project();
         crate::local_store::ensure_collab_files(&dir.join(".stateroot"), &mut Vec::new()).unwrap();
         write(&dir, "starter.txt", "shared base");
-        let (base, _) = create_root(&dir, "cli", "base", None).unwrap();
+
         let observe = |path: &Path, id: &str| {
             capture(
                 path,
@@ -12532,17 +13077,39 @@ mod tests {
             )
             .unwrap();
         };
+        crate::wiki::ensure_layout(&dir).unwrap();
+        observe(&dir, "baseline");
+        let (base, _) = create_root(&dir, "cli", "base", None).unwrap();
         let delegation = ".stateroot/delegations/portraits.json";
         let log = ".stateroot/delegations/portraits.log";
         let lock = ".stateroot/delegations/locks/portraits.lock.guard";
         let (frontend, frontend_tip) = fork_with_work(&dir, &base.id, "frontend", |worktree| {
             observe(worktree, "fork-event");
+            crate::observations::seal_session(worktree, "cursor", Some("shared")).unwrap();
+            crate::wiki::write_page(worktree, "child", "# child", "child page", "note", None)
+                .unwrap();
+            write(
+                worktree,
+                ".stateroot/synthesis-gov.json",
+                r#"{"runs_today":1}"#,
+            );
             write(worktree, "frontend.txt", "portrait works");
             write(worktree, delegation, "retained fork outcome");
             write(worktree, log, "retained worker log");
             write(worktree, lock, "local worker guard");
         });
         observe(&dir, "trunk-event");
+        // A capture that advanced since the walker took its stat must
+        // produce a complete generation and leave the writer's file intact.
+        let segment = ".stateroot/spool/segments/cursor__shared.jsonl";
+        let file = dir.join(segment);
+        let (generation, cacheable) = read_validated(&file, 1, (0, 0), segment).unwrap();
+        assert!(!cacheable);
+        assert_eq!(generation, std::fs::read(&file).unwrap());
+        assert!(generation.ends_with(b"\n"));
+        crate::observations::seal_session(&dir, "cursor", Some("shared")).unwrap();
+        crate::wiki::write_page(&dir, "main", "# main", "main page", "note", None).unwrap();
+        write(&dir, ".stateroot/synthesis-gov.json", r#"{"runs_today":2}"#);
         write(&dir, delegation, "trunk worker state");
         let (trunk, _) = create_root(&dir, "cli", "trunk observation", None).unwrap();
 
@@ -12555,7 +13122,19 @@ mod tests {
         else {
             panic!("the candidate must have the merged frontier");
         };
-        assert_eq!(staged_frontier.records, 2);
+        assert_eq!(staged_frontier.records, 3);
+        assert!(!candidate
+            .join(".stateroot/spool/segments/cursor__shared.sealed.json")
+            .exists());
+        let index = crate::wiki::read_index(&candidate);
+        assert!(
+            index.contains("pages/main.md") && index.contains("pages/child.md"),
+            "{index}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(candidate.join(".stateroot/synthesis-gov.json")).unwrap(),
+            r#"{"runs_today":2}"#
+        );
         assert_eq!(
             std::fs::read_to_string(candidate.join(delegation)).unwrap(),
             "trunk worker state"
@@ -12572,7 +13151,7 @@ mod tests {
         else {
             panic!("the published frontier must be readable");
         };
-        assert_eq!(published.records, 3);
+        assert_eq!(published.records, 4);
         assert_eq!(
             std::fs::read_to_string(dir.join(delegation)).unwrap(),
             "new live trunk worker state"

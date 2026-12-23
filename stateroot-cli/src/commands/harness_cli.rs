@@ -72,6 +72,91 @@ pub struct HarnessOutput {
     pub timed_out: bool,
 }
 
+/// Kimi 2 runs unattended with --prompt alone and rejects --auto with it.
+/// Older clients expose --print, which selects their headless approval mode.
+pub(super) fn launch_argv(
+    id: &str,
+    spec: &DelegationSpec,
+    prompt: Option<&str>,
+    skills: &[String],
+    ambient: bool,
+) -> Option<Vec<String>> {
+    let mut argv = build_launch_argv_from_spec(spec, prompt, skills, ambient)?;
+    if id == "kimi" && prompt.is_some() {
+        let program = program(argv[0].as_ref());
+        let help = super::bounded_run(program.to_str()?, &["--help"], Duration::from_secs(4), true);
+        if help
+            .is_some_and(|h| h.success && h.stdout.split_whitespace().any(|arg| arg == "--print"))
+        {
+            argv.insert(1, "--print".into());
+        }
+    }
+    Some(argv)
+}
+
+/// Keep the selected Claude profile's provider and credentials together.
+/// Remove competing caller overrides only from this child's environment.
+pub(super) fn configure_native(cmd: &mut Command, harness: &str, one_shot: bool) -> Result<()> {
+    if harness != "claude" {
+        return Ok(());
+    }
+    if one_shot {
+        cmd.env("STATEROOT_CLAUDE_ONESHOT", "1");
+    } else {
+        cmd.env_remove("STATEROOT_CLAUDE_ONESHOT");
+    }
+    // A per-launch native settings file takes precedence over user settings.
+    // Pass only its absolute path, never credentials, on the command line.
+    if let Some(settings) = std::env::var_os("STATEROOT_CLAUDE_SETTINGS") {
+        let path = Path::new(&settings);
+        anyhow::ensure!(
+            path.is_absolute() && path.is_file(),
+            "STATEROOT_CLAUDE_SETTINGS must name an existing absolute Claude settings file"
+        );
+        cmd.arg("--settings").arg(path);
+        cmd.env_remove("STATEROOT_CLAUDE_SETTINGS");
+    }
+    let Ok(home) = stateroot_core::harness_install::home_dir() else {
+        return Ok(());
+    };
+    let dir = stateroot_core::harness_install::paths::claude_root(&home);
+    let Some(settings) = std::fs::read(dir.join("settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return Ok(());
+    };
+    let env = &settings["env"];
+    let Some(base) = env["ANTHROPIC_BASE_URL"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Ok(());
+    };
+    let different = std::env::var("ANTHROPIC_BASE_URL")
+        .is_ok_and(|v| v.trim_end_matches('/') != base.trim_end_matches('/'));
+    if different {
+        cmd.env_remove("ANTHROPIC_BASE_URL");
+    }
+    if different || env["ANTHROPIC_API_KEY"].is_string() || env["ANTHROPIC_AUTH_TOKEN"].is_string()
+    {
+        for key in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] {
+            cmd.env_remove(key);
+        }
+    }
+    for key in [
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    ] {
+        if different || env[key].is_string() {
+            cmd.env_remove(key);
+        }
+    }
+    Ok(())
+}
+
 /// Launch harness `id` from its registry delegation `spec`, capturing piped
 /// stdout/stderr. `Some(timeout)` kills the child past the deadline and
 /// returns `timed_out`; `None` means no cap at all — the child runs to its
@@ -113,7 +198,8 @@ fn run_capture_inner(
     timeout: Option<Duration>,
     stream_live: bool,
 ) -> Result<HarnessOutput> {
-    let argv = build_launch_argv_from_spec(
+    let argv = launch_argv(
+        id,
         spec,
         Some(prompt),
         &policy.skill_paths,
@@ -125,7 +211,9 @@ fn run_capture_inner(
         .ok_or_else(|| anyhow::anyhow!("harness `{id}` produced an empty launch command"))?;
     let started = Instant::now();
     let launch_dir = stateroot_core::path_identity::native_launch_directory(dir);
-    let mut child = Command::new(command)
+    let mut child_cmd = Command::new(program(command.as_ref()));
+    configure_native(&mut child_cmd, id, true)?;
+    let mut child = child_cmd
         .args(args)
         .current_dir(&launch_dir)
         .envs(policy.env.iter().map(|(k, v)| (k, v)))

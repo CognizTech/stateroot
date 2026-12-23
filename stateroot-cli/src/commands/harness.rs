@@ -8,9 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{anyhow, Context as _, Result};
-use stateroot_core::skill_federation::{
-    build_launch_argv_from_spec, load_registry, normalize_harness, HarnessEntry,
-};
+use stateroot_core::skill_federation::{load_registry, normalize_harness, HarnessEntry};
 
 use super::Ctx;
 
@@ -71,9 +69,14 @@ pub fn run(
         .iter()
         .map(|path| path.display().to_string())
         .collect::<Vec<_>>();
-    let argv =
-        build_launch_argv_from_spec(&entry.delegation, objective, &skill_paths, ambient_skills)
-            .ok_or_else(|| anyhow!("harness `{id}` has no local launch command"))?;
+    let argv = super::harness_cli::launch_argv(
+        &id,
+        &entry.delegation,
+        objective,
+        &skill_paths,
+        ambient_skills,
+    )
+    .ok_or_else(|| anyhow!("harness `{id}` has no local launch command"))?;
     let (command, args) = argv
         .split_first()
         .ok_or_else(|| anyhow!("harness `{id}` produced an empty launch command"))?;
@@ -82,6 +85,9 @@ pub fn run(
     launch_ctx.cwd = stateroot_core::path_identity::native_launch_directory(&ctx.cwd);
     let ctx = &launch_ctx;
 
+    let mut child = Command::new(command);
+    super::harness_cli::configure_native(&mut child, &id, objective.is_some())?;
+    child.args(args);
     if dry_run {
         println!(
             "{}",
@@ -89,16 +95,14 @@ pub fn run(
                 "harness": id,
                 "cwd": ctx.cwd,
                 "command": command,
-                "args": args,
+                "args": child.get_args().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>(),
                 "ambient_skills": ambient_skills,
             }))?
         );
         return Ok(());
     }
 
-    with_execution(ctx, |env| {
-        launch(ctx, &id, Command::new(command).args(args).envs(env))
-    })
+    with_execution(ctx, |env| launch(ctx, &id, child.envs(env)))
 }
 
 pub(super) fn with_execution(
@@ -151,7 +155,7 @@ pub(super) fn launch(ctx: &Ctx, id: &str, command: &mut Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stateroot_core::skill_federation::DelegationSpec;
+    use stateroot_core::skill_federation::{build_launch_argv_from_spec, DelegationSpec};
 
     #[test]
     fn pi_registry_launch_uses_only_explicit_skills() {

@@ -72,6 +72,7 @@ export function apply(ctx, config = {}) {
   const command = commandOf(config)
   const harness = 'dsh'
   const started = new WeakSet()
+  const startups = new WeakMap()
   const reanchor = new WeakMap()
   const captures = new WeakMap()
   const peers = new WeakMap()
@@ -120,6 +121,7 @@ export function apply(ctx, config = {}) {
             {
               cwd: typeof payload?.cwd === 'string' && payload.cwd !== '' ? payload.cwd : undefined,
               timeout: options.timeout ?? 12000,
+              ...(options.frame ? { env: { ...process.env, STATEROOT_DSH_FRAME: options.frame } } : {}),
               windowsHide: true,
               maxBuffer: 8 * 1024 * 1024,
             },
@@ -137,6 +139,17 @@ export function apply(ctx, config = {}) {
           ctx.logger?.warn?.(`stateroot ${event}: ${error?.message ?? error}`)
           finish('')
           return
+        }
+        if (options.frame) {
+          // The CLI flushes a per-invocation delimiter before federation
+          // maintenance. Keep its child slot until maintenance really exits.
+          let output = ''
+          child.stdout.setEncoding('utf8')
+          child.stdout.on('data', chunk => {
+            output += chunk
+            const end = output.indexOf(options.frame)
+            if (end >= 0) options.ready(output.slice(0, end))
+          })
         }
         if (options.signal) {
           abort = () => {
@@ -179,9 +192,51 @@ export function apply(ctx, config = {}) {
     hook_event_name: event,
   })
 
+  // Each native session has one outstanding startup. A slow read can
+  // finish between steps without repeatedly blocking the model for a minute.
+  function startDigest(session) {
+    const prior = startups.get(session)
+    if (prior && (!prior.done || prior.text || Date.now() < prior.retryAt)) return prior
+    const state = { attempts: (prior?.attempts ?? 0) + 1, done: false, text: '' }
+    startups.set(session, state)
+    const frame = randomUUID()
+    state.ready = new Promise(resolve => {
+      const finish = output => {
+        if (state.done) return
+        state.done = true
+        state.text = output.split(frame, 1)[0].trim()
+        state.retryAt = Date.now() + (state.attempts === 1 ? 0 : 30000)
+        resolve()
+      }
+      void invoke('session_start', payloadFor(session, 'SessionStart'), {
+        timeout: 90000, frame, ready: finish,
+      }).then(finish)
+    })
+    return state
+  }
+
+  async function initialContext(session) {
+    const state = startDigest(session)
+    if (!state.done && !state.waited) {
+      state.waited = true
+      let timer
+      try {
+        await Promise.race([state.ready, new Promise(resolve => { timer = setTimeout(resolve, 2500) })])
+      } finally {
+        clearTimeout(timer)
+      }
+      if (!state.done) ctx.logger?.warn?.('stateroot session_start: still loading; will inject on the next available step')
+    }
+    if (startups.get(session) !== state || !state.done || !state.text) return ''
+    startups.delete(session)
+    started.add(session)
+    return state.text
+  }
+
   ctx.on('agent/created', ({ agent }) => {
     const session = agent?.session
     if (!session || typeof session.deriveMessages !== 'function') return
+    if (session.header?.cwd && session.id && !started.has(session)) startDigest(session)
     peers.get(session)?.controller.abort()
     const controller = new AbortController()
     const state = { controller }
@@ -201,7 +256,7 @@ export function apply(ctx, config = {}) {
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next()
     if (decision.kind === 'reject') return decision
-    const { agent, messages, step, signal } = payload
+    const { agent, messages, step } = payload
     const session = agent?.session
     const cwd = session?.header?.cwd
     if (!cwd) return decision
@@ -214,10 +269,7 @@ export function apply(ctx, config = {}) {
       started.delete(session)
     }
     if (text === '' && !started.has(session)) {
-      text = (await invoke('session_start', payloadFor(session, 'SessionStart'), {
-        signal,
-        timeout: 60000,
-      })).trim()
+      text = await initialContext(session)
     }
     if (step === 1) {
       const fallback = (await capture(session, 'user_prompt_submit', {
@@ -226,7 +278,12 @@ export function apply(ctx, config = {}) {
           .flatMap(message => message.content ?? [])
           .filter(part => part.type === 'text').map(part => part.text).join('\n'),
       }, { timeout: 10000 })).trim()
-      if (fallback !== '') text = fallback
+      if (fallback !== '') {
+        text = text && text !== fallback ? text + '\n\n' + fallback : fallback
+        startups.delete(session)
+      } else if (!text && startups.get(session)?.text) {
+        text = await initialContext(session)
+      }
     }
     if (text === '') return decision
     started.add(session)
@@ -272,6 +329,7 @@ export function apply(ctx, config = {}) {
     if (event?.type !== 'compaction/end') return
     const cwd = session?.header?.cwd
     if (!cwd) return
+    startups.delete(session)
     reanchor.set(session, capture(session, 'post_compaction', payloadFor(session, 'PostCompact'), {
       timeout: 30000,
     }))
@@ -282,6 +340,7 @@ export function apply(ctx, config = {}) {
   ctx.on('session/disposed', (session) => {
     peers.get(session)?.controller.abort()
     peers.delete(session)
+    startups.delete(session)
     const cwd = session?.header?.cwd
     if (!cwd) return
     return capture(session, 'session_end', payloadFor(session, 'SessionEnd'), { timeout: 30000 })
