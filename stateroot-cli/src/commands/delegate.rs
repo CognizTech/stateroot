@@ -25,6 +25,7 @@ use super::{harness, harness_cli, truncate, Ctx};
 use crate::cli::{DelegateAction, DelegateArgs};
 
 pub(super) mod notifications;
+pub(super) mod worker;
 
 /// Anti-recursion cap (the `delegationDepth` lesson): at this depth a
 /// subagent may not spawn further subagents.
@@ -114,8 +115,8 @@ pub async fn run(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
             list(ctx)?;
             Ok(0)
         }
-        Some(DelegateAction::Status { id }) => {
-            status(ctx, id)?;
+        Some(DelegateAction::Status { id, json }) => {
+            status(ctx, id, *json)?;
             Ok(0)
         }
         Some(DelegateAction::Cancel { id }) => {
@@ -702,6 +703,7 @@ fn spawn_observed(
     let mut record = json!({
         "schema_version": "stateroot.delegation.v2",
         "id": record_id,
+        "worker_launch": uuid::Uuid::new_v4().to_string(),
         "ts": ts,
         "depth": depth,
         "harness": id,
@@ -1111,6 +1113,12 @@ fn worker_run(
         .map(|path| path.display().to_string())
         .collect::<Vec<_>>();
     let mut environment = vec![(DEPTH_ENV.to_string(), (depth + 1).to_string())];
+    if let Some(launch) = captured["worker_launch"].as_str() {
+        environment.push((
+            worker::ENV.into(),
+            serde_json::to_string(&(launch, &id, &ctx.cwd))?,
+        ));
+    }
     environment.extend(storage.environment());
     let policy = harness_cli::LaunchPolicy {
         skill_paths,
@@ -1370,7 +1378,7 @@ fn list(ctx: &Ctx) -> Result<()> {
 }
 
 /// Run `stateroot delegate status <id>` — the record plus a bounded log tail.
-fn status(ctx: &Ctx, id: &str) -> Result<()> {
+fn status(ctx: &Ctx, id: &str, json_out: bool) -> Result<()> {
     ctx.require_project()?;
     let Some((_path, record)) = load_record(&ctx.cwd, id) else {
         anyhow::bail!("no delegation matches `{id}` — run `stateroot delegate list`");
@@ -1379,11 +1387,34 @@ fn status(ctx: &Ctx, id: &str) -> Result<()> {
     let live = live.as_str();
     let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
     let task = record.get("task").and_then(Value::as_str).unwrap_or("");
+    let identity = worker::describe(&ctx.cwd, &record);
+    if json_out {
+        println!(
+            "{}",
+            json!({"id":record["id"], "attempt":record["attempt"],"status":live,
+            "harness":harness,"plan_id":record["plan_id"],"fork_id":record["fork_id"],
+            "worktree":record["worktree"],"worker":identity})
+        );
+        return Ok(());
+    }
     println!(
         "delegation {} · {} · {live}",
         record["id"].as_str().unwrap_or(""),
         harness
     );
+    if let Some(address) = identity["address"].as_str() {
+        println!(
+            "  peer: {address} · session {} · {} · delegate:{}",
+            identity["session"].as_str().unwrap_or_default(),
+            identity["route"].as_str().unwrap_or_default(),
+            record["id"].as_str().unwrap_or_default()
+        );
+    } else {
+        println!(
+            "  peer unavailable: {}",
+            identity["reason"].as_str().unwrap_or_default()
+        );
+    }
     if live == "cancelling" {
         println!(
             "  cancellation in flight — if the canceller died, `stateroot delegate cancel {id}` resumes it (never a permanent terminal lie)",

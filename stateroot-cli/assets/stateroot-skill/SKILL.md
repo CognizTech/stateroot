@@ -260,6 +260,15 @@ Include the relevant plan, fork, file, or root and the question or action needed
 Continue independent work while you wait. Bring decisions that require the
 user's judgment to the user.
 
+For a previous worker, find its original task in `stateroot delegate list` in
+the delegating checkout. Check `stateroot delegate status <id> --json` for
+the attempt, native session, checkout and wake evidence. Address that worker
+as `delegate:<exact-id>` with `peer ask` or `peer notify`. To request a new
+plan, send `stateroot peer ask delegate:<id> 'Please take this plan and confirm' --plan <plan-id> --as <self>`
+from the intended working checkout. Confirm acceptance before treating it
+as assigned. If unbound, never guess a recipient from an alias, plan author
+or last active session. See [worker identity](references/protocol.md#returning-to-a-worker).
+
 When choosing a recipient, use `stateroot peer list` to find its session and fork. Use the address from
 your own hook as `--as <self>`. If a hook supplies no address, `peer join --harness
 <harness> --session <native-session-id>` registers your verified native session ID.

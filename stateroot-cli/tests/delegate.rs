@@ -1515,3 +1515,95 @@ fn commandcode_without_any_executable_reports_unavailable() {
         "a resolution failure writes no delegation record"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn completed_worker_is_addressable_by_attempt_across_plan_changes() {
+    use stateroot_core::{peers::Mailbox, plans};
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path();
+    init_project(config.path(), user.path(), cwd);
+    let mail = Mailbox::open(cwd).unwrap();
+    let parent = mail.join("codex", "original").unwrap();
+    let sender = mail.join("claude", "new-coordinator").unwrap();
+    let (_fixture, path) = fake_isolated_bin(&[(
+        "claude",
+        r#"#!/bin/sh
+set -eu
+printf '{"session_id":"worker-abc","hook_event_name":"SessionStart"}' | "$TEST_CLI" hook session_start --harness claude-code
+"#,
+    )]);
+    let cli = || stateroot(config.path(), user.path(), cwd);
+    cli()
+        .env("PATH", &path)
+        .env("TEST_CLI", env!("CARGO_BIN_EXE_stateroot"))
+        .args([
+            "delegate",
+            "--to",
+            "claude",
+            "--task",
+            "perform task",
+            "--key",
+            "ab-worker",
+            "--as",
+            &parent.address,
+        ])
+        .assert()
+        .success();
+    let record = wait_for_outcome(cwd, 40);
+    assert_eq!(record["outcome"], "completed");
+    let status = cli()
+        .args(["delegate", "status", "ab-worker", "--json"])
+        .assert()
+        .success();
+    let data: serde_json::Value = serde_json::from_slice(&status.get_output().stdout).unwrap();
+    assert_eq!(data["worker"]["session"], "worker-abc", "{data}");
+    let worker = mail
+        .resolve_recipient(data["worker"]["address"].as_str().unwrap())
+        .unwrap();
+    let plan = plans::record(cwd, "new scope", "claude", None, "new scope").unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let ask = |to: &str| {
+        cli()
+            .args([
+                "peer",
+                "ask",
+                to,
+                "take this work",
+                "--as",
+                &sender.address,
+                "--plan",
+                &plan.id,
+                "--request-id",
+                &id,
+            ])
+            .assert()
+    };
+    ask("delegate:ab-worker").failure();
+    cli().args(["plan", "approve", &plan.id]).assert().success();
+    ask("delegate:ab").failure();
+    ask("delegate:ab-worker").success();
+    let pending = mail.inbox(&worker, 10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].text.contains(&plan.id));
+    assert!(pending[0].text.contains("take this work"));
+    assert!(mail.inbox(&sender, 10).unwrap().is_empty());
+    std::fs::remove_file(
+        mail.worker_path(uuid::Uuid::parse_str(record["worker_launch"].as_str().unwrap()).unwrap()),
+    )
+    .unwrap();
+    ask("delegate:ab-worker").success();
+    assert_eq!(mail.inbox(&worker, 10).unwrap().len(), 1);
+    cli()
+        .args([
+            "peer",
+            "notify",
+            "delegate:ab-worker",
+            "fresh",
+            "--as",
+            &sender.address,
+        ])
+        .assert()
+        .failure();
+}

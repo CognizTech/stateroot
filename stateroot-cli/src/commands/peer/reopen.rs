@@ -52,6 +52,10 @@ fn path(mail: &Mailbox, peer: &Peer) -> Result<PathBuf> {
 }
 
 fn scope(peer: &Peer) -> Result<String> {
+    scope_for(peer, std::env::var_os("WSL_DISTRO_NAME"))
+}
+
+fn scope_for(peer: &Peer, distro: Option<std::ffi::OsString>) -> Result<String> {
     let home = harness_install::home_dir()?;
     let cfg = config::config_dir()?;
     let var = |name| std::env::var_os(name).map(PathBuf::from);
@@ -66,7 +70,7 @@ fn scope(peer: &Peer) -> Result<String> {
     };
     let data = serde_json::to_vec(&(
         std::env::consts::OS,
-        std::env::var_os("WSL_DISTRO_NAME"),
+        distro,
         path_identity::equivalent_project_key(&cfg),
         path_identity::equivalent_project_key(&profile),
         var("PI_CODING_AGENT_SESSION_DIR"),
@@ -92,7 +96,33 @@ impl Route {
     }
 
     fn local(&self, peer: &Peer, checkout: &Path) -> Result<bool> {
-        Ok(self.scope == scope(peer)? && path_identity::same_directory(&self.checkout, checkout)?)
+        if !path_identity::same_directory(&self.checkout, checkout)? {
+            return Ok(false);
+        }
+        if self.scope == scope(peer)? {
+            return Ok(true);
+        }
+        // Some WSL launchers scrub the distro variable. Recover only the
+        // actual local distro and still compare the entire profile hash.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WSL_DISTRO_NAME").is_none()
+            && crate::commands::editor_extensions::is_wsl()
+        {
+            let distro = crate::commands::bounded_run(
+                "/usr/bin/wslpath",
+                &["-w", "/"],
+                std::time::Duration::from_secs(1),
+                true,
+            )
+            .filter(|output| output.success)
+            .and_then(|output| {
+                crate::commands::service::distro_from_host_path(output.stdout.trim())
+            });
+            if let Some(distro) = distro {
+                return Ok(self.scope == scope_for(peer, Some(distro.into()))?);
+            }
+        }
+        Ok(false)
     }
 
     fn ended(&self, mail: &Mailbox, peer: &Peer) -> Result<bool> {
@@ -201,6 +231,95 @@ pub(super) fn observe(
     Ok(())
 }
 
+// A startup hook may have run before the transcript existed. Recheck the
+// same native profile and checkout after exit, under the usual closure rules.
+fn candidate(peer: &Peer, checkout: &Path, file: &Path) -> Result<Option<Route>> {
+    let prior = Route::read(file)?;
+    #[cfg(target_os = "linux")]
+    {
+        let eligible = match &prior {
+            None => true,
+            Some(r) => {
+                peer.harness == "claude"
+                    && r.owner == Owner::Unqualified
+                    && r.attempted.is_none()
+                    && r.local(peer, checkout)?
+            }
+        };
+        if eligible {
+            if let Some((transcript, native_checkout)) = native::locate(peer, checkout)? {
+                if native::closed_history(peer, &transcript)? {
+                    return Ok(Some(Route {
+                        scope: scope(peer)?,
+                        checkout: native_checkout,
+                        search: std::env::split_paths(
+                            &std::env::var_os("PATH").unwrap_or_default(),
+                        )
+                        .filter(|p| p.is_absolute())
+                        .collect(),
+                        owner: Owner::Retained { transcript },
+                        attempted: None,
+                    }));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (peer, checkout);
+    Ok(prior)
+}
+
+fn blocked_checkout(mail: &Mailbox, peer: &Peer, checkout: &Path) -> Result<Option<String>> {
+    if let Some(fork) = &peer.fork {
+        if let Err(e) = roots::validate_fork_execution(
+            &roots::retained_storage_owner(checkout)?,
+            fork,
+            checkout,
+        ) {
+            return Ok(Some(format!("original fork cannot admit work: {e}")));
+        }
+    }
+    if mail.peers()?.iter().any(|p| {
+        p.harness == peer.harness && p.session == peer.session && p.address != peer.address
+    }) {
+        // A Claude worker can run tools in several forks. Only its unique
+        // native transcript, current checkout and confirmed exit can settle
+        // which registration can actually resume the conversation.
+        #[cfg(target_os = "linux")]
+        if peer.harness == "claude" {
+            if let Some((transcript, _)) = native::locate(peer, checkout)? {
+                if native::closed_history(peer, &transcript)? {
+                    return Ok(None);
+                }
+            }
+        }
+        return Ok(Some(
+            "This native session also has a registration on another checkout.".into(),
+        ));
+    }
+    Ok(None)
+}
+
+pub(in crate::commands) fn route_status(mail: &Mailbox, peer: &Peer) -> Result<String> {
+    let checkout = mail.checkout(peer)?;
+    if let Some(reason) = blocked_checkout(mail, peer, &checkout)? {
+        return Ok(reason);
+    }
+    let Some(route) = candidate(peer, &checkout, &path(mail, peer)?)? else {
+        return Ok("registered, wake unconfirmed".into());
+    };
+    if !route.local(peer, &checkout)? {
+        return Ok("different local profile or checkout".into());
+    }
+    if route.owner == Owner::Unqualified {
+        return Ok("no verified exit evidence".into());
+    }
+    if route.ended(mail, peer)? {
+        return Ok("closed, eligible for exact resume".into());
+    }
+    Ok("registered, closure unconfirmed".into())
+}
+
 pub(super) fn has_route(mail: &Mailbox, peer: &Peer) -> bool {
     create::resume_supported(&peer.harness) && path(mail, peer).is_ok_and(|p| p.is_file())
 }
@@ -225,33 +344,8 @@ pub(in crate::commands) fn try_start(mail: &Mailbox, msg: &Message) -> Result<Op
     }
     let checkout = mail.checkout(&peer)?;
     let file = path(mail, &peer)?;
-    #[cfg(target_os = "linux")]
-    if !file.try_exists()? {
-        if let Some((transcript, native_checkout)) = native::locate(&peer, &checkout)? {
-            if native::closed_history(&peer, &transcript)? {
-                let _adoption = safe_io::ResourceLock::acquire(file.with_extension("lock"))?;
-                if !file.try_exists()? {
-                    Route {
-                        scope: scope(&peer)?,
-                        checkout: native_checkout,
-                        search: std::env::split_paths(
-                            &std::env::var_os("PATH").unwrap_or_default(),
-                        )
-                        .filter(|p| p.is_absolute())
-                        .collect(),
-                        owner: Owner::Retained { transcript },
-                        attempted: None,
-                    }
-                    .save(&file)?;
-                }
-            }
-        }
-    }
-    if !file.try_exists()? {
-        return Ok(None);
-    }
     let _lock = safe_io::ResourceLock::acquire(file.with_extension("lock"))?;
-    let Some(mut route) = Route::read(&file)? else {
+    let Some(mut route) = candidate(&peer, &checkout, &file)? else {
         return Ok(None);
     };
     if !route.local(&peer, &checkout)? || !route.ended(mail, &peer)? {
@@ -269,22 +363,8 @@ pub(in crate::commands) fn try_start(mail: &Mailbox, msg: &Message) -> Result<Op
     if mail.delivery(msg)?.state != "queued" {
         return Ok(None);
     }
-    // A relocated or retired fork must fail before the launch is reserved.
-    if let Some(fork) = &peer.fork {
-        roots::validate_fork_execution(
-            &roots::retained_storage_owner(&checkout)?,
-            fork,
-            &checkout,
-        )?;
-    }
-    // A different registration of the same native conversation on another
-    // fork could be its newer location. Preserve the original inbox.
-    if mail.peers()?.iter().any(|p| {
-        p.harness == peer.harness && p.session == peer.session && p.address != peer.address
-    }) {
-        return Ok(Some(
-            "Queued. This native session also has a registration on another checkout.".into(),
-        ));
+    if let Some(reason) = blocked_checkout(mail, &peer, &checkout)? {
+        return Ok(Some(format!("Queued. {reason}")));
     }
     let id = Uuid::now_v7();
     let search = std::env::join_paths(&route.search)?;
@@ -303,7 +383,7 @@ pub(in crate::commands) fn try_start(mail: &Mailbox, msg: &Message) -> Result<Op
 }
 
 #[cfg(target_os = "linux")]
-mod native {
+pub(in crate::commands) mod native {
     use super::*;
     use serde_json::Value;
     use stateroot_core::local_store;
@@ -393,7 +473,10 @@ mod native {
         Ok(latest.unwrap_or(original))
     }
 
-    pub(super) fn locate(peer: &Peer, checkout: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+    pub(in crate::commands) fn locate(
+        peer: &Peer,
+        checkout: &Path,
+    ) -> Result<Option<(PathBuf, PathBuf)>> {
         if Uuid::parse_str(&peer.session).is_err() {
             return Ok(None);
         }
@@ -411,11 +494,18 @@ mod native {
                     if i >= 4096 {
                         return Ok(None);
                     }
-                    let f = e?.path().join(format!("{}.jsonl", peer.session));
-                    if f.is_file() {
-                        if let Some(native_checkout) = transcript_checkout(peer, checkout, &f)? {
-                            matches.push((f, native_checkout));
-                        }
+                    let folder = e?.path();
+                    if !folder.is_dir() {
+                        continue;
+                    }
+                    let f = folder.join(format!("{}.jsonl", peer.session));
+                    if f.try_exists()? {
+                        // Even a second transcript under another checkout makes
+                        // the native --resume target ambiguous.
+                        let Some(native_checkout) = transcript_checkout(peer, checkout, &f)? else {
+                            return Ok(None);
+                        };
+                        matches.push((f, native_checkout));
                     }
                 }
                 matches

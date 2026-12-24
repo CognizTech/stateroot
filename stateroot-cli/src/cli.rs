@@ -360,8 +360,12 @@ pub enum PeerAction {
     },
     /// Queue a question for one exact peer
     Ask {
+        /// Exact peer address or delegate:<exact-id>, plan:<id>, fork:<name>, trunk:<harness>.
         to: String,
         question: String,
+        /// Request work on this approved plan in the sending checkout. The peer must confirm.
+        #[arg(long)]
+        plan: Option<String>,
         /// Requested native delivery while the peer is busy
         #[arg(long, default_value = "followup")]
         mode: stateroot_core::peers::DeliveryMode,
@@ -378,6 +382,7 @@ pub enum PeerAction {
     },
     /// Send a one-way update without requesting an answer
     Notify {
+        /// Exact peer address or local selector, including delegate:<exact-id>.
         to: String,
         text: String,
         /// Registered destination project directory. Use an exact peer address for this route.
@@ -920,6 +925,9 @@ pub enum DelegateAction {
     Status {
         /// Delegation id (prefix allowed).
         id: String,
+        /// Machine-readable worker identity and execution state without log output.
+        #[arg(long)]
+        json: bool,
     },
     /// Two-phase cancel: persist `cancelling`, stop the worker, then record
     /// `salvaged` — partial work is kept, never silently discarded.

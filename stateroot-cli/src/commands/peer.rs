@@ -42,6 +42,9 @@ pub(super) fn observed(
     };
     let mail = Mailbox::open(project)?;
     let peer = create::register(&mail, project, harness, id)?;
+    if let Err(e) = super::delegate::worker::observe(&mail, project, &peer) {
+        tracing::warn!("worker identity unavailable: {e}");
+    }
     if matches!(
         payload["hook_event_name"].as_str(),
         Some("SessionStart" | "UserPromptSubmit")
@@ -691,12 +694,35 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
             };
             let delivery_mail = destination.as_ref().map_or(&mail, |(_, target)| target);
             let one_way = matches!(action, PeerAction::Notify { .. });
+            let mut action = action;
+            if let PeerAction::Ask {
+                plan: Some(key),
+                question,
+                ..
+            } = &mut action
+            {
+                use stateroot_core::plans;
+                let (plan, body) = plans::load(&ctx.cwd, key)
+                    .filter(|(p, _)| p.id == *key)
+                    .context("supply the exact plan ID in the intended working checkout")?;
+                ensure!(
+                    matches!(plan.status.as_str(), "approved" | "active"),
+                    "plan is not open for execution"
+                );
+                let digest = plans::body_digest(&body).context("plan body unavailable")?;
+                ensure!(
+                    plan.approved_digest.as_ref().is_none_or(|d| d == &digest),
+                    "plan changed since approval"
+                );
+                *question = format!("Plan request {} in checkout {} (body SHA-256 {digest}). Read the plan there and verify scope, current revision and assignment before acting. Reply if unavailable or conflicting.\n{question}", plan.id, ctx.cwd.display());
+            }
             let (msg, kind) = match action {
                 PeerAction::Ask {
                     to,
                     question: text,
                     mode,
                     request_id,
+                    ..
                 }
                 | PeerAction::Notify {
                     to,
@@ -711,7 +737,13 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                     } else {
                         mail.start(
                             &sender,
-                            &mail.resolve_request(&sender, id, &to)?,
+                            &mail.resolve_request_with(&sender, id, &to, || {
+                                if let Some(key) = to.strip_prefix("delegate:") {
+                                    return super::delegate::worker::resolve(&ctx.cwd, &mail, key)
+                                        .map_err(std::io::Error::other);
+                                }
+                                mail.resolve_recipient(&to)
+                            })?,
                             &text,
                             id,
                             mode,

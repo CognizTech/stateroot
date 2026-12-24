@@ -335,6 +335,26 @@ For asks and notices, `fork:<name>`, `plan:<open-plan-id>`, or
 require an exact address. A retry with the same selector and request ID stays
 bound to the original recipient. A one-way `peer notify` carries no request for a reply.
 
+### Contact a previous delegate
+
+Find the delegation in the original checkout with `stateroot delegate list`.
+Inspect `stateroot delegate status <id> --json` for its execution status,
+native peer and resume evidence. Both asks and notices accept
+`delegate:<exact-id>` locally, including trunk workers addressed from a fork.
+A fresh send targets the current attempt. An exact address pins one session.
+
+```sh
+stateroot peer ask delegate:console-worker 'Confirm and execute' --plan "$plan_id" --as "$self"
+```
+
+Run this in the intended work checkout. The request includes the approved
+or active plan ID, checkout and body digest. The conversation retains its
+original checkout. Wait for acceptance before relying on execution. A plan
+request does not change assignment or fork ownership. Older Claude workers
+on Linux can be identified from a unique matching native transcript, task,
+checkout and execution window. Missing or conflicting evidence stops the
+send. A delivery receipt distinguishes a queued message from a native wake.
+
 For a cross-project notice, compare the harness and native session as well
 as the address. The same conversation can have a different address in every
 project. StateRoot refuses sends back to the sender's own native conversation.

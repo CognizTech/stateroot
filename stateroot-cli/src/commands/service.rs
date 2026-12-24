@@ -1303,7 +1303,7 @@ fn scheduler_path(path: &Path) -> Option<String> {
 /// The distribution named by a WSL host path (`\\wsl.localhost\<distro>\...`
 /// or legacy `\\wsl$\<distro>\...`). Distribution names cannot contain
 /// backslashes, so the first component after the UNC share is exact.
-fn distro_from_host_path(host_path: &str) -> Option<String> {
+pub(super) fn distro_from_host_path(host_path: &str) -> Option<String> {
     let rest = host_path
         .strip_prefix(r"\\wsl.localhost\")
         .or_else(|| host_path.strip_prefix(r"\\wsl$\"))?;

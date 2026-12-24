@@ -151,6 +151,27 @@ An assignment opens a dedicated peer. Recurrences reuse that live conversation w
 
 `schedule native [--source openclaw|hermes|codex] --json` checks the user's local sources on demand. Native jobs stay with their scheduler. On an explicit move request use `schedule move <openclaw|hermes> <native-id> --assign <harness> --preview`. Confirm the intended project, task, cadence, timezone and destination against the user's request, then repeat without `--preview`. Move only supported prompt jobs. This preserves prompt and timing with the selected receiver's native configuration. StateRoot pauses the original and verifies it before arming the project job. Leave the original paused. If interrupted inspect both records before retrying. Codex automation files are read-only here.
 
+## Returning to a worker
+
+A delegation ID addresses its current attempt. Check `delegate status <id> --json`
+for the worker address and source. A failed plan lookup cannot establish who
+worked on a dependency. Match the task and checkout. Use the verified peer
+address directly to pin a particular attempt across later reassignments.
+An unresolved or ambiguous worker requires independent evidence. Never
+fall back to a guessed native chat alias.
+
+`peer ask delegate:<id> 'Confirm and execute' --plan <exact-id> --as <self>`
+includes the sending checkout and current plan digest. Use an approved or
+active plan there. Check the plan, ownership, dependencies and current body
+before working. The recipient resumes in its original checkout. Use the
+requested checkout for the new work only if the assignment allows it.
+This request neither moves a fork nor overrides another executor. Reply
+with acceptance or a specific conflict. Keep the exchange ID for follow-up.
+
+Claude Code can require a one-time permission prompt in a fresh profile.
+If a reopen launch stalls, inspect the attached terminal and report any
+native prompt. A launch receipt alone does not prove presentation.
+
 ## Closed native conversations
 
 A newly addressed peer exchange or due scheduled occurrence first uses the

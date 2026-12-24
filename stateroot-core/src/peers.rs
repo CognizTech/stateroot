@@ -213,6 +213,13 @@ impl Mailbox {
         self.directory.join("launches").join(format!("{id}.json"))
     }
 
+    /// A fresh ID per delegation attempt, shared across this project's worktrees.
+    pub fn worker_path(&self, launch: Uuid) -> PathBuf {
+        self.directory
+            .join("workers")
+            .join(format!("{launch}.json"))
+    }
+
     fn address(&self, harness: &str, session: &str, fork: Option<&str>) -> String {
         Self::project_address(&self.project_id, harness, session, fork)
     }
@@ -539,7 +546,7 @@ impl Mailbox {
                 ));
             }
         }
-        found.ok_or_else(|| io::Error::other("no registered session matches; inspect peer list"))
+        found.ok_or_else(|| io::Error::other("no registered session matches; inspect peer list. A plan assignment alone does not identify a conversation. For delegated work inspect delegate status <id> --json and use delegate:<exact-id>. Never guess a recipient."))
     }
 
     /// Pin a symbolic recipient before enqueue so retrying the same operation
@@ -549,6 +556,19 @@ impl Mailbox {
         sender: &Peer,
         request: Uuid,
         selector: &str,
+    ) -> io::Result<String> {
+        self.resolve_request_with(sender, request, selector, || {
+            self.resolve_recipient(selector)
+        })
+    }
+
+    /// Resolve only on first send. A retry must never follow a reassigned worker.
+    pub fn resolve_request_with(
+        &self,
+        sender: &Peer,
+        request: Uuid,
+        selector: &str,
+        resolve: impl FnOnce() -> io::Result<Peer>,
     ) -> io::Result<String> {
         if valid_address(selector) {
             return Ok(selector.to_owned());
@@ -564,7 +584,7 @@ impl Mailbox {
         if let Some(address) = read::<String>(&path)? {
             return Ok(address);
         }
-        let address = self.resolve_recipient(selector)?.address;
+        let address = resolve()?.address;
         safe_io::atomic_replace_json(&path, &serde_json::to_value(&address)?)?;
         Ok(address)
     }
