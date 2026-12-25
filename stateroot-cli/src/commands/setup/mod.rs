@@ -78,11 +78,10 @@ pub struct WizardCtx {
     pub home: PathBuf,
     /// When true, sections record planned writes instead of performing them.
     pub dry_run: bool,
-    /// Effective depth.
-    pub depth: Depth,
     /// True for `--yes`, `--config`, or a non-tty stdin: sections must not
     /// block on open-ended waits (the fire drill prints and skips instead).
     pub non_interactive: bool,
+    pub integrations_saved: bool,
     /// Recap of writes performed/planned (section: action lines).
     pub recap: Vec<(&'static str, Vec<String>)>,
 }
@@ -381,8 +380,8 @@ pub async fn run(core: Ctx, options: WizardOptions) -> Result<()> {
         core,
         home,
         dry_run: options.dry_run,
-        depth,
         non_interactive,
+        integrations_saved: false,
         recap: Vec::new(),
     };
     let mut prompter = build_prompter(&options)?;
@@ -437,6 +436,15 @@ pub async fn run(core: Ctx, options: WizardOptions) -> Result<()> {
         ctx.record(section.id(), actions);
     }
 
+    if ctx.integrations_saved {
+        super::install::seed_product_skill(&ctx.home)?;
+        stateroot_core::skill_federation::refresh_product_projections(&ctx.home, None)
+            .map_err(anyhow::Error::msg)?;
+        super::service::ensure_installed(&ctx.core, false);
+        if let Some(Err(err)) = super::update_schedule::ensure_registered(&ctx.core) {
+            note!("Could not register scheduled updates: {err}");
+        }
+    }
     println!();
     if options.dry_run {
         println!("dry-run — planned writes (nothing was touched):");

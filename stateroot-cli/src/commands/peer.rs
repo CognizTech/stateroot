@@ -10,6 +10,7 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
+mod codebuddy;
 pub(super) mod create;
 pub(super) mod reopen;
 
@@ -341,6 +342,9 @@ pub(super) fn cross_project_prompt(
 
 pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'static str>> {
     let recipient = mail.resolve_recipient(&msg.to)?;
+    if recipient.harness == "codebuddy" {
+        return codebuddy::wake(mail, &recipient, msg).await;
+    }
     if recipient.harness == "claude" {
         return Ok(
             super::peer_claude::signal(mail, msg)?.or_else(|| hook_delivery_detail("claude"))

@@ -264,7 +264,7 @@ Start a fresh conversation after installing or updating StateRoot. If the app as
 | Client | Local integration |
 |---|---|
 | ChatGPT Work | Uses the Codex hooks when the runtime exposes them. Project instructions give the agent a fallback for loading context, capturing the prompt and registering the exact thread. |
-| WorkBuddy AI | Setup merges native hooks in the WorkBuddy profile and installs the StateRoot skill. |
+| WorkBuddy AI | Setup merges native hooks and MCP in the WorkBuddy profile and installs the StateRoot skill. Explicit resume reads the native session ID. |
 | Kimi Work | Setup projects the skill into the detected desktop profile. Use the native plugin package for lifecycle hooks and project MCP. |
 | Claude Cowork | Use a local plugin package with a runtime that can reach the CLI and checkout. A remote VM may only have the skill. |
 
@@ -1884,7 +1884,13 @@ quoted `stateroot.exe` paths with spaces/Unicode resolve correctly).
 result of the pass; human progress (including daily update scheduling and
 VS Code/Cursor reconciliation) moves to stderr, and a partial install
 is explicit in the document rather than a prose summary. `stateroot init`
-closes with the one-line integration summary. The editor setup flow
+closes with the one-line integration summary. Manual `stateroot setup` selects detected harnesses by default, including desktop profiles. Deselect a row to opt out of integration and automatic repair. Run setup again to re-enable it. Self-update runs the new installer with the saved exclusions.
+
+The extension initializes trusted workspace folders after CLI setup, including folders opened later. A project already inside a StateRoot checkout keeps that checkout. A new agent conversation can then receive the digest.
+
+CodeBuddy IDE 5+ can use `buddycn --acp` or `buddy --acp` for peer communication. The IDE must advertise the necessary session operations. A saved handoff remains available when a native route cannot confirm delivery.
+
+The editor setup flow
 consumes `install --json`: a partial integration fails without a Ready
 receipt, a no-agent machine is an explicit CLI-only success, and the
 human `Installed for:` summary fallback runs only when the CLI provably

@@ -10,6 +10,12 @@ use stateroot_core::{
 use std::io::{Read, Write};
 
 pub fn resolve_harness(request: Option<&str>) -> Option<&str> {
+    if matches!(request, None | Some("codebuddy"))
+        && std::env::var_os("WORKBUDDY_CONFIG_DIR").is_some_and(|v| !v.is_empty())
+        && std::env::var_os("CODEBUDDY_SESSION_ID").is_some()
+    {
+        return Some("workbuddy");
+    }
     if matches!(request, None | Some("codex" | "codex_work_desktop")) && registry::codex_work() {
         Some("chatgpt-work")
     } else {
@@ -33,6 +39,18 @@ pub fn session(harness: Option<&str>, supplied: Option<&str>) -> Result<Option<S
             !id.trim().is_empty() && id.trim() == id && id != "unknown" && !id.starts_with("anon-"),
             "provide an exact native session id"
         );
+    }
+    if harness == Some("workbuddy") {
+        if let Some(id) = std::env::var("CODEBUDDY_SESSION_ID")
+            .ok()
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        {
+            ensure!(
+                supplied.is_none_or(|s| s == id),
+                "requested session differs from this WorkBuddy conversation"
+            );
+            return Ok(Some(id));
+        }
     }
     if harness == Some("chatgpt-work") {
         if let Some(thread) = work_thread() {

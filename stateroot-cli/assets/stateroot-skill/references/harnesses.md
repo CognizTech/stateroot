@@ -98,7 +98,13 @@ Claude settings file with the intended provider and credentials.
 - MCP uses OpenCode's native command array. StateRoot keeps `mcp.servers` in existing native V2 configs and uses the V1-compatible `mcp` map otherwise. V2 accepts both formats. The installer removes the obsolete StateRoot entry under `mcpServers` and backs up an existing file before changing it.
 - Doctor reports a complete install as `configured` until a hook records digest delivery in that project. Use `stateroot resume --harness opencode` if the digest is missing.
 
+## WorkBuddy
+
+The WorkBuddy profile receives hooks, instructions, the managed skill and a StateRoot entry in `mcp.json`. Desktop processes may export both profile variables. Keep the native WorkBuddy identity. If hooks are missing, run `stateroot resume --harness workbuddy` from the intended project. Verify session-specific delivery with doctor.
+
 ## CodeBuddy
+
+For an existing IDE conversation, StateRoot checks the registered session ID and checkout using ACP on supported 5+ installations. For a fresh peer the standalone CLI takes priority, followed by IDE ACP. Never alias an IDE launcher to the standalone CLI. If the IDE cannot confirm the session, keep the handoff and report the pending delivery.
 
 - Global instruction block: `~/.codebuddy/CODEBUDDY.md`; the project convenience block in `AGENTS.md` is also native fallback memory when no project `CODEBUDDY.md` exists.
 - Hooks: `.codebuddy/settings.json` under the native home, relocated by `CODEBUDDY_CONFIG_DIR`. `SessionStart`, `UserPromptSubmit`, and `PreCompact` inject native `hookSpecificOutput.additionalContext`; `PostCompact` only records evidence.

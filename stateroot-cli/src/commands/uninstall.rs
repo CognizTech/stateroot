@@ -43,6 +43,60 @@ fn remove_path(path: &Path) -> bool {
     }
 }
 
+fn remove_owned_skills(home: &Path, id: &str) -> Result<()> {
+    let rel = match id {
+        "workbuddy" => ".workbuddy-ai/skills",
+        "codebuddy" => ".codebuddy/skills",
+        "kimi-work" => "AppData/Roaming/kimi-desktop/daimon-share/daimon/skills",
+        _ => return Ok(()),
+    };
+    let root = core::paths::resolve_registry_path(home, id, rel);
+    for slug in ["stateroot", "stateroot-skill-router", "stateroot-dot"] {
+        let dir = root.join(slug);
+        if std::fs::read(dir.join(".stateroot-projection.json"))
+            .ok()
+            .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
+            .is_some_and(|v| v["managed_by"] == "stateroot" && v["slug"] == slug)
+            && !dir.is_symlink()
+        {
+            std::fs::remove_dir_all(dir)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn remove_adapter(home: &Path, quirk: &registry::HarnessQuirk) {
+    if let Err(err) = remove_owned_skills(home, quirk.id) {
+        note!("  ! {} skill removal failed: {err:#}", quirk.id);
+    }
+    let mut actions: Vec<String> = Vec::new();
+    match core::hooks::remove_hooks(home, quirk) {
+        Ok(removed) => actions.extend(removed),
+        Err(err) => note!("  ! {} hook removal failed: {err:#}", quirk.id),
+    }
+    for file in core::paths::instruction_file_candidates(home, quirk) {
+        match core::remove_marked_block(&file) {
+            Ok(true) => actions.push(format!("block removed ({})", file.display())),
+            Ok(false) => {}
+            Err(err) => note!("  ! {} block removal failed: {err:#}", quirk.id),
+        }
+    }
+    if let Some(target) = quirk.mcp {
+        match core::uninstall_quirk_mcp(home, quirk) {
+            Ok(true) => actions.push(format!("MCP registration removed ({})", target.path)),
+            Ok(false) => {}
+            Err(err) => note!("  ! {} MCP removal failed: {err:#}", quirk.id),
+        }
+    }
+    match core::plugins::uninstall_ts_plugin(home, quirk) {
+        Ok(lines) => actions.extend(lines),
+        Err(err) => note!("  ! {} plugin removal failed: {err:#}", quirk.id),
+    }
+    for action in &actions {
+        println!("  {}: {action}", quirk.id);
+    }
+}
+
 fn remove_harness_registrations(ctx: &Ctx, home: &Path) -> Result<()> {
     // Restore delegated launchers before removing the executable they use.
     // Only harness configuration is touched, not project store contents.
@@ -62,56 +116,11 @@ fn remove_harness_registrations(ctx: &Ctx, home: &Path) -> Result<()> {
     if restored > 0 {
         println!("  restored {restored} native MCP launchers");
     }
-    for (id, rel) in [
-        ("workbuddy", ".workbuddy-ai/skills"),
-        (
-            "kimi-work",
-            "AppData/Roaming/kimi-desktop/daimon-share/daimon/skills",
-        ),
-    ] {
-        let root = core::paths::resolve_registry_path(home, id, rel);
-        for slug in ["stateroot", "stateroot-skill-router", "stateroot-dot"] {
-            let dir = root.join(slug);
-            if std::fs::read(dir.join(".stateroot-projection.json"))
-                .ok()
-                .and_then(|v| serde_json::from_slice::<serde_json::Value>(&v).ok())
-                .is_some_and(|v| v["managed_by"] == "stateroot" && v["slug"] == slug)
-                && !dir.is_symlink()
-            {
-                std::fs::remove_dir_all(dir)?;
-            }
-        }
-    }
     // Every registered adapter (not just detected ones — leftovers from
     // older installs must go too). These paths are shared with the legacy
     // monorepo CLI, so its registrations are removed as well.
     for quirk in registry::adapters() {
-        let mut actions: Vec<String> = Vec::new();
-        match core::hooks::remove_hooks(home, quirk) {
-            Ok(removed) => actions.extend(removed),
-            Err(err) => note!("  ! {} hook removal failed: {err:#}", quirk.id),
-        }
-        for file in core::paths::instruction_file_candidates(home, quirk) {
-            match core::remove_marked_block(&file) {
-                Ok(true) => actions.push(format!("block removed ({})", file.display())),
-                Ok(false) => {}
-                Err(err) => note!("  ! {} block removal failed: {err:#}", quirk.id),
-            }
-        }
-        if let Some(target) = quirk.mcp {
-            match core::uninstall_quirk_mcp(home, quirk) {
-                Ok(true) => actions.push(format!("MCP registration removed ({})", target.path)),
-                Ok(false) => {}
-                Err(err) => note!("  ! {} MCP removal failed: {err:#}", quirk.id),
-            }
-        }
-        match core::plugins::uninstall_ts_plugin(home, quirk) {
-            Ok(lines) => actions.extend(lines),
-            Err(err) => note!("  ! {} plugin removal failed: {err:#}", quirk.id),
-        }
-        for action in &actions {
-            println!("  {}: {action}", quirk.id);
-        }
+        remove_adapter(home, quirk);
     }
     // Claude extras (skill copy + slash stub) — legacy spec surface.
     for path in core::paths::claude_extras_candidates(home) {

@@ -127,22 +127,29 @@ pub(super) fn native(name: &str, entry: &Value) -> Option<Value> {
 /// access to another harness's tools just because it was selected in setup.
 pub fn optimize_installed(home: &Path, selected: &[String]) -> Result<usize, String> {
     let selected: Vec<_> = selected.iter().map(|h| normalize_harness(h)).collect();
-    change_existing(home, None, Some(&selected))
+    change_existing(home, None, Some(&selected), !mcp_mode_full())
 }
 
 /// With a checkout, only restore that checkout's launchers. Removing one
 /// project must not affect another project's global configuration.
 pub fn restore_proxies(home: &Path, project: Option<&Path>) -> Result<usize, String> {
-    change_existing(home, project, None)
+    change_existing(home, project, None, false)
+}
+
+/// Reverse only the launchers owned by integrations the user disabled.
+pub fn restore_excluded(home: &Path, excluded: &[String]) -> Result<usize, String> {
+    let ids: Vec<_> = excluded.iter().map(|h| normalize_harness(h)).collect();
+    change_existing(home, None, Some(&ids), false)
 }
 
 fn change_existing(
     home: &Path,
     project: Option<&Path>,
     selected: Option<&[String]>,
+    compact: bool,
 ) -> Result<usize, String> {
     let mut count = 0;
-    let compact = selected.is_some() && !mcp_mode_full();
+
     for (harness, scope, path, target) in collect_targets(home, project)? {
         if (scope == "project") != project.is_some()
             || is_cloud_projection_harness(&harness)

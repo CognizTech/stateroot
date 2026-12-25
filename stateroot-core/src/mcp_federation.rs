@@ -22,7 +22,7 @@ use crate::harness_install::{
 use crate::skill_federation::{load_registry, normalize_harness, McpConfigTarget};
 
 mod activation;
-pub use activation::{mcp_mode_full, optimize_installed, restore_proxies};
+pub use activation::{mcp_mode_full, optimize_installed, restore_excluded, restore_proxies};
 
 const SCHEMA_VERSION: &str = "stateroot.mcp_federation.v1";
 const PROJECTIONS_SCHEMA: &str = "stateroot.mcp_projections.v1";

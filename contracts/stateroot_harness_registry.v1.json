@@ -157,7 +157,8 @@
       "tier": "A",
       "detect": [
         ".workbuddy-ai",
-        ".workbuddy/settings.json"
+        ".workbuddy/settings.json",
+        "AppData/Local/Programs/WorkBuddy/WorkBuddy.exe"
       ],
       "detect_cmds": [],
       "skill_source_roots": {
@@ -186,7 +187,7 @@
         "planning"
       ],
       "mcp_config": {
-        "global": [],
+        "global": [{"path": ".workbuddy-ai/mcp.json", "shape": "mcpServers"}],
         "project": []
       }
     },
@@ -549,12 +550,17 @@
       "framing": "CodeBuddy harness: preserve native session evidence, injected context, and verification results.",
       "tier": "A",
       "detect": [
-        ".codebuddy"
+        ".codebuddy",
+        "AppData/Local/Programs/CodeBuddy/CodeBuddy.exe",
+        "AppData/Local/Programs/CodeBuddy CN/bin/buddycn.cmd",
+        "AppData/Local/Programs/CodeBuddyCN/bin/buddycn.cmd"
       ],
       "detect_cmds": [
         "codebuddy",
         "codebuddy-code",
-        "cbc"
+        "cbc",
+        "buddycn",
+        "buddy"
       ],
       "skill_source_roots": {
         "global": [

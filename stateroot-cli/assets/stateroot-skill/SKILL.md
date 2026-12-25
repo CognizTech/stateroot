@@ -201,6 +201,8 @@ Use `stateroot schedule native --json` to inspect existing jobs. Only move a spe
 
 ### Desktop conversations
 
+Setup selects all detected harnesses by default. Preserve explicit exclusions on repair and updates. In WorkBuddy, use `stateroot resume --harness workbuddy` when hooks are absent. It reads the native `CODEBUDDY_SESSION_ID`. Verify the open project and start a fresh conversation after setup. For CodeBuddy IDE 5+ use the verified ACP route for a specific conversation. Check delivery before reporting receipt. See [harness details](references/harnesses.md#codebuddy).
+
 ChatGPT Work (`CODEX_INTERNAL_ORIGINATOR_OVERRIDE=codex_work_desktop`) uses `chatgpt-work`. Other desktop IDs are `workbuddy`, `kimi-work` and `claude-cowork`. A connected Dot has its own identity. Use the exact local project. Where native hooks run, consume their digest and incoming messages normally. In a hookless Work thread follow the managed AGENTS.md rule. For other hookless clients with an exact ID, use `stateroot resume --harness <desktop-id> --session <native-id>` and supply the user prompt via `--prompt-stdin` when available. Never invent a conversation ID or send system instructions as a user prompt. Without an ID resume still works, with no directed mailbox.
 
 Check `stateroot doctor --harness <desktop-id> --session <native-id> --json` for the exact conversation. In ChatGPT Work `stateroot doctor --json` selects the current thread automatically. Report queued mail as pending until presented. Checkpoint success alone does not prove Git snapshot success. See [desktop integration](references/protocol.md#desktop-clients).

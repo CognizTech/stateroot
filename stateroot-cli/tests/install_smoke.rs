@@ -441,6 +441,18 @@ fn desktop_session_evidence_is_scoped_and_resume_preserves_exact_mail() {
     };
     mut_cmd(config.path(), id).arg("init").assert().success();
     mut_cmd(config.path(), id).arg("install").assert().success();
+    assert_eq!(
+        read_json(&wb.join("mcp.json"))["mcpServers"]["stateroot"]["args"][0],
+        "mcp-stdio"
+    );
+    let mut workbuddy = mut_cmd(config.path(), id);
+    let resume = workbuddy
+        .env_remove("CODEX_INTERNAL_ORIGINATOR_OVERRIDE")
+        .env("CODEBUDDY_SESSION_ID", sibling)
+        .args(["resume", "--harness", "workbuddy"])
+        .assert()
+        .success();
+    assert!(String::from_utf8_lossy(&resume.get_output().stdout).contains(sibling));
     let settings = read_json(&wb.join("settings.json"));
     assert_eq!(settings["keep"], true);
     assert!(

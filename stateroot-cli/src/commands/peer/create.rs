@@ -261,6 +261,28 @@ pub(super) fn host(ctx: &Ctx, mail: &Mailbox, id: Uuid) -> Result<()> {
         native_ctx.cwd = item.checkout.clone();
         let ctx = &native_ctx;
         harness::with_execution(ctx, |env| {
+            if item.harness == "codebuddy" && !item.reopen && native("codebuddy").is_err() {
+                let launcher =
+                    super::codebuddy::editor().context("CodeBuddy IDE 5+ launcher unavailable")?;
+                return tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        let mut client = super::codebuddy::Client::open(
+                            &launcher,
+                            super::codebuddy::workspace(&ctx.cwd),
+                            env,
+                        )
+                        .await?;
+                        let session = client
+                            .new_session(super::codebuddy::workspace(&ctx.cwd))
+                            .await?;
+                        let peer = bind_launch(mail, &ctx.cwd, "codebuddy", &session, id, &ticket)?;
+                        let launch = Launch::read(mail, id)?;
+                        let thread = launch.thread.context("opening message unavailable")?;
+                        let message = mail.thread(&thread)?.question.message;
+                        client.deliver(mail, &peer, &message).await
+                    })
+                });
+            }
             let mut cmd = native(&item.harness)?;
             let prompt = if item.reopen { RESUME_PROMPT } else { PROMPT };
             cmd.env(START, format!("{id}:{ticket}")).envs(env);
@@ -346,6 +368,17 @@ pub(crate) fn register(mail: &Mailbox, dir: &Path, harness: &str, session: &str)
     else {
         return Ok(mail.join(harness, session)?);
     };
+    bind_launch(mail, dir, harness, session, id, ticket)
+}
+
+fn bind_launch(
+    mail: &Mailbox,
+    dir: &Path,
+    harness: &str,
+    session: &str,
+    id: Uuid,
+    ticket: &str,
+) -> Result<Peer> {
     // Once bound, subsequent hooks only need the ordinary peer registration.
     if !mail.launch_path(id).is_file() || Launch::read(mail, id)?.state != "starting" {
         return Ok(mail.join(harness, session)?);
@@ -555,8 +588,10 @@ pub(in crate::commands) fn launch(
             );
             return status(mail, id);
         }
-        if search.is_none() {
-            native(&target)?;
+        if search.is_none() && !(target == "codebuddy" && super::codebuddy::editor().is_some()) {
+            native(&target).with_context(|| if target=="codebuddy" {
+                "Install CodeBuddy Code CLI or CodeBuddy IDE 5+ with ACP, or open this project and receive the handoff in an existing conversation".to_owned()
+            } else {format!("launching {target}")})?;
         }
         let dir = if fork == from.fork {
             ctx.cwd.clone()

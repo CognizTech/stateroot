@@ -44,7 +44,7 @@ import { readParallelWork, type LineageProjection } from "./parallelWork";
 import { isStaleIntegrationCli, parseMergeAttempt, type MergeAttempt } from "./mergeAttempt";
 import { WorkbenchPanel } from "./workbench";
 import { singleFlight, StoreRefresh } from "./refresh";
-import { projectRoot } from "./project";
+import { projectRoot, needsProjectInit } from "./project";
 import { selectedPlan, storeChange, type StoreState } from "./storeReader";
 import { terminalPathUpdater } from "./terminalPath";
 import { MARKER_KEY, previousVersion } from "./installPing";
@@ -1312,7 +1312,12 @@ export function activate(context: vscode.ExtensionContext) {
     if (store || projectRoot()) reconcile();
   }, 60_000);
   context.subscriptions.push(watcher, reader, status, output,
-    vscode.workspace.onDidChangeWorkspaceFolders(() => { reconcile(); void refreshLive(); }),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      reconcile();
+      void refreshLive();
+      void runSetup();
+    }),
+    vscode.workspace.onDidGrantWorkspaceTrust(() => { void runSetup(); }),
     vscode.window.onDidChangeWindowState(state => { if (state.focused) reconcile(); }),
     { dispose: () => {
       if (poll) clearInterval(poll);
@@ -1409,6 +1414,7 @@ export function activate(context: vscode.ExtensionContext) {
           }));
         }
         void flushQueue(context.globalState);
+        let ready: SetupState | undefined;
         const binary = await ensureSetup({
           state: context.globalState,
           extensionVersion: extVersion,
@@ -1430,7 +1436,13 @@ export function activate(context: vscode.ExtensionContext) {
             output.appendLine(text);
             return text;
           },
-          report: (state) => { setup = state; push(); },
+          report: (state) => {
+            if (state.phase === "ready") ready = state;
+            setup = state.phase === "ready" && vscode.workspace.isTrusted && vscode.workspace.workspaceFolders?.length
+              ? { ...state, phase: "connecting", detail: "Checking workspace projects…" }
+              : state;
+            push();
+          },
         });
         useCli(binary);
         // Identity linking is durable: a resolved editor→CLI link is reused
@@ -1449,6 +1461,28 @@ export function activate(context: vscode.ExtensionContext) {
             return undefined;
           }
         });
+        // A global installation receipt says nothing about the current workspace.
+        if (vscode.workspace.isTrusted) {
+          const failures: string[] = [];
+          const folders = [...(vscode.workspace.workspaceFolders ?? [])]
+            .filter(f => ["file", "vscode-remote"].includes(f.uri.scheme))
+            .sort((a, b) => a.uri.fsPath.length - b.uri.fsPath.length);
+          for (const workspace of folders) {
+            const dir = workspace.uri.fsPath;
+            if (!await needsProjectInit(dir)) continue;
+            output.appendLine("Initializing StateRoot project in " + dir);
+            const result = await runCliReport(["init"], dir, output, 60_000, {
+              allowInstall: false, notifyOnError: false,
+            });
+            if (result === undefined || !fs.existsSync(path.join(dir, STORE, "manifest.json"))) {
+              failures.push(dir);
+            }
+          }
+          reconcile();
+          if (failures.length) throw new Error("Project initialization failed in " + failures.join(", "));
+          if (folder) void maybeOfferCopilotHooks(context, folder.uri.fsPath, output);
+        }
+        if (ready) { setup = ready; push(); }
         if (recoveryStarted) {
           await enqueue(context.globalState, buildEvent(editorId, "setup_finished", extVersion, host, {
             profile_class: firstCohort,
@@ -1458,20 +1492,6 @@ export function activate(context: vscode.ExtensionContext) {
             install_id: installId,
           }));
         }
-        if ((!available || retry) && folder && !fs.existsSync(path.join(folder.uri.fsPath, STORE, "manifest.json"))) {
-          const result = await runCliReport(["init"], folder.uri.fsPath, output, 60_000);
-          if (result === undefined) {
-            void vscode.window.showErrorMessage(
-              "StateRoot CLI is ready, but project initialization failed. Retry Initialize from the command palette.",
-              "Retry"
-            ).then(pick => {
-              if (pick === "Retry") void vscode.commands.executeCommand("stateroot.init");
-            });
-          } else {
-            void vscode.commands.executeCommand("stateroot.overview.focus");
-          }
-        }
-        if (folder) void maybeOfferCopilotHooks(context, folder.uri.fsPath, output);
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         setup = { phase: "error", detail };

@@ -3,16 +3,8 @@
 //! explicit finalize gate before any write, then the same `install_spec`
 //! machinery as `stateroot install`.
 //!
-//! Picker rows show their evidence: a binary-backed harness reads
-//! `claude (… · binary)`, a config-dir leftover reads
-//! `gemini (… · config only, binary not found)` and starts UNCHECKED — a
-//! `~/.gemini` folder without the gemini binary must not auto-select.
-//!
-//! Checklist keys (dialoguer MultiSelect builtins): `space` toggles one row,
-//! `a` toggles all/none, `enter` confirms. Non-interactive runs (`--yes`,
-//! `--config`, no tty) accept the defaults — binary rows only — and skip the
-//! finalize gate; scripted keys: `harnesses.picked`, `harnesses.finalize`,
-//! `harnesses.finalize.retry`.
+//! Every detected adapter starts selected unless explicitly excluded.
+//! Confirmed choices persist across installer and self-update passes.
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -22,7 +14,7 @@ use stateroot_core::harness_install::registry::{self, HarnessQuirk};
 use super::super::install::{
     all_specs, install_spec, render_one_agent_block, HarnessSpec, InstallToggles,
 };
-use super::{Depth, Prompter, WizardCtx, WizardSection};
+use super::{Prompter, WizardCtx, WizardSection};
 
 /// Hooks column in the harnesses picker: native (Tier A), plugin (Tier B), none.
 enum HooksKind {
@@ -175,8 +167,9 @@ impl WizardSection for HarnessesSection {
         "Harness integration (global blocks + MCP)"
     }
 
-    async fn is_configured(&self, ctx: &WizardCtx) -> Result<bool> {
-        Ok(!ctx.core.config.installed_harnesses.is_empty())
+    async fn is_configured(&self, _ctx: &WizardCtx) -> Result<bool> {
+        // Re-evaluate newly installed desktop clients on every setup.
+        Ok(false)
     }
 
     async fn run(&self, ctx: &mut WizardCtx, prompter: &mut dyn Prompter) -> Result<Vec<String>> {
@@ -186,11 +179,10 @@ impl WizardSection for HarnessesSection {
         }
 
         let labels: Vec<String> = rows.iter().map(row_label).collect();
-        // Pre-check binary-backed rows only; config leftovers start unchecked.
-        let preselect: Vec<bool> = match ctx.depth {
-            Depth::BlankSlate => vec![false; rows.len()],
-            _ => rows.iter().map(|r| r.detection.binary_found).collect(),
-        };
+        let preselect: Vec<bool> = rows
+            .iter()
+            .map(|row| ctx.core.config.integrates(row.quirk.id))
+            .collect();
         println!("space: toggle · a: all/none · enter: confirm");
 
         // Checklist + explicit finalize gate. Interactive runs get one retry
@@ -207,11 +199,16 @@ impl WizardSection for HarnessesSection {
                     &preselect,
                 )
                 .await?;
-            if picked.is_empty() {
-                return Ok(vec!["no harnesses selected".to_string()]);
-            }
             let chosen: Vec<&PickRow> = picked.iter().map(|&i| &rows[i]).collect();
             print_write_plan(&ctx.home, &chosen);
+            for (index, row) in rows.iter().enumerate() {
+                if !picked.contains(&index) && preselect[index] {
+                    println!(
+                        "  {}: disable StateRoot integration and automatic repair",
+                        row.quirk.id
+                    );
+                }
+            }
             if ctx.non_interactive {
                 break picked;
             }
@@ -236,7 +233,7 @@ impl WizardSection for HarnessesSection {
 
         let mut actions: Vec<String> = Vec::new();
         let mut installed: Vec<String> = Vec::new();
-        for idx in picked {
+        for &idx in &picked {
             let row = &rows[idx];
             // Selected harnesses install with all components on — no
             // per-component interrogation (user direction: "once a harness is
@@ -292,8 +289,29 @@ impl WizardSection for HarnessesSection {
                 actions.push(format!("warning: MCP optimization incomplete: {error}"));
             }
             let mut config = ctx.core.config.clone();
+            for (index, row) in rows.iter().enumerate() {
+                let id = row.quirk.id;
+                config.excluded_harnesses.retain(|h| h != id);
+                if !picked.contains(&index) {
+                    config.excluded_harnesses.push(id.to_owned());
+                }
+            }
             config.installed_harnesses = installed.clone();
             stateroot_core::config::save_config(&ctx.core.config_dir, &config)?;
+            ctx.core.config = config;
+            ctx.integrations_saved = true;
+            if !ctx.core.config.excluded_harnesses.is_empty() {
+                stateroot_core::mcp_federation::restore_excluded(
+                    &ctx.home,
+                    &ctx.core.config.excluded_harnesses,
+                )
+                .map_err(anyhow::Error::msg)?;
+            }
+            for (index, row) in rows.iter().enumerate() {
+                if !picked.contains(&index) && preselect[index] {
+                    super::super::uninstall::remove_adapter(&ctx.home, row.quirk);
+                }
+            }
             actions.push(format!(
                 "recorded installed_harnesses: {}",
                 installed.join(", ")
@@ -348,8 +366,8 @@ mod tests {
             },
             home: home.to_path_buf(),
             dry_run: false,
-            depth: Depth::Quick,
             non_interactive,
+            integrations_saved: false,
             recap: Vec::new(),
         }
     }
@@ -371,7 +389,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn yes_mode_preselects_binary_rows_only() {
+    async fn yes_mode_selects_binary_and_configuration_markers() {
         let home = seeded_home();
         let cwd = tempfile::tempdir().expect("cwd");
         let config_dir = tempfile::tempdir().expect("config");
@@ -386,11 +404,12 @@ mod tests {
             .expect("section run");
 
         let installed = saved_installed(config_dir.path());
-        assert_eq!(installed, vec!["codex".to_string()], "actions: {actions:?}");
-        // codex was installed (hooks written); the config-only gemini row was
-        // not auto-selected despite its ~/.gemini leftover.
+        assert!(
+            installed.iter().any(|v| v == "codex") && installed.iter().any(|v| v == "gemini"),
+            "{actions:?}"
+        );
         assert!(home.path().join(".codex/hooks.json").exists());
-        assert!(!home.path().join(".gemini/GEMINI.md").exists());
+        assert!(home.path().join(".gemini/GEMINI.md").exists());
         // The plan/report calls the leftover out honestly.
         let joined = actions.join("\n");
         assert!(joined.contains("codex"), "actions: {joined}");
@@ -475,6 +494,11 @@ mod tests {
             vec!["codex".to_string()]
         );
         assert!(home.path().join(".codex/hooks.json").exists());
+        let mut defaults = ScriptedPrompter::new();
+        section.run(&mut ctx, &mut defaults).await.unwrap();
+        let config = stateroot_core::config::load_config(config_dir.path()).unwrap();
+        assert!(!config.integrates("gemini"));
+        assert_eq!(config.installed_harnesses, ["codex"]);
     }
 
     #[tokio::test]

@@ -919,7 +919,13 @@ pub fn integration_health(
     }
 
     let mut rows = Vec::new();
+    let config = crate::config::config_dir()
+        .and_then(|dir| crate::config::load_config(&dir))
+        .ok();
     for quirk in registry::adapters() {
+        if config.as_ref().is_some_and(|c| !c.integrates(quirk.id)) {
+            continue;
+        }
         let empty = detect::Detection {
             id: quirk.id.to_string(),
             binary_found: false,

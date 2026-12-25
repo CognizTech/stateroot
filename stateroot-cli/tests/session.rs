@@ -2259,3 +2259,84 @@ shift
         format!("{}\n", native_dir.display()).repeat(3)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn codebuddy_editor_binds_new_session_and_checks_checkout_before_followup() {
+    use serde_json::{json, Value};
+    use std::os::unix::fs::PermissionsExt;
+    let (config, home) = homes();
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    init_project(config.path(), home.path(), &project);
+    let bin = temp.path().join("bin");
+    let app = temp.path().join("resources/app");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("product.json"),
+        json!({"applicationName":"buddycn","genieVersion":"5.0.0"}).to_string(),
+    )
+    .unwrap();
+    let launcher = bin.join("buddycn");
+    std::fs::write(&launcher,r#"#!/bin/sh
+set -eu
+test "$1" = --acp
+i=0
+while read -r request; do
+  i=$((i+1))
+  case "$request" in
+    *initialize*) result='{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}}' ;;
+    *session/new*) result='{"sessionId":"worker"}' ;;
+    *session/list*) result="$SESSION_LIST" ;;
+    *session/load*) result='{}' ;;
+    *session/prompt*) printf '%s\n' "$request" >> prompts; result='{"stopReason":"end_turn"}' ;;
+    *) exit 2 ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$i" "$result"
+done
+"#).unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str], cwd: &Path| -> Value {
+        let result = stateroot(config.path(), home.path(), &project)
+            .env(
+                "PATH",
+                std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                    .unwrap(),
+            )
+            .env(
+                "SESSION_LIST",
+                json!({"sessions":[{"sessionId":"worker","cwd":cwd}]}).to_string(),
+            )
+            .arg("peer")
+            .args(args)
+            .arg("--json")
+            .assert()
+            .success();
+        serde_json::from_slice(&result.get_output().stdout).unwrap()
+    };
+    let me = run(
+        &["join", "--harness", "workbuddy", "--session", "desktop"],
+        &project,
+    );
+    let sender = me["peer"]["address"].as_str().unwrap();
+    let created = run(
+        &[
+            "create",
+            "--to",
+            "codebuddy",
+            "--foreground",
+            "--as",
+            sender,
+            "opening",
+        ],
+        &project,
+    );
+    assert_eq!(created["delivery_state"], "presented");
+    let ask = ["ask", "trunk:codebuddy", "--as", sender, "followup"];
+    assert_eq!(run(&ask, &project)["presented"], true);
+    assert_eq!(run(&ask, temp.path())["presented"], false);
+    let prompts = std::fs::read_to_string(project.join("prompts")).unwrap();
+    assert_eq!(prompts.lines().count(), 2);
+    assert!(prompts.contains("opening") && prompts.contains("followup"));
+}

@@ -2014,8 +2014,11 @@ fn project_product_adapters(
     });
 
     let reg = load_registry()?;
+    let config = crate::config::config_dir()
+        .and_then(|dir| crate::config::load_config(&dir))
+        .map_err(|err| err.to_string())?;
     for entry in &reg.harnesses {
-        if entry.id == "statesmith" || entry.id == "planner" {
+        if !config.integrates(&entry.id) || entry.id == "statesmith" || entry.id == "planner" {
             continue;
         }
         let roots = if skill.scope == "global" {

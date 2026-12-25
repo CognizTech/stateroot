@@ -639,10 +639,17 @@ pub const ADAPTERS: &[HarnessQuirk] = &[
         id: "workbuddy",
         display: "WorkBuddy AI",
         tier: Tier::A,
-        detect: &[".workbuddy-ai", ".workbuddy/settings.json"],
+        detect: &[
+            ".workbuddy-ai",
+            ".workbuddy/settings.json",
+            "AppData/Local/Programs/WorkBuddy/WorkBuddy.exe",
+        ],
         detect_cmds: &[],
         instruction_file: Some(".workbuddy-ai/CODEBUDDY.md"),
-        mcp: None,
+        mcp: Some(McpTarget {
+            path: ".workbuddy-ai/mcp.json",
+            shape: McpShape::McpServersJson,
+        }),
         hooks: Some(HookTarget {
             path: ".workbuddy-ai/settings.json",
             format: HookFormat::NestedJson,
@@ -829,8 +836,13 @@ pub const ADAPTERS: &[HarnessQuirk] = &[
         id: "codebuddy",
         display: "CodeBuddy",
         tier: Tier::A,
-        detect: &[".codebuddy"],
-        detect_cmds: &["codebuddy", "codebuddy-code", "cbc"],
+        detect: &[
+            ".codebuddy",
+            "AppData/Local/Programs/CodeBuddy/CodeBuddy.exe",
+            "AppData/Local/Programs/CodeBuddy CN/bin/buddycn.cmd",
+            "AppData/Local/Programs/CodeBuddyCN/bin/buddycn.cmd",
+        ],
+        detect_cmds: &["codebuddy", "codebuddy-code", "cbc", "buddycn", "buddy"],
         instruction_file: Some(".codebuddy/CODEBUDDY.md"),
         mcp: Some(McpTarget {
             path: ".codebuddy/.mcp.json",
@@ -1499,8 +1511,12 @@ mod tests {
     fn codebuddy_row_shape_and_event_mapping() {
         let cb = quirk("codebuddy").expect("codebuddy row");
         assert_eq!(cb.tier, Tier::A);
-        assert_eq!(cb.detect, &[".codebuddy"]);
-        assert_eq!(cb.detect_cmds, &["codebuddy", "codebuddy-code", "cbc"]);
+        assert!(cb.detect.contains(&".codebuddy"));
+        assert!(cb.detect.iter().any(|p| p.ends_with("/buddycn.cmd")));
+        assert_eq!(
+            cb.detect_cmds,
+            &["codebuddy", "codebuddy-code", "cbc", "buddycn", "buddy"]
+        );
         assert_eq!(cb.instruction_file, Some(".codebuddy/CODEBUDDY.md"));
         let mcp = cb.mcp.expect("codebuddy mcp target");
         assert_eq!(mcp.path, ".codebuddy/.mcp.json");

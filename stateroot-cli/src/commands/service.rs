@@ -2109,6 +2109,11 @@ pub fn ensure_installed(ctx: &Ctx, quiet: bool) {
         Err(_) => return,
     };
     if registration_current(ctx, &exe) {
+        if !service_live(ctx).0 {
+            if let Err(err) = start_quiet(ctx, quiet) {
+                note!("continuity service recovery: {err}");
+            }
+        }
         return;
     }
     if continuity::read_service_registration(&ctx.config_dir).is_some() {

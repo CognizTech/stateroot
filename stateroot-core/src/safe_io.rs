@@ -360,24 +360,30 @@ pub fn host_namespace() -> Option<&'static str> {
             };
             #[cfg(windows)]
             let identity = {
-                use std::os::windows::process::CommandExt;
-                let output = std::process::Command::new("reg.exe")
-                    .args([
-                        "query",
-                        r"HKLM\SOFTWARE\Microsoft\Cryptography",
-                        "/v",
-                        "MachineGuid",
-                    ])
-                    .creation_flags(0x08000000)
-                    .output()
-                    .ok()?;
-                if !output.status.success() {
+                use windows_sys::Win32::System::Registry::{
+                    RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+                };
+                let mut buffer = [0u16; 128];
+                let mut bytes = std::mem::size_of_val(&buffer) as u32;
+                // SAFETY: both names are nul terminated. The writable buffer
+                // has the byte capacity supplied to RegGetValueW.
+                let result = unsafe {
+                    RegGetValueW(
+                        HKEY_LOCAL_MACHINE,
+                        windows_sys::w!(r"SOFTWARE\Microsoft\Cryptography"),
+                        windows_sys::w!("MachineGuid"),
+                        RRF_RT_REG_SZ,
+                        std::ptr::null_mut(),
+                        buffer.as_mut_ptr().cast(),
+                        &mut bytes,
+                    )
+                };
+                if result != 0 {
                     return None;
                 }
-                let text = String::from_utf8(output.stdout).ok()?;
-                let guid = text
-                    .lines()
-                    .find_map(|line| line.split_once("REG_SZ").map(|(_, value)| value.trim()))?;
+                let value =
+                    String::from_utf16(&buffer[..buffer.iter().position(|c| *c == 0)?]).ok()?;
+                let guid = value.trim();
                 if guid.is_empty() {
                     return None;
                 }

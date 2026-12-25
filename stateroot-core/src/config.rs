@@ -176,6 +176,9 @@ pub struct AppConfig {
     /// Harnesses installed at machine level by `stateroot install`
     /// (drives `init`'s one-time global install).
     pub installed_harnesses: Vec<String>,
+    /// Explicit wizard exclusions survive unattended installs and updates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_harnesses: Vec<String>,
     /// Last fire-drill record (W7; absent until the drill completes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fire_drill: Option<FireDrillRecord>,
@@ -190,12 +193,23 @@ pub struct AppConfig {
     pub continuity: ContinuityConfig,
 }
 
+impl AppConfig {
+    pub fn integrates(&self, id: &str) -> bool {
+        let canonical = crate::harness_install::registry::quirk_any(id).map_or(id, |q| q.id);
+        !self
+            .excluded_harnesses
+            .iter()
+            .any(|entry| entry == canonical)
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             user_id: "default".to_string(),
             agent_id: "default".to_string(),
             installed_harnesses: Vec::new(),
+            excluded_harnesses: Vec::new(),
             fire_drill: None,
             synthesis: SynthesisConfig::default(),
             update: UpdateConfig::default(),

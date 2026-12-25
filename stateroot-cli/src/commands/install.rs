@@ -142,7 +142,7 @@ pub async fn install(ctx: &Ctx, json_out: bool) -> Result<()> {
     let home = home_dir()?;
     let specs: Vec<HarnessSpec> = all_specs(&home)
         .into_iter()
-        .filter(|spec| spec_exists(&home, spec.id))
+        .filter(|spec| integration_target(&ctx.config, &home, spec.id))
         .collect();
 
     // Persona first: the one-agent block embeds it. Resume command is
@@ -339,25 +339,44 @@ pub async fn install(ctx: &Ctx, json_out: bool) -> Result<()> {
     Ok(())
 }
 
+fn integration_target(config: &stateroot_core::config::AppConfig, home: &Path, id: &str) -> bool {
+    use stateroot_core::harness_install::registry;
+    let Some(adapter) = registry::quirk_any(id) else {
+        return false;
+    };
+    if !config.integrates(adapter.id) {
+        return false;
+    }
+    if registry::quirk_detected(home, adapter) {
+        return true;
+    }
+    let probes = super::doctor::test_cmd_probes();
+    let available = stateroot_core::skill_federation::binary_probe(probes.as_deref());
+    adapter.detect_cmds.iter().any(|name| available(name))
+}
+
 /// Refresh global harness instruction blocks after soul/persona changes.
 pub(crate) fn refresh_global_instruction_blocks(config_dir: &Path, home: &Path) {
+    let Ok(config) = stateroot_core::config::load_config(config_dir) else {
+        return;
+    };
     let persona = super::persona::resolve_for_harness(config_dir, None);
     let Some(persona) = persona else {
         return;
     };
     for spec in all_specs(home)
         .into_iter()
-        .filter(|spec| spec_exists(home, spec.id))
+        .filter(|spec| integration_target(&config, home, spec.id))
     {
         let block = render_one_agent_block(Some(&persona), spec.id);
         let _ = install_spec(home, &spec, &block, InstallToggles::default());
     }
-    use stateroot_core::harness_install::registry::{adapters, quirk_detected};
+    use stateroot_core::harness_install::registry::adapters;
     let legacy: Vec<&str> = adapters().iter().filter_map(|q| q.legacy_id).collect();
     for quirk in adapters()
         .iter()
         .filter(|q| !legacy.contains(&q.id))
-        .filter(|q| quirk_detected(home, q))
+        .filter(|q| integration_target(&config, home, q.id))
     {
         let block = render_one_agent_block(Some(&persona), quirk.id);
         let _ = stateroot_core::harness_install::install_quirk_full(home, quirk, &block);
@@ -375,13 +394,13 @@ async fn install_registry_tiers(
     failed: &mut Vec<String>,
     json_out: bool,
 ) {
-    use stateroot_core::harness_install::registry::{adapters, quirk_detected, Tier};
+    use stateroot_core::harness_install::registry::{adapters, Tier};
 
     let legacy: Vec<&str> = adapters().iter().filter_map(|q| q.legacy_id).collect();
     let rows: Vec<_> = adapters()
         .iter()
         .filter(|q| !legacy.contains(&q.id))
-        .filter(|q| quirk_detected(home, q))
+        .filter(|q| integration_target(&ctx.config, home, q.id))
         .collect();
     if rows.is_empty() {
         return;
