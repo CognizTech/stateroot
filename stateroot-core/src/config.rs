@@ -566,6 +566,38 @@ pub fn add_acknowledged_transition(
     Ok(())
 }
 
+/// Persisted conversation bookkeeping (stored in the projects.toml entry).
+/// Lifted verbatim from the monorepo's `agent` module (the Responses-API
+/// client itself is server-coupled and not lifted).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConversationState {
+    /// Server conversation id (uuid generated client-side).
+    #[serde(default)]
+    pub conversation_id: String,
+    /// Last response id (the chain link).
+    #[serde(default)]
+    pub previous_response_id: Option<String>,
+    /// Last run id seen.
+    #[serde(default)]
+    pub active_run_id: Option<String>,
+}
+
+impl ConversationState {
+    /// A fresh conversation with a new id.
+    pub fn new_fresh() -> Self {
+        Self {
+            conversation_id: uuid::Uuid::new_v4().to_string(),
+            previous_response_id: None,
+            active_run_id: None,
+        }
+    }
+
+    /// True when no conversation id has been assigned yet.
+    pub fn is_empty(&self) -> bool {
+        self.conversation_id.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,37 +702,5 @@ created_at = "2026-07-01T00:00:00Z"
             Some(v) => std::env::set_var(ENV_HOME, v),
             None => std::env::remove_var(ENV_HOME),
         }
-    }
-}
-
-/// Persisted conversation bookkeeping (stored in the projects.toml entry).
-/// Lifted verbatim from the monorepo's `agent` module (the Responses-API
-/// client itself is server-coupled and not lifted).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ConversationState {
-    /// Server conversation id (uuid generated client-side).
-    #[serde(default)]
-    pub conversation_id: String,
-    /// Last response id (the chain link).
-    #[serde(default)]
-    pub previous_response_id: Option<String>,
-    /// Last run id seen.
-    #[serde(default)]
-    pub active_run_id: Option<String>,
-}
-
-impl ConversationState {
-    /// A fresh conversation with a new id.
-    pub fn new_fresh() -> Self {
-        Self {
-            conversation_id: uuid::Uuid::new_v4().to_string(),
-            previous_response_id: None,
-            active_run_id: None,
-        }
-    }
-
-    /// True when no conversation id has been assigned yet.
-    pub fn is_empty(&self) -> bool {
-        self.conversation_id.is_empty()
     }
 }
