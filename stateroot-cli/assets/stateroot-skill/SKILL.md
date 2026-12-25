@@ -40,6 +40,8 @@ For “What can StateRoot do?” or a complete overview, cover these capability 
 | Human and tool interfaces | Use the editor workbench for plans, crew, lineage and intelligence; inspect canonical records through local MCP tools | [Command reference](#command-reference) |
 | Multiple projects and setup | Discover local projects, transplant supported evidence, share project artifacts through Git, add executable CLI extensions, and install/diagnose/update integrations | [Command reference](#command-reference) |
 
+For duplicate hooks or exit 127, run `stateroot doctor` in the affected directory and check hook scope in `references/harnesses.md`.
+
 Distinguish product capability from this machine's current inventory. For exact installed syntax/version use `stateroot --version`, `stateroot --help` and relevant subcommand help. When the user asks about actual setup or available native harnesses/third-party capabilities, use `stateroot doctor --json`, `stateroot skill scan --json`, `stateroot mcp status --json` or the relevant available MCP tools. `stateroot mcp tools --json` lists StateRoot's own local MCP tools. If no CLI/tool access is available, give the documented overview and leave machine-specific availability unverified.
 
 Keep the existing evidence limits in the answer: readiness is not authorization, discovery/projection is not observed use, root restoration is not native-session recovery, and Codex recovery has a qualified version/platform/configuration envelope. The local service contains no AI agent. Do not infer released cloud synchronization or an automatic code-audit engine from local federation or the audit procedure. For a specific request, explain only the relevant groups rather than repeating the entire catalog.
@@ -184,6 +186,14 @@ Retirement retains the evidence and carries no completion claim.
 
 Unknown delegation status is not worker failure, a missing executor or plan completion: inspect it from its original runtime. Degraded records stay preserved and visible; process completion alone never replaces a plan's evidence-bearing completion receipt.
 
+Delegated agents can delegate independent subtasks. The coordinator is depth 0,
+and the default limit is 4 worker generations. Check `stateroot delegate depth --json`
+for your depth, limit and remaining generations. Optionally set `--max-depth N`
+on a delegation. Use 1 for a direct worker only, or 2 to let that worker spawn
+its own workers. Limits are absolute from the coordinator. Descendants may
+tighten them. At zero remaining, finish directly or report the blocker.
+Verify child results before reporting completion. See [nested delegation](references/protocol.md#nested-delegation).
+
 StateRoot can send a manual delegation's outcome back to the calling session.
 Use the normal `delegate` command in a session with native tool-result hooks.
 When your host cannot provide the exact session in those hooks, pass your own
@@ -241,6 +251,10 @@ Check `stateroot peer status <uuid> --json` until the new session registers or
 reports a problem. Report the exact peer address, thread and terminal attach
 command when available. Reuse that address for follow-ups. A terminal launch
 does not prove delivery. See [launch requirements](references/protocol.md#independent-peer-conversations).
+
+### Broadcast to multiple agents
+
+When one decision affects multiple workers, use `stateroot peer broadcast --to <peer1> --to <peer2> "Update" --as <self> --json`. Select the intended sessions explicitly, including across forks. Add `--ask` for independent replies. Save the request ID and check `stateroot peer broadcast-status <uuid> --as <self> --json`. Report pending recipients individually. Follow the Cursor delivery guidance below. See [broadcast retries](references/protocol.md#broadcast-retries).
 
 ### Ask an existing agent session
 

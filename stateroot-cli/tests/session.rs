@@ -2340,3 +2340,84 @@ done
     assert_eq!(prompts.lines().count(), 2);
     assert!(prompts.contains("opening") && prompts.contains("followup"));
 }
+
+#[test]
+fn broadcast_freezes_distinct_sessions_and_tracks_independent_replies() {
+    use stateroot_core::peers::Mailbox;
+    let (config, home) = homes();
+    let base = tempfile::tempdir().unwrap();
+    let project = base.path().join("project");
+    let fork = base.path().join("fork");
+    init_project(config.path(), home.path(), &project);
+    let cli = || stateroot(config.path(), home.path(), &project);
+    cli().args(["snap", "--reason", "base"]).assert().success();
+    let root = stateroot_core::roots::latest_root(&project)
+        .unwrap()
+        .unwrap();
+    cli()
+        .args(["fork", &root, "--name", "ui", "--worktree"])
+        .arg(&fork)
+        .assert()
+        .success();
+    let mail = Mailbox::open(&project).unwrap();
+    let side = Mailbox::open(&fork).unwrap();
+    let sender = mail.join("codex", "lead").unwrap();
+    let api = mail.join("gemini", "api").unwrap();
+    let ui = side.join("cursor", "ui").unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let send = |target: &str, text: &str| {
+        cli()
+            .args([
+                "peer",
+                "broadcast",
+                text,
+                "--to",
+                &api.address,
+                "--to",
+                "trunk:gemini",
+                "--to",
+                target,
+                "--ask",
+                "--as",
+                &sender.address,
+                "--request-id",
+                &id,
+                "--json",
+            ])
+            .assert()
+    };
+    send("fork:missing", "ready?").failure();
+    send(&sender.address, "ready?").failure();
+    assert!(mail.inbox(&api, 5).unwrap().is_empty());
+    let output = send("fork:ui", "ready?").success();
+    let data: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(data["recipients"].as_array().unwrap().len(), 2);
+    let first = mail.inbox(&api, 5).unwrap().pop().unwrap();
+    mail.reply(&api, &first.thread, "yes").unwrap();
+    let later = side.join("cursor", "late").unwrap();
+    send("fork:ui", "ready?").success();
+    send("fork:ui", "different").failure();
+    assert!(side.inbox(&later, 5).unwrap().is_empty());
+    assert_eq!(side.inbox(&ui, 5).unwrap().len(), 1);
+    assert!(mail.inbox(&api, 5).unwrap().is_empty());
+    let report = cli()
+        .args([
+            "peer",
+            "broadcast-status",
+            &id,
+            "--as",
+            &sender.address,
+            "--json",
+        ])
+        .assert()
+        .success();
+    let state: serde_json::Value = serde_json::from_slice(&report.get_output().stdout).unwrap();
+    let rows = state["recipients"].as_array().unwrap();
+    assert!(rows
+        .iter()
+        .any(|r| r["address"] == api.address && r["status"] == "answered"));
+    assert!(rows
+        .iter()
+        .any(|r| r["address"] == ui.address && r["status"] == "queued"));
+    assert_eq!(mail.inbox(&sender, 5).unwrap().len(), 1);
+}

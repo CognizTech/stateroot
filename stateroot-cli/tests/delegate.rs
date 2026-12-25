@@ -16,7 +16,8 @@ use support::{homes, init_project};
 /// command must never inherit an ambient nesting depth.
 fn stateroot(config_home: &Path, user_home: &Path, cwd: &Path) -> Command {
     let mut cmd = support::stateroot(config_home, user_home, cwd);
-    cmd.env_remove("STATEROOT_DELEGATION_DEPTH");
+    cmd.env_remove("STATEROOT_DELEGATION_DEPTH")
+        .env_remove("STATEROOT_DELEGATION_MAX_DEPTH");
     cmd.env_remove("CODEX_THREAD_ID");
     cmd
 }
@@ -590,6 +591,7 @@ fn delegate_refuses_past_the_depth_cap_without_spawning() {
     let out = stateroot(config_home.path(), user_home.path(), project.path())
         .env("PATH", &path)
         .env("STATEROOT_DELEGATION_DEPTH", "2")
+        .env("STATEROOT_DELEGATION_MAX_DEPTH", "2")
         .env("MARKER", &marker)
         .args(["delegate", "--to", "claude", "--task", "recurse"])
         .assert()
@@ -1606,4 +1608,85 @@ printf '{"session_id":"worker-abc","hook_event_name":"SessionStart"}' | "$TEST_C
         ])
         .assert()
         .failure();
+}
+
+/// Exercise both detached launches. The intermediate CLI must not consume a generation.
+#[cfg(unix)]
+#[test]
+fn worker_can_delegate_once_more_at_limit_two() {
+    let (config, home) = homes();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    init_project(config.path(), home.path(), project);
+    let (_fixture, path) = fake_claude(
+        r#"#!/bin/sh
+set -eu
+level=$STATEROOT_DELEGATION_DEPTH
+"$TEST_CLI" delegate depth --json > "level-$level.json"
+case "$*" in
+    *"delegation depth $level/2"*) ;;
+    *) exit 9 ;;
+esac
+case "$level" in
+  1)
+    if "$TEST_CLI" delegate --to claude --task forbidden --max-depth 3; then exit 10; fi
+    "$TEST_CLI" delegate --to claude --task child --key child
+    ;;
+  2)
+    if "$TEST_CLI" delegate --to claude --task forbidden; then exit 11; fi
+    ;;
+  *) exit 12 ;;
+esac
+"#,
+    );
+    let invoke = || stateroot(config.path(), home.path(), project);
+    let root = invoke()
+        .args(["delegate", "depth", "--json"])
+        .assert()
+        .success();
+    let data: serde_json::Value = serde_json::from_slice(&root.get_output().stdout).unwrap();
+    assert_eq!(data["max_depth"], 4);
+    invoke()
+        .env("PATH", path)
+        .env("TEST_CLI", env!("CARGO_BIN_EXE_stateroot"))
+        .args([
+            "delegate",
+            "--to",
+            "claude",
+            "--key",
+            "parent",
+            "--task",
+            "parent",
+            "--max-depth",
+            "2",
+        ])
+        .assert()
+        .success();
+    let start = std::time::Instant::now();
+    let records = loop {
+        let records = read_records(project);
+        assert!(
+            records
+                .iter()
+                .all(|r| r["outcome"].is_null() || r["outcome"] == "completed"),
+            "{records:?}"
+        );
+        if records.len() == 2 && records.iter().all(|r| r["outcome"] == "completed") {
+            break records;
+        }
+        assert!(start.elapsed().as_secs() < 45, "{records:?}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    for (id, level) in [("parent", 1), ("child", 2)] {
+        let data: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(project.join(format!("level-{level}.json"))).unwrap(),
+        )
+        .unwrap();
+        let record = records.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(data["depth"], level);
+        assert_eq!(data["can_delegate"], level < 2);
+        assert_eq!(record["worker_depth"], level);
+        assert_eq!(record["remaining"], 2 - level);
+        assert_eq!(record["max_depth"], 2);
+    }
 }

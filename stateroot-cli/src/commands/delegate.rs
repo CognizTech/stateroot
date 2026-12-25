@@ -27,24 +27,65 @@ use crate::cli::{DelegateAction, DelegateArgs};
 pub(super) mod notifications;
 pub(super) mod worker;
 
-/// Anti-recursion cap (the `delegationDepth` lesson): at this depth a
-/// subagent may not spawn further subagents.
-const MAX_DELEGATION_DEPTH: u32 = 2;
-/// Env var carrying the current delegation depth; the worker runs at
-/// parent+1, its harness child at parent+2 — the guard then refuses.
+const DEFAULT_MAX_DEPTH: u32 = 4;
 const DEPTH_ENV: &str = "STATEROOT_DELEGATION_DEPTH";
+const LIMIT_ENV: &str = "STATEROOT_DELEGATION_MAX_DEPTH";
 /// Log-tail cap for `delegate status <id>` (chars, from the end).
 const STATUS_TAIL_CAP: usize = 8000;
 /// Prompt prefix: the minimal subagent contract (strings only, per doctrine).
 const SUBAGENT_CONTRACT: &str = "You are a subagent delegated via StateRoot. Do the task in this project; project context is available via the stateroot digest. End with a concise final conclusion — the caller receives only your final output.";
 
-/// Parse the depth env value; anything missing/unparseable is depth 0.
-fn parse_depth(raw: Option<&str>) -> u32 {
-    raw.and_then(|raw| raw.trim().parse().ok()).unwrap_or(0)
+#[derive(Clone, Copy)]
+struct Depth {
+    current: u32,
+    limit: u32,
 }
 
-fn delegation_depth() -> u32 {
-    parse_depth(std::env::var(DEPTH_ENV).ok().as_deref())
+impl Depth {
+    fn read(requested: Option<u32>) -> Result<Self> {
+        let number = |key: &str| -> Result<Option<u32>> {
+            std::env::var_os(key)
+                .map(|v| {
+                    v.to_string_lossy()
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| anyhow::anyhow!("invalid delegation setting {key}"))
+                })
+                .transpose()
+        };
+        let current = number(DEPTH_ENV)?.unwrap_or(0);
+        let inherited = number(LIMIT_ENV)?;
+        let limit = requested.or(inherited).unwrap_or(DEFAULT_MAX_DEPTH);
+        if let Some(parent) = inherited {
+            anyhow::ensure!(
+                limit <= parent,
+                "cannot raise inherited delegation limit {parent} to {limit}"
+            );
+        }
+        Ok(Self { current, limit })
+    }
+
+    fn child(self) -> Result<Self> {
+        anyhow::ensure!(self.current < self.limit,
+            "delegation depth cap reached (depth {}, limit {}). Complete this work here or report it to the parent.", self.current,self.limit);
+        Ok(Self {
+            current: self.current + 1,
+            ..self
+        })
+    }
+
+    fn remaining(self) -> u32 {
+        self.limit.saturating_sub(self.current)
+    }
+
+    fn summary(self) -> String {
+        format!(
+            "StateRoot delegation depth {}/{} (coordinator 0). Remaining generations: {}.",
+            self.current,
+            self.limit,
+            self.remaining()
+        )
+    }
 }
 
 /// Last `max` chars of `text` — the bounded tail shown to observers.
@@ -106,6 +147,18 @@ pub async fn run(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
         }
     }
     match &args.action {
+        Some(DelegateAction::Depth { json }) => {
+            let depth = Depth::read(args.max_depth)?;
+            if *json || args.json {
+                println!(
+                    "{}",
+                    json!({"depth":depth.current,"max_depth":depth.limit,"remaining":depth.remaining(),"can_delegate":depth.remaining()>0})
+                );
+            } else {
+                println!("{}", depth.summary());
+            }
+            Ok(0)
+        }
         Some(DelegateAction::Targets { json }) => {
             targets(*json)?;
             Ok(0)
@@ -148,6 +201,7 @@ fn spawn_plan(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
             "--plan owns the task and worktree; do not combine it with --task or --worktree"
         );
     }
+    Depth::read(args.max_depth)?.child()?; // Refuse before provisioning a fork.
     let plan_id = args.plan.as_deref().expect("guarded");
     let (plan, _) = stateroot_core::plans::load(&ctx.cwd, plan_id)
         .ok_or_else(|| anyhow::anyhow!("unknown plan `{plan_id}` — run `stateroot plan list`"))?;
@@ -466,13 +520,9 @@ fn spawn_observed(
         .ok_or_else(|| anyhow::anyhow!("delegate spawn requires --task <text>"))?;
     let (id, command, _spec) = resolve(to)?;
 
-    // Depth guard: a subagent may not spawn further subagents.
-    let depth = delegation_depth();
-    if depth >= MAX_DELEGATION_DEPTH {
-        anyhow::bail!(
-            "delegation depth cap reached ({DEPTH_ENV}={depth}) — a subagent may not spawn further subagents"
-        );
-    }
+    let caller = Depth::read(args.max_depth)?;
+    let depth = caller.current;
+    let mut child_depth = caller.child()?;
 
     let work_dir = args
         .worktree
@@ -496,7 +546,11 @@ fn spawn_observed(
     if let Some(key) = &args.key {
         validate_key(key)?;
     }
-    let record_id = args.key.clone().unwrap_or_else(|| format!("{stamp}-{id}"));
+    let launch = uuid::Uuid::new_v4();
+    let record_id = args
+        .key
+        .clone()
+        .unwrap_or_else(|| format!("{stamp}-{id}-{}", &launch.simple().to_string()[..12]));
     let dir = delegations_dir(&ctx.cwd);
     std::fs::create_dir_all(&dir)?;
 
@@ -563,6 +617,29 @@ fn spawn_observed(
         anyhow::bail!("delegation {record_id} has unreadable or unsupported evidence; preserve and reconcile it before launch");
     }
     if let Some((_path, existing)) = existing {
+        if let Some(limit) = existing["max_depth"].as_u64() {
+            let limit = u32::try_from(limit)?;
+            anyhow::ensure!(
+                args.max_depth.is_none_or(|n| n <= limit),
+                "cannot raise the depth limit on an existing delegation"
+            );
+            let prior = u32::try_from(
+                existing["worker_depth"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow::anyhow!("missing worker depth"))?,
+            )?;
+            child_depth.current = child_depth.current.max(prior);
+            child_depth.limit = if args.max_depth.is_none() && std::env::var_os(LIMIT_ENV).is_none()
+            {
+                limit
+            } else {
+                child_depth.limit.min(limit)
+            };
+            anyhow::ensure!(
+                child_depth.current <= child_depth.limit,
+                "delegation depth cap reached on retry"
+            );
+        }
         let prior = existing.get("fingerprint").cloned().unwrap_or(json!(null));
         if reassignment.is_none() && prior != json!(null) && prior != fingerprint {
             anyhow::bail!(
@@ -592,6 +669,8 @@ fn spawn_observed(
                 .unwrap_or_default();
             retries.push(json!({
                 "attempt": attempt - 1,
+                "worker_depth": existing["worker_depth"],
+                "max_depth": existing["max_depth"],
                 "reserved_at": existing.get("ts"),
                 "harness": existing.get("harness"),
                 "command": existing.get("command"),
@@ -692,7 +771,7 @@ fn spawn_observed(
         }
     }
 
-    let log_name = format!("{stamp}-{id}-d{depth}.log");
+    let log_name = format!("{stamp}-{id}-d{depth}-{launch}.log");
     let log_path = dir.join(&log_name);
     let log_rel = format!(".stateroot/delegations/{log_name}");
 
@@ -703,7 +782,10 @@ fn spawn_observed(
     let mut record = json!({
         "schema_version": "stateroot.delegation.v2",
         "id": record_id,
-        "worker_launch": uuid::Uuid::new_v4().to_string(),
+        "worker_launch": launch.to_string(),
+        "worker_depth": child_depth.current,
+        "max_depth": child_depth.limit,
+        "remaining": child_depth.remaining(),
         "ts": ts,
         "depth": depth,
         "harness": id,
@@ -788,7 +870,8 @@ fn spawn_observed(
         );
         cmd.args(&worker_args)
             .current_dir(&work_dir)
-            .env(DEPTH_ENV, (depth + 1).to_string())
+            .env(DEPTH_ENV, child_depth.current.to_string())
+            .env(LIMIT_ENV, child_depth.limit.to_string())
             .env_remove("CODEX_THREAD_ID")
             .stdout(log_file)
             .stderr(log_err);
@@ -1062,12 +1145,13 @@ fn worker_run(
     attempt: u64,
 ) -> Result<(String, harness_cli::HarnessOutput)> {
     let (id, _command, spec) = resolve(to)?;
-    let depth = delegation_depth();
-    if depth >= MAX_DELEGATION_DEPTH {
-        anyhow::bail!(
-            "delegation depth cap reached ({DEPTH_ENV}={depth}) — a subagent may not spawn further subagents"
-        );
-    }
+    // The launcher and its native harness represent the same agent.
+    let level = Depth::read(None)?;
+    let depth = level.current;
+    anyhow::ensure!(
+        depth <= level.limit,
+        "delegation depth cap reached in worker"
+    );
     // Header line lands in the log via the spawn-time redirect.
     println!(
         "delegation to {id} · depth {depth} · {} · running (pid {})",
@@ -1080,6 +1164,12 @@ fn worker_run(
     let captured = load_record(record_root, record_id)
         .ok_or_else(|| anyhow::anyhow!("worker reservation unavailable before output admission"))?
         .1;
+    if captured.get("worker_depth").is_some() {
+        anyhow::ensure!(
+            captured["worker_depth"] == depth && captured["max_depth"] == level.limit,
+            "worker depth differs from launch reservation"
+        );
+    }
     let admission = ForkAdmission::from_record(record_root, &captured)?;
     let storage = {
         let _key = key_lock(&delegations_dir(record_root), record_id)?;
@@ -1102,7 +1192,15 @@ fn worker_run(
     } else {
         ""
     };
-    let prompt = format!("{SUBAGENT_CONTRACT}{build_contract}\n\n{task}");
+    let guidance = if level.remaining() == 0 {
+        "Finish directly. Further delegation is disabled."
+    } else {
+        "You can delegate independent subtasks within this limit. Verify their results before finishing."
+    };
+    let prompt = format!(
+        "{SUBAGENT_CONTRACT}{build_contract}\n{} {guidance}\n\n{task}",
+        level.summary()
+    );
     let home = stateroot_core::harness_install::home_dir().map_err(|e| anyhow::anyhow!(e))?;
     let skill_paths = args
         .skills
@@ -1112,7 +1210,10 @@ fn worker_run(
         .iter()
         .map(|path| path.display().to_string())
         .collect::<Vec<_>>();
-    let mut environment = vec![(DEPTH_ENV.to_string(), (depth + 1).to_string())];
+    let mut environment = vec![
+        (DEPTH_ENV.to_string(), depth.to_string()),
+        (LIMIT_ENV.to_string(), level.limit.to_string()),
+    ];
     if let Some(launch) = captured["worker_launch"].as_str() {
         environment.push((
             worker::ENV.into(),
@@ -1392,7 +1493,8 @@ fn status(ctx: &Ctx, id: &str, json_out: bool) -> Result<()> {
         println!(
             "{}",
             json!({"id":record["id"], "attempt":record["attempt"],"status":live,
-            "harness":harness,"plan_id":record["plan_id"],"fork_id":record["fork_id"],
+            "harness":harness,"plan_id":record["plan_id"],
+            "worker_depth":record["worker_depth"],"max_depth":record["max_depth"],"remaining":record["remaining"],"fork_id":record["fork_id"],
             "worktree":record["worktree"],"worker":identity})
         );
         return Ok(());
@@ -1402,6 +1504,15 @@ fn status(ctx: &Ctx, id: &str, json_out: bool) -> Result<()> {
         record["id"].as_str().unwrap_or(""),
         harness
     );
+    if let (Some(worker), Some(limit)) = (
+        record["worker_depth"].as_u64(),
+        record["max_depth"].as_u64(),
+    ) {
+        println!(
+            "  worker depth: {worker}/{limit} · remaining generations: {}",
+            limit.saturating_sub(worker)
+        );
+    }
     if let Some(address) = identity["address"].as_str() {
         println!(
             "  peer: {address} · session {} · {} · delegate:{}",
@@ -2122,13 +2233,17 @@ mod tests {
     }
 
     #[test]
-    fn depth_parsing_defaults_to_zero() {
-        assert_eq!(parse_depth(None), 0);
-        assert_eq!(parse_depth(Some("")), 0);
-        assert_eq!(parse_depth(Some("abc")), 0);
-        assert_eq!(parse_depth(Some("1")), 1);
-        assert_eq!(parse_depth(Some(" 2 ")), 2);
-        assert!(parse_depth(Some("2")) >= MAX_DELEGATION_DEPTH);
+    fn delegation_depth_counts_only_agents() {
+        let mut d = Depth {
+            current: 0,
+            limit: DEFAULT_MAX_DEPTH,
+        };
+        for n in 1..=DEFAULT_MAX_DEPTH {
+            d = d.child().unwrap();
+            assert_eq!(d.current, n);
+            assert_eq!(d.remaining(), DEFAULT_MAX_DEPTH - n);
+        }
+        assert!(d.child().is_err());
     }
 
     #[test]

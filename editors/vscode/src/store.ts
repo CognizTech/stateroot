@@ -31,6 +31,9 @@ export interface PlanMeta {
 }
 
 export interface DelegationRecord {
+  worker_depth?: number;
+  max_depth?: number;
+  remaining?: number;
   id: string;
   /** Store locator only; never passed to worker commands. */
   file?: string;

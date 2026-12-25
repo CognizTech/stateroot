@@ -44,6 +44,7 @@ import { readParallelWork, type LineageProjection } from "./parallelWork";
 import { isStaleIntegrationCli, parseMergeAttempt, type MergeAttempt } from "./mergeAttempt";
 import { WorkbenchPanel } from "./workbench";
 import { singleFlight, StoreRefresh } from "./refresh";
+import { broadcast } from "./broadcast";
 import { projectRoot, needsProjectInit } from "./project";
 import { selectedPlan, storeChange, type StoreState } from "./storeReader";
 import { terminalPathUpdater } from "./terminalPath";
@@ -365,13 +366,16 @@ export function activate(context: vscode.ExtensionContext) {
     reconcile();
   };
 
+  const sendBroadcast = singleFlight(() => withProject(root => broadcast(root, context.workspaceState, output, false)));
+  const recentBroadcasts = singleFlight(() => withProject(root => broadcast(root, context.workspaceState, output, true)));
+
   const inspectPeers = singleFlight(() => withProject(async (root) => {
     try {
       const peers = await readPeerSessions(root);
       if (projectRoot() !== root) return;
       const picked = await vscode.window.showQuickPick([
         { label: "Inspect an exchange by ID", address: undefined },
-        ...peers.map(peer => ({
+        ...peers.filter(peer => !peer.session.startsWith("stateroot-editor-")).map(peer => ({
           label: `${peer.harness} · ${peer.fork ?? "trunk"}`,
           description: peer.session,
           detail: peer.address,
@@ -435,6 +439,8 @@ export function activate(context: vscode.ExtensionContext) {
 
   const onMessage = async (msg: Record<string, unknown>) => {
     const type = String(msg.type || "");
+    if (type === "broadcast") return sendBroadcast();
+    if (type === "broadcastHistory") return recentBroadcasts();
     if (type === "inspectPeers") {
       await inspectPeers();
       return;
@@ -630,7 +636,7 @@ export function activate(context: vscode.ExtensionContext) {
       return;
     }
     if (type === "delegatePlan" && typeof msg.id === "string") {
-      await delegatePlan(String(msg.id), typeof msg.harness === "string" ? msg.harness : undefined);
+      await delegatePlan(String(msg.id), typeof msg.harness === "string" ? msg.harness : undefined, msg.customDepth === true);
       return;
     }
     if (type === "reassign" && typeof msg.id === "string") {
@@ -826,7 +832,7 @@ export function activate(context: vscode.ExtensionContext) {
     if (pick && projectRoot() === root) return { id: pick.id, legacy: report.legacy };
   };
 
-  const delegatePlan = async (planId: string, harness?: string) => {
+  const delegatePlan = async (planId: string, harness?: string, customDepth = false) => {
     await withProject(async (root) => {
       const plan = listPlans(root).find((p) => p.id === planId);
       if (!plan) {
@@ -835,6 +841,26 @@ export function activate(context: vscode.ExtensionContext) {
       }
       const target = await chooseTarget(root, "Assign execution", { selected: harness });
       if (!target) return;
+      const depthArgs: string[] = [];
+      if (customDepth) {
+        let info;
+        try {
+          info = JSON.parse(await runCli(["delegate", "depth", "--json"], root));
+          if (!Number.isInteger(info.depth) || !Number.isInteger(info.max_depth)) throw new Error();
+        } catch {
+          void vscode.window.showWarningMessage("Update the StateRoot CLI to set delegation depth.");
+          return;
+        }
+        const depth = await vscode.window.showInputBox({
+          title: "Run in parallel · Maximum delegation depth",
+          prompt: `Current depth ${info.depth}. Choose ${info.depth + 1} for a direct worker or ${info.depth + 2} to allow one more generation.`,
+          value: String(info.max_depth),
+          validateInput: value => /^[1-9]\d*$/.test(value) && Number(value) > info.depth && Number(value) <= 4294967295
+            ? undefined : "Enter a whole number above the current depth.",
+        });
+        if (!depth || projectRoot() !== root) return;
+        depthArgs.push("--max-depth", depth);
+      }
       if (plan.status === "draft") {
         const ok = await vscode.window.showWarningMessage(
           "Plan is still a draft. Approve and delegate?",
@@ -850,7 +876,7 @@ export function activate(context: vscode.ExtensionContext) {
         }
       }
       const launched = await runCliReport(
-        ["delegate", "--plan", planId, "--to", target.id, "--json"],
+        ["delegate", "--plan", planId, "--to", target.id, ...depthArgs, "--json"],
         root,
         output
       );
@@ -1153,6 +1179,8 @@ export function activate(context: vscode.ExtensionContext) {
       webviewOptions: { retainContextWhenHidden: true },
     }),
     vscode.commands.registerCommand("stateroot.inspectPeers", inspectPeers),
+    vscode.commands.registerCommand("stateroot.broadcast", sendBroadcast),
+    vscode.commands.registerCommand("stateroot.broadcastHistory", recentBroadcasts),
     vscode.commands.registerCommand("stateroot.openWorkbench", (tab?: string) => {
       if (typeof tab === "string") {
         selectedTab = tab;

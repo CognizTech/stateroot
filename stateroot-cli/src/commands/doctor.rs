@@ -303,6 +303,7 @@ pub async fn run(
         // resolved to stateroot 0.1.1 while the box ran 0.1.5 and no digest
         // was ever injected).
         checks.extend(hook_binary_checks(&home));
+        checks.extend(hook_scope_checks(&home, &ctx.cwd));
     }
 
     // Federation doctors (local engines).
@@ -818,6 +819,87 @@ pub(crate) fn test_cmd_probes() -> Option<Vec<String>> {
 /// health seam read configs identically.
 use stateroot_core::harness_install::health::{binary_of_command, extract_hook_commands};
 
+fn foreign_path(binary: &str) -> bool {
+    if cfg!(windows) {
+        binary.starts_with('/') && !binary.starts_with("//")
+    } else {
+        binary.starts_with(r"\\") || binary.as_bytes().get(1) == Some(&b':')
+    }
+}
+
+// These harnesses can layer project and user profiles. A potential overlap
+// is advisory: project trust and native matching decide what actually fires.
+fn hook_scope_checks(home: &Path, cwd: &Path) -> Vec<Check> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut checks = Vec::new();
+    for id in ["codex", "claude-code", "cursor", "gemini-cli", "codebuddy"] {
+        let Some(quirk) = registry::quirk(id) else {
+            continue;
+        };
+        let Some(target) = quirk.hooks else { continue };
+        let Some(user) = paths::hook_target_path(home, quirk) else {
+            continue;
+        };
+        let mut candidates = vec![user.clone()];
+        if id == "codex" {
+            candidates.push(user.with_file_name("config.toml"));
+        }
+        for dir in cwd.ancestors() {
+            candidates.push(dir.join(target.path));
+            match id {
+                "claude-code" => candidates.push(dir.join(".claude/settings.local.json")),
+                "codex" => candidates.push(dir.join(".codex/config.toml")),
+                _ => {}
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut sources = BTreeMap::new();
+        let mut warnings = BTreeSet::new();
+        for path in candidates {
+            if !path.is_file() || !seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone()))
+            {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let doc: Option<Value> = if path.extension().is_some_and(|e| e == "toml") {
+                toml::from_str::<toml::Value>(&text)
+                    .ok()
+                    .and_then(|v| serde_json::to_value(v).ok())
+            } else {
+                serde_json::from_str(&text).ok()
+            };
+            let Some(map) = doc.as_ref().and_then(|v| v["hooks"].as_object()) else {
+                continue;
+            };
+            stateroot_core::harness_install::health::visit_hook_commands(map, |event, cmd| {
+                let Some((_, action)) = cmd.rsplit_once(" hook ") else {
+                    return;
+                };
+                if binary_of_command(cmd).is_some_and(|bin| foreign_path(&bin)) {
+                    warnings.insert(format!("foreign executable in {}", path.display()));
+                } else if let Some(first) =
+                    sources.insert((event.to_owned(), action.to_owned()), path.clone())
+                {
+                    warnings.insert(format!(
+                        "possible duplicate in {} and {}",
+                        first.display(),
+                        path.display()
+                    ));
+                }
+            });
+        }
+        for warning in warnings {
+            checks.push(Check {
+                label: format!("hook scope ({id})"), ok: false, hard: false, repair: None,
+                detail: format!("{warning}. Check the harness's active sources and run stateroot install on the owning OS. Review project overrides separately."),
+            });
+        }
+    }
+    checks
+}
+
 /// Run one hook binary's `--version` and grade it against this cli.
 /// The probe is BOUNDED: a hung custom binary must never block doctor.
 fn check_one_binary(harness_id: &str, binary: &str, probe: &dyn Fn(&str) -> bool) -> Check {
@@ -831,7 +913,7 @@ fn check_one_binary(harness_id: &str, binary: &str, probe: &dyn Fn(&str) -> bool
             repair: None,
         };
     }
-    if binary != "stateroot" && !Path::new(binary).is_file() {
+    if foreign_path(binary) || (binary != "stateroot" && !Path::new(binary).is_file()) {
         return Check {
             label,
             ok: false,
@@ -1553,6 +1635,41 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn hook_scope_distinguishes_inactive_foreign_and_overlapping_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("user");
+        let cwd = root.path().join("project");
+        let write = |dir: &Path, handler: Value| {
+            std::fs::create_dir_all(dir.join(".cursor")).unwrap();
+            std::fs::write(
+                dir.join(".cursor/hooks.json"),
+                serde_json::json!({"hooks":{"stop":[handler]}}).to_string(),
+            )
+            .unwrap();
+        };
+        let native = serde_json::json!({"command":"stateroot hook stop --harness cursor"});
+        write(&home, native.clone());
+        write(&cwd, native);
+        assert!(hook_scope_checks(&home, &cwd)
+            .iter()
+            .any(|c| c.detail.contains("possible duplicate")));
+        let foreign = if cfg!(windows) {
+            "/opt/stateroot"
+        } else {
+            "C:/bin/stateroot.exe"
+        };
+        write(
+            &cwd,
+            serde_json::json!({"command":format!("{foreign} hook stop --harness cursor")}),
+        );
+        assert!(hook_scope_checks(&home, &cwd)
+            .iter()
+            .any(|c| c.detail.contains("foreign executable")));
+        write(&cwd, serde_json::json!({"command":"echo hello"}));
+        assert!(hook_scope_checks(&home, &cwd).is_empty());
+    }
+
     #[test]
     fn hook_binary_checks_walk_installed_configs() {
         let home = tempfile::tempdir().expect("home");

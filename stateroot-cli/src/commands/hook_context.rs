@@ -71,7 +71,8 @@ fn codex_tokens(home: &Path, project: &Path, event: &str, default: Option<usize>
                 .filter_map(|group| group["hooks"].as_array())
                 .flatten()
             {
-                let Some(command) = handler["command"].as_str() else {
+                let command = stateroot_core::harness_install::hooks::active_command(handler);
+                let Some(command) = command else {
                     continue;
                 };
                 if !stateroot_core::harness_install::health::is_stateroot_hook_command(command)

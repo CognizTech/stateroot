@@ -268,6 +268,14 @@ Start a fresh conversation after installing or updating StateRoot. If the app as
 | Kimi Work | Setup projects the skill into the detected desktop profile. Use the native plugin package for lifecycle hooks and project MCP. |
 | Claude Cowork | Use a local plugin package with a runtime that can reach the CLI and checkout. A remote VM may only have the skill. |
 
+For hook failures in a shared checkout, ask the agent to run `stateroot doctor`
+from the failing directory. It checks for overlapping or foreign StateRoot
+commands in Codex, Claude Code, Cursor, Gemini CLI and CodeBuddy profiles and
+ancestor project files. These warnings describe possible configuration conflicts.
+Doctor never runs project hooks to test them. Refresh managed user hooks with
+`stateroot install` on their own OS. Keep Windows and WSL user profiles separate.
+Self-update also refreshes managed hooks during installation repair.
+
 Ask the agent to check this conversation with `stateroot doctor --json` in ChatGPT Work, or `stateroot doctor --harness <client> --session <id> --json` for a specific native session. Doctor separates manual resume from hook delivery and limits integration evidence to this installation. Old evidence without a runtime identifier remains in project history. A saved checkpoint can have a pending snapshot if the sandbox denies Git writes. The continuity service retries the current checkout when permitted.
 
 Use `stateroot plugin build --harness kimi-work --out <new-folder>` or `--harness claude-cowork` outside the checkout. Import the result through the app's plugin controls. The package is tied to this checkout. For a portable Agent Plugins host, `--harness chatgpt-work` builds the portable format. Native client support and hook permissions determine which events reach StateRoot.
@@ -334,6 +342,17 @@ For asks and notices, `fork:<name>`, `plan:<open-plan-id>`, or
 `trunk:<harness>` selects a unique registered session. Ambiguous matches
 require an exact address. A retry with the same selector and request ID stays
 bound to the original recipient. A one-way `peer notify` carries no request for a reply.
+
+### Broadcast within a project
+
+```sh
+stateroot peer broadcast --to fork:frontend --to delegate:backend --as "$self" --ask "Is the new API ready?" --json
+stateroot peer broadcast-status "$request_id" --as "$self" --json
+```
+
+The default is a one-way notice. Add `--ask` for a separate reply thread per recipient or `--mode steer` to request immediate steering where supported. Supply at least two distinct sessions. The sender can select exact addresses and the same local selectors as `peer ask`. StateRoot resolves the whole audience before delivery, collapses repeated addresses and rejects ambiguous selectors, self-delivery and multiple checkouts of the same native session.
+
+The request UUID pins the original recipients. Use a caller-generated `--request-id` when a command could be interrupted. Retry with the same ID and arguments to fill missing deliveries. Each inbox is written independently before native wakes start. A partial write can leave successful deliveries in place. Inspect individual threads with `peer show`.
 
 ### Contact a previous delegate
 
@@ -495,7 +514,7 @@ stateroot delegate status <id>             # the record + a bounded log tail
 
 - **The worker** — the spawn launches a detached copy of the same binary
   (hidden `--_worker`) with stdout/stderr redirected into
-  `.stateroot/delegations/<ts>-<h>-d<depth>.log`. The worker runs the full
+  `.stateroot/delegations/<ts>-<h>-d<depth>-<launch>.log`. The worker runs the full
   path (resolve → depth guard → prompt wrap → capture, no kill condition)
   and finalizes the record (`outcome: completed|failed`, `exit_code`,
   `duration_ms`, `ended_at`) plus an episodic lineage note. `completed`
@@ -525,10 +544,21 @@ stateroot delegate status <id>             # the record + a bounded log tail
   binary probes on PATH. Unknown harnesses, handoff-only harnesses (e.g.
   `cursor`), and missing binaries are loud errors listing the available
   cli-mode harnesses.
-- **Depth cap** — `STATEROOT_DELEGATION_DEPTH` guards recursion: at depth ≥
-  2 the spawn refuses ("a subagent may not spawn further subagents") and
-  nothing is spawned or recorded. The worker runs at parent depth + 1; its
-  own depth guard then enforces the cap inside the delegation as well.
+- **Nested delegation.** The coordinator starts at depth 0. Each worker
+  adds one level, including when an internal launcher starts the harness.
+  The default limit is four generations. `stateroot delegate depth --json`
+  reports `depth`, `max_depth`, `remaining` and `can_delegate`. A worker at the
+  limit still executes its assignment. Further delegation is refused before
+  creating a plan fork or reservation.
+- **Optional limit.** Use `--max-depth N` with a positive integer on task or
+  plan delegation. At the root, 1 permits direct workers, 2 permits their
+  children too. A descendant may lower the absolute ceiling. Retries and
+  reassignments preserve restrictions. The launch record retains caller
+  `depth` and adds `worker_depth`, `max_depth` and `remaining`. The launch prompt
+  and `delegate status` report the worker's allowance. Historical records
+  can lack these fields. The guard depends on harness inheritance of
+  `STATEROOT_DELEGATION_DEPTH` and `STATEROOT_DELEGATION_MAX_DEPTH`. It applies
+  to StateRoot delegation, independent of native subagent and peer controls.
 - **Flags** — `--skill <slug>` (repeatable) projects StateRoot skill
   packages into the run; `--ambient-skills` opts into the harness's own
   skill discovery; `--json` prints the running record as the spawn envelope.

@@ -151,6 +151,23 @@ An assignment opens a dedicated peer. Recurrences reuse that live conversation w
 
 `schedule native [--source openclaw|hermes|codex] --json` checks the user's local sources on demand. Native jobs stay with their scheduler. On an explicit move request use `schedule move <openclaw|hermes> <native-id> --assign <harness> --preview`. Confirm the intended project, task, cadence, timezone and destination against the user's request, then repeat without `--preview`. Move only supported prompt jobs. This preserves prompt and timing with the selected receiver's native configuration. StateRoot pauses the original and verifies it before arming the project job. Leave the original paused. If interrupted inspect both records before retrying. Codex automation files are read-only here.
 
+## Nested delegation
+
+Run `stateroot delegate depth --json` in the current agent. The launch prompt
+also reports the worker's level and remaining generations. If a host strips
+environment variables, honor the tighter limit in the original assignment and
+consult the parent if the two disagree. Keep the inherited environment intact.
+
+For example, `stateroot delegate --to claude --task "Review the API" --max-depth 2`
+from depth 0 lets Claude delegate once more. A child at depth 2 must complete
+its own work. To end a branch at the next agent, choose current depth plus one.
+The cap controls nesting. Keep parallel assignments bounded by independent work
+and available resources. Use separate worktrees for overlapping writes.
+
+## Broadcast retries
+
+Use one `--to` per intended session within the project. Exact addresses and unique `delegate:`, `fork:`, `trunk:` and `plan:` selectors work. Use `--request-id <uuid>` before sending when interruption is possible. A retry from the same address with the same ID, selectors, message, mode and reply choice reuses the saved recipients. Inspect each exchange with `peer show <thread>`. A pending native receipt can outlast the sender. Ask for replies with `--ask` and check each one before treating the group as ready.
+
 ## Returning to a worker
 
 A delegation ID addresses its current attempt. Check `delegate status <id> --json`

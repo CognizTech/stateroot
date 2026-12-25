@@ -5,6 +5,19 @@ StateRoot is pre-1.0 and milestones land as minor versions.
 
 ## Unreleased
 
+## v0.2.26 — 2026-12-25
+
+- Broadcast notices, questions and steering messages to selected peers and
+  inspect delivery receipts for each recipient.
+- Set an optional delegation depth and see how many generations a worker
+  can still launch.
+- Setup detects more desktop installations and repairs managed integrations
+  during updates while respecting harness opt-outs.
+- Codex and Claude Code hooks handle mixed Windows and WSL profiles.
+  Doctor reports possible duplicate and foreign hook commands.
+- The editor extension adds broadcasts, delegation depth controls and
+  initialization for trusted workspaces.
+
 ## v0.2.25 — 2026-12-23
 
 - Fixed a staged merge bug that could restore old files from the original

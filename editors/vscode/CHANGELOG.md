@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.35
+
+- Send a notice, request replies or steer selected agents from Work. Revisit individual delivery receipts in Recent broadcasts.
+- Choose an optional maximum depth for a parallel plan and see each worker’s remaining generations.
+- Initialize trusted workspace folders even when the CLI was installed earlier.
+
 ## 0.2.34
 
 - Updated the bundled CLI installers to support Gitee downloads.

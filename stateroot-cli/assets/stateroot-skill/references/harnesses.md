@@ -85,6 +85,20 @@ Claude settings file with the intended provider and credentials.
 
 ## Codex / Kimi Code (AGENTS.md harnesses)
 
+On Windows, Codex uses `commandWindows` for each managed hook. The default
+`:` is a shell no-op when WSL sees the Windows profile as a project. Keep
+the Linux profile's own hooks active. For exit 127 under a mounted profile,
+inspect both hook sources with `/hooks`. Refresh the Windows installation
+from Windows, restart affected sessions and review changed hooks in Codex.
+
+For a shared checkout, keep separate native profile directories. Codex and
+Claude Code shell hooks distinguish macOS, Linux and Git Bash. Windows
+Claude without Git Bash keeps its native command. Run `stateroot doctor`
+from the affected working directory. A hook scope warning identifies a
+possible overlap, not proof of two deliveries. Check project trust, matchers
+and the active shell before editing anything. Never delete another OS's
+profile or a custom handler to clear a warning.
+
 - Marked block appended to the project `AGENTS.md` — from `assets/agents-block.md`.
 - The block is delimited by `<!-- stateroot:begin -->` / `<!-- stateroot:end -->` so `stateroot skill install` can update it idempotently without touching hand-written content.
 - One block per `AGENTS.md`; re-installing replaces the block in place.

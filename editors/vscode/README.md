@@ -44,6 +44,10 @@ depend on the connected agent and its installed CLI.
 - **Fork:** use separate project copies for independent tasks while sharing useful knowledge.
 - **Merge:** ask your coordinator to review, check and combine the accepted work while preserving its history.
 
+In **Work → Broadcast**, select at least two registered conversations across the project’s forks. Send a one-way notice, ask each agent to reply, or request steering for work already in progress. Sending may wake idle agents. **Recent broadcasts** keeps the last 20 receipt references for this editor workspace. Choose a recipient to read the exchange or refresh to check for replies. After an interrupted send, use **Retry same request** to preserve the original recipients.
+
+In **Plans**, choose **Set depth and run** to set a limit for a parallel plan. A depth of 1 allows a direct worker. A depth of 2 also lets that worker delegate. **Run in parallel** uses the CLI default. Work cards show the depth and remaining levels when the CLI records them. Both broadcast and depth controls require a CLI with these commands.
+
 When two agents are already working in this project, ask one to send the other a question through StateRoot. In **Work → Inspect peer messaging**, find registered sessions by harness and fork, copy an exact address for your agent, or open an exchange by its ID to see the question, reply and delivery status. This inspector requires StateRoot CLI **v0.2.17** or later.
 
 > Ask the backend agent on the other fork whether an empty search should return HTTP 200 and `[]`. Bring the reply back here and give me the exchange ID.

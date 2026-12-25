@@ -36,7 +36,58 @@ fn bak_path(path: &Path) -> PathBuf {
 }
 
 fn command_for(quirk: &HarnessQuirk, canonical: &str) -> String {
-    paths::hook_command(quirk.id, canonical)
+    let command = paths::hook_command(quirk.id, canonical);
+    if !matches!(quirk.id, "claude-code" | "codex") || command.starts_with("stateroot ") {
+        return command;
+    }
+    // These adapters run POSIX shell commands. Use shell builtins only,
+    // leaving stdin, stdout and the native hook's exit code untouched.
+    let guard = match std::env::consts::OS {
+        "linux" => LINUX_GUARD,
+        "macos" => MAC_GUARD,
+        "windows" if quirk.id == "claude-code" && git_bash_installed() => GIT_GUARD,
+        _ => "",
+    };
+    format!("{guard}{command}")
+}
+
+const LINUX_GUARD: &str = "[ ! -x /usr/bin/sw_vers ] && [ ! -x /usr/bin/cygpath.exe ] || exit 0; ";
+const MAC_GUARD: &str = "[ -x /usr/bin/sw_vers ] || exit 0; ";
+const GIT_GUARD: &str = "[ -x /usr/bin/cygpath.exe ] || exit 0; ";
+
+fn git_bash_installed() -> bool {
+    std::env::var_os("CLAUDE_CODE_GIT_BASH_PATH").is_some_and(|p| Path::new(&p).is_file())
+        || std::env::var_os("ProgramFiles")
+            .is_some_and(|p| Path::new(&p).join("Git/bin/bash.exe").is_file())
+}
+
+pub(super) fn unguard(command: &str) -> &str {
+    [LINUX_GUARD, MAC_GUARD, GIT_GUARD]
+        .iter()
+        .find_map(|prefix| command.strip_prefix(prefix))
+        .unwrap_or(command)
+}
+
+/// Resolve the command the local host can run, separate from ownership
+/// (the installer must also recognize inactive registrations).
+pub fn active_command(handler: &Value) -> Option<&str> {
+    let command = if cfg!(windows) {
+        handler
+            .get("commandWindows")
+            .or_else(|| handler.get("command"))
+    } else {
+        handler.get("command")
+    }?
+    .as_str()?;
+    if command == ":"
+        || command == "exit 0"
+        || (!cfg!(windows) && command.starts_with(GIT_GUARD))
+        || (!cfg!(target_os = "macos") && command.starts_with(MAC_GUARD))
+        || (!cfg!(target_os = "linux") && command.starts_with(LINUX_GUARD))
+    {
+        return None;
+    }
+    Some(command)
 }
 
 /// Escape a value for a TOML basic (double-quoted) string. Windows hook
@@ -69,6 +120,27 @@ fn toml_hook_block(harness_event: &str, command: &str) -> String {
     )
 }
 
+// Codex also discovers a Windows profile as project config from WSL.
+// Keep the executable in the platform-specific field to avoid double capture.
+fn nested_handler(id: &str, command: String, windows: bool) -> Value {
+    if id == "codex" && windows {
+        json!({"type":"command", "command":":", "commandWindows":command})
+    } else if id == "codex" {
+        json!({"type":"command", "command":command, "commandWindows":"exit 0"})
+    } else {
+        json!({"type":"command", "command":command})
+    }
+}
+
+/// Read the managed Windows form as well as legacy single-command handlers.
+pub fn handler_command(handler: &Value) -> Option<&str> {
+    let command = handler.get("command")?.as_str()?;
+    if command == ":" {
+        return handler.get("commandWindows")?.as_str();
+    }
+    Some(command)
+}
+
 fn nested_entries(quirk: &HarnessQuirk) -> Map<String, Value> {
     let mut out = Map::new();
     for (harness_event, canonical) in quirk.event_map {
@@ -76,10 +148,7 @@ fn nested_entries(quirk: &HarnessQuirk) -> Map<String, Value> {
             (*harness_event).to_string(),
             json!([{
                 "matcher": "",
-                "hooks": [{
-                    "type": "command",
-                    "command": command_for(quirk, canonical),
-                }],
+                "hooks": [nested_handler(quirk.id, command_for(quirk, canonical), cfg!(windows))],
             }]),
         );
     }
@@ -114,6 +183,16 @@ fn nested_entries(quirk: &HarnessQuirk) -> Map<String, Value> {
         out["CwdChanged"][0]["hooks"].as_array_mut().unwrap().push(json!({
             "type":"command", "command":command_for(quirk,"claude_peer_wait"), "asyncRewake":true, "timeout":604800
         }));
+        for group in out.values_mut() {
+            for hook in group[0]["hooks"].as_array_mut().unwrap() {
+                if hook["command"]
+                    .as_str()
+                    .is_some_and(|cmd| cmd.starts_with(GIT_GUARD))
+                {
+                    hook["shell"] = json!("bash");
+                }
+            }
+        }
     }
     out
 }
@@ -286,24 +365,12 @@ fn install_nested_entries(
 
 /// True when a hook entry (nested or flat) invokes stateroot.
 fn is_stateroot_entry(entry: &Value) -> bool {
-    let commands: Vec<&str> = entry
-        .get("hooks")
-        .and_then(|h| h.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|h| h.get("command").and_then(|c| c.as_str()))
-                .collect()
-        })
-        .unwrap_or_else(|| {
-            entry
-                .get("command")
-                .and_then(|c| c.as_str())
-                .into_iter()
-                .collect()
-        });
-    commands
-        .iter()
-        .any(|command| command.contains("stateroot hook") || command.contains("stateroot.exe hook"))
+    let owned =
+        |item: &Value| handler_command(item).is_some_and(super::health::is_stateroot_hook_command);
+    match entry.get("hooks").and_then(Value::as_array) {
+        Some(handlers) => handlers.iter().any(owned),
+        None => owned(entry),
+    }
 }
 
 /// Remove stateroot-owned handlers from inside a nested matcher entry's
@@ -1439,6 +1506,36 @@ fn enable_openclaw_plugin_entry(openclaw_home: &Path) -> Result<Option<String>, 
 mod tests {
     use super::*;
     use crate::harness_install::registry::quirk;
+
+    #[test]
+    fn codex_windows_handler_avoids_a_second_invocation_in_wsl() {
+        let command = r#""C:/User Name/stateroot.exe" hook pre_tool_use --harness codex"#;
+        let handler = nested_handler("codex", command.to_owned(), true);
+        assert_eq!(handler["command"], ":");
+        assert_eq!(handler["commandWindows"], command);
+        assert_eq!(handler_command(&handler), Some(command));
+        let old = nested_handler("codex", command.to_owned(), false);
+        assert_eq!(old["command"], command);
+        assert_eq!(old["commandWindows"], "exit 0");
+        assert_eq!(active_command(&old).is_some(), !cfg!(windows));
+        assert_eq!(active_command(&handler).is_some(), cfg!(windows));
+        for (guard, active) in [
+            (MAC_GUARD, cfg!(target_os = "macos")),
+            (LINUX_GUARD, cfg!(target_os = "linux")),
+            (GIT_GUARD, cfg!(windows)),
+        ] {
+            let guarded = json!({"command": format!("{guard}{command}")});
+            assert_eq!(active_command(&guarded).is_some(), active);
+            assert_eq!(
+                health::binary_of_command(handler_command(&guarded).unwrap()),
+                health::binary_of_command(command)
+            );
+        }
+        let foreign = json!({"type":"command","command":":","commandWindows":"other.exe"});
+        let mut group = json!({"hooks":[old,foreign.clone(),handler]});
+        strip_owned_handlers(&mut group);
+        assert_eq!(group["hooks"], json!([foreign]));
+    }
 
     #[test]
     fn cursor_session_end_timeout_is_shorter_than_session_start() {

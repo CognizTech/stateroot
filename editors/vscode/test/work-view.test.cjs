@@ -29,6 +29,23 @@ test("Work opens the on-demand peer messaging inspector", () => {
   assert.equal(posted.at(-1).type, "inspectPeers");
 });
 
+test("Work routes broadcast actions and distinguishes final and legacy worker depth", () => {
+  const { panel, posted, push } = loadWorkbench();
+  const worker = { id: "task", harness: "claude", task: "Review", status: "running" };
+  const render = fields => push({ ...BASE, delegations: [{ ...worker, ...fields }] });
+  assert.doesNotMatch(render({}), /Depth |levels left|Direct work only/);
+  assert.match(render({ worker_depth: 1, max_depth: 4 }), /Depth 1 of 4 · 3 levels left/);
+  const html = render({ worker_depth: 2, max_depth: 2 });
+  assert.match(html, /Depth 2 of 2 · Direct work only/);
+  for (const action of ["broadcast", "broadcastHistory"]) {
+    assert.ok(html.includes(`data-act="${action}"`));
+    panel.listeners.click({ target: { nodeType: 1, closest: () => ({
+      getAttribute: key => key === "data-act" ? action : null,
+    }) } });
+    assert.equal(posted.at(-1).type, action);
+  }
+});
+
 test("lineage keeps graph rails and makes missing topology actionable", () => {
   const { push } = loadWorkbench();
   const roots = [{ id: "a".repeat(40), parents: [], mainline: true }];

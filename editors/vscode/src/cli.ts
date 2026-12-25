@@ -21,6 +21,7 @@ export interface DelegationTargets {
 }
 
 interface PeerSession {
+  is_self?: boolean;
   address: string;
   harness: string;
   session: string;

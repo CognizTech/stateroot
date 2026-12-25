@@ -373,6 +373,23 @@ pub enum PeerAction {
         #[arg(long)]
         request_id: Option<uuid::Uuid>,
     },
+    /// Send one message to multiple named sessions in this project and its forks
+    Broadcast {
+        /// Repeat for each address or selector (fork:, trunk:, plan:, delegate:).
+        #[arg(long, required = true)]
+        to: Vec<String>,
+        text: String,
+        /// Accept an independent reply from each recipient.
+        #[arg(long)]
+        ask: bool,
+        #[arg(long, default_value = "followup")]
+        mode: stateroot_core::peers::DeliveryMode,
+        /// Reuse on retry with the same message and audience.
+        #[arg(long)]
+        request_id: Option<uuid::Uuid>,
+    },
+    /// Inspect delivery and reply status for a previous broadcast
+    BroadcastStatus { id: uuid::Uuid },
     /// Send an answer back to the session that asked
     Reply {
         thread: String,
@@ -859,6 +876,9 @@ pub enum HarnessAction {
 
 #[derive(Debug, Clone, Args)]
 pub struct DelegateArgs {
+    /// Deepest worker generation allowed (root 0, default 4). Children may lower the limit.
+    #[arg(long, global = true, value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_depth: Option<u32>,
     #[command(subcommand)]
     pub action: Option<DelegateAction>,
     /// Harness to delegate to (a registry cli-mode harness: claude, codex, …).
@@ -906,6 +926,11 @@ pub struct DelegateArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum DelegateAction {
+    /// Show the calling agent's depth, limit and remaining generations.
+    Depth {
+        #[arg(long)]
+        json: bool,
+    },
     /// List CLI delegation targets and whether their executables resolve on this host.
     Targets {
         #[arg(long)]

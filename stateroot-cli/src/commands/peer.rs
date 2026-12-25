@@ -10,6 +10,7 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
+mod broadcast;
 mod codebuddy;
 pub(super) mod create;
 pub(super) mod reopen;
@@ -472,6 +473,14 @@ async fn recover(project: &Path) -> Result<()> {
     Ok(())
 }
 
+fn recipient(ctx: &Ctx, mail: &Mailbox, selector: &str) -> std::io::Result<Peer> {
+    if let Some(key) = selector.strip_prefix("delegate:") {
+        return super::delegate::worker::resolve(&ctx.cwd, mail, key)
+            .map_err(std::io::Error::other);
+    }
+    mail.resolve_recipient(selector)
+}
+
 pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
     if let PeerAction::CodexLauncher { codex } = &args.action {
         #[cfg(unix)]
@@ -501,6 +510,30 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
         Ok(())
     };
     match args.action {
+        PeerAction::Broadcast {
+            to,
+            text,
+            ask,
+            mode,
+            request_id,
+        } => {
+            let sender = own()?;
+            let id = request_id.unwrap_or_else(uuid::Uuid::now_v7);
+            let group = broadcast::Group::prepare(ctx, &mail, &sender, id, to, &text, ask, mode)?;
+            if !args.json {
+                println!("Broadcast {id}");
+            }
+            let errors = group.send(&mail, &sender, &text).await;
+            let (data, summary) = group.report(&mail, id, &errors);
+            print(data, summary)?;
+            ensure!(errors.is_empty(),"broadcast {id} has failed deliveries. Retry the same request with --request-id {id}");
+            Ok(())
+        }
+        PeerAction::BroadcastStatus { id } => {
+            let group = broadcast::Group::load(&mail, &own()?, id)?;
+            let (data, summary) = group.report(&mail, id, &Default::default());
+            print(data, summary)
+        }
         PeerAction::Receive { mode, thread } => {
             let peer = own()?;
             let offer = match thread.as_deref() {
@@ -742,11 +775,7 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                         mail.start(
                             &sender,
                             &mail.resolve_request_with(&sender, id, &to, || {
-                                if let Some(key) = to.strip_prefix("delegate:") {
-                                    return super::delegate::worker::resolve(&ctx.cwd, &mail, key)
-                                        .map_err(std::io::Error::other);
-                                }
-                                mail.resolve_recipient(&to)
+                                recipient(ctx, &mail, &to)
                             })?,
                             &text,
                             id,

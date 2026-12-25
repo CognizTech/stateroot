@@ -489,6 +489,7 @@ pub(crate) fn advance_authorized(ctx: &Ctx) -> Vec<serde_json::Value> {
             .filter(|p| p != &ctx.cwd)
             .map(|p| p.to_string_lossy().into_owned());
         let args = crate::cli::DelegateArgs {
+            max_depth: None,
             action: None,
             to: Some(assignment.harness.clone()),
             task: Some(dispatch.task.clone()),

@@ -19,7 +19,7 @@ function commandOf(config) {
   if (typeof process.env.STATEROOT_BIN === 'string' && process.env.STATEROOT_BIN.trim() !== '') {
     return process.env.STATEROOT_BIN
   }
-  return process.platform === 'win32' ? 'stateroot.cmd' : 'stateroot'
+  return process.platform === 'win32' ? 'stateroot.exe' : 'stateroot'
 }
 
 function frozenMessage(text) {

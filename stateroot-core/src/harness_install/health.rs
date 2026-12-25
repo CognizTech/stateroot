@@ -460,10 +460,7 @@ pub fn extract_hook_events(path: &Path, format: HookFormat) -> Option<Vec<String
 /// Event keys of one `event -> [entries]` map that hold a stateroot handler.
 fn owned_events_in_map(map: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
     let owned = |entry: &serde_json::Value| {
-        entry
-            .get("command")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(is_stateroot_hook_command)
+        super::hooks::active_command(entry).is_some_and(is_stateroot_hook_command)
     };
     let mut out = Vec::new();
     for (event, value) in map {
@@ -489,22 +486,28 @@ fn collect_event_map_commands(
     map: &serde_json::Map<String, serde_json::Value>,
     out: &mut Vec<String>,
 ) {
-    let mut push = |entry: &serde_json::Value| {
-        if let Some(command) = entry.get("command").and_then(serde_json::Value::as_str) {
-            if is_stateroot_hook_command(command) {
-                out.push(command.to_string());
-            }
-        }
-    };
-    for value in map.values() {
-        let Some(entries) = value.as_array() else {
-            continue;
-        };
-        for entry in entries {
-            push(entry);
-            if let Some(hooks) = entry.get("hooks").and_then(serde_json::Value::as_array) {
-                for nested in hooks {
-                    push(nested);
+    visit_hook_commands(map, |_, command| out.push(command.to_owned()));
+}
+
+/// Walk only effective StateRoot commands and retain the native event name.
+/// Doctor can inspect project files without executing anything in them.
+pub fn visit_hook_commands(
+    map: &serde_json::Map<String, serde_json::Value>,
+    mut visit: impl FnMut(&str, &str),
+) {
+    for (event, value) in map {
+        for entry in value.as_array().into_iter().flatten() {
+            for handler in std::iter::once(entry).chain(
+                entry
+                    .get("hooks")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten(),
+            ) {
+                if let Some(cmd) = super::hooks::active_command(handler)
+                    .filter(|cmd| is_stateroot_hook_command(cmd))
+                {
+                    visit(event, cmd);
                 }
             }
         }
@@ -525,13 +528,19 @@ pub fn is_stateroot_hook_command(command: &str) -> bool {
 /// the installer writes. The binary itself may contain spaces, so the split
 /// anchors on the LAST ` hook ` delimiter — never on the first whitespace.
 pub fn binary_of_command(command: &str) -> Option<String> {
-    let command = command.trim();
+    let command = super::hooks::unguard(command.trim());
     if command == "stateroot" {
         return Some("stateroot".to_string());
     }
     let (binary, _) = command.rsplit_once(" hook ")?;
     let binary = binary.trim().trim_matches('"');
-    if binary.is_empty() {
+    // An absolute filename after a wrapper (e.g. echo /opt/stateroot)
+    // is not the executable. Never adopt it during repair.
+    if binary.is_empty()
+        || (binary.contains(char::is_whitespace)
+            && !binary.starts_with(['/', '\\'])
+            && binary.as_bytes().get(1) != Some(&b':'))
+    {
         return None;
     }
     // Both separators: configs are read on the OS that wrote them, and a
@@ -1707,6 +1716,7 @@ mod tests {
             None
         );
         assert_eq!(binary_of_command("echo stateroot hook stop"), None);
+        assert_eq!(binary_of_command("echo /opt/stateroot hook stop"), None);
         // Spaces in the binary path are fine — the anchor is the LAST hook.
         assert_eq!(
             binary_of_command("/opt/my tools/stateroot hook stop --harness cursor").as_deref(),

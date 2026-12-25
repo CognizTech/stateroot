@@ -710,12 +710,13 @@ document.getElementById('panel').addEventListener('click', (event) => {
   else if (act === 'selectPlan') { vscode.postMessage({ type: 'selectPlan', id }); }
   else if (act === 'pickHarness') { state.selectedHarness = id; render(); }
   else if (act === 'approve') vscode.postMessage({ type: 'approvePlan', id });
-  else if (act === 'delegate') vscode.postMessage({ type: 'delegatePlan', id, harness: state.selectedHarness });
+  else if (act === 'delegate' || act === 'delegateDepth') vscode.postMessage({ type: 'delegatePlan', id, harness: state.selectedHarness, customDepth: act === 'delegateDepth' });
   else if (act === 'openPlan') vscode.postMessage({ type: 'openPlan', id });
   else if (act === 'reassign') vscode.postMessage({ type: 'reassign', id });
   else if (act === 'toggleFork') vscode.postMessage({ type: 'toggleFork', id });
   else if (act === 'prepareMerge') vscode.postMessage({ type: 'prepareMerge' });
   else if (act === 'recheckMerge') vscode.postMessage({ type: 'recheckMerge' });
+  else if (act === 'broadcast' || act === 'broadcastHistory') vscode.postMessage({ type: act });
   else if (act === 'inspectPeers') vscode.postMessage({ type: 'inspectPeers' });
   else if (act === 'cancelFork') vscode.postMessage({ type: 'cancelFork', id });
   else if (act === 'openWorktree') vscode.postMessage({ type: 'openWorktree', path: btn.getAttribute('data-path') });
@@ -948,7 +949,7 @@ function plans() {
   const readiness = node
     ? '<div class="card"><div class="kicker">Dependency readiness</div><div>' + esc(node.readiness) + ' · worker ' + esc(node.workerState) + (node.targetFork ? ' · fork ' + esc(node.targetFork) : '') + '</div>' + graphDetails(node) + (node.blockers || []).map(item => '<div class="muted">' + esc(item.code) + ': ' + esc(item.detail) + '</div>').join('') + '<div class="muted">Readiness informs automatic dispatch; manual delegation remains an explicit choice.</div></div>'
     : '<div class="muted">Dependency readiness unknown' + (state.planGraph && state.planGraph.unavailable ? ': ' + esc(state.planGraph.unavailable) : '') + '</div>';
-  return '<div class="split"><div class="list">' + left + '</div><div class="col"><div>' + esc(plan.title) + '</div><div class="muted">' + esc(plan.status) + ' · ' + esc(plan.id) + esc(todosLabel) + '</div>' + readiness + '<pre class="pre">' + esc(state.planExcerpt || '') + '</pre>' + planTodoBlock + '<div class="kicker">Assign execution</div><div>' + chips + '</div><div class="row">' + approve + done + '<button data-act="delegate" data-id="' + esc(plan.id) + '">Run in parallel</button><button class="secondary" data-act="openPlan" data-id="' + esc(plan.id) + '">Open full plan</button></div></div></div>';
+  return '<div class="split"><div class="list">' + left + '</div><div class="col"><div>' + esc(plan.title) + '</div><div class="muted">' + esc(plan.status) + ' · ' + esc(plan.id) + esc(todosLabel) + '</div>' + readiness + '<pre class="pre">' + esc(state.planExcerpt || '') + '</pre>' + planTodoBlock + '<div class="kicker">Assign execution</div><div>' + chips + '</div><div class="row">' + approve + done + '<button data-act="delegate" data-id="' + esc(plan.id) + '">Run in parallel</button><button class="secondary" data-act="delegateDepth" data-id="' + esc(plan.id) + '">Set depth and run</button><button class="secondary" data-act="openPlan" data-id="' + esc(plan.id) + '">Open full plan</button></div></div></div>';
 }
 function todos() {
   const lists = state.todos || [];
@@ -990,7 +991,9 @@ function work() {
     const cards = by[h].map(r => {
       const fail = ['failed','lost','timed_out'].includes(r.status);
       const reassign = fail && !r.closedPlan;
-      return '<div class="card' + (fail ? ' fail' : '') + '"><div>' + esc(r.status) + '</div><div class="muted">' + esc(r.task) + '</div><div class="muted">' + esc(r.id) + '</div>' +
+      const depth = Number.isInteger(r.worker_depth) && Number.isInteger(r.max_depth)
+        ? '<div class="muted">Depth ' + r.worker_depth + ' of ' + r.max_depth + ' · ' + (r.max_depth === r.worker_depth ? 'Direct work only' : (r.max_depth - r.worker_depth) + ' levels left') + '</div>' : '';
+      return '<div class="card' + (fail ? ' fail' : '') + '"><div>' + esc(r.status) + '</div>' + depth + '<div class="muted">' + esc(r.task) + '</div><div class="muted">' + esc(r.id) + '</div>' +
         (reassign ? '<div class="row" style="margin-top:8px"><button data-act="reassign" data-id="' + esc(r.id) + '">Reassign</button><button class="secondary" data-act="log" data-id="' + esc(r.id) + '">Log</button></div>' : '<div class="row" style="margin-top:8px"><button class="secondary" data-act="log" data-id="' + esc(r.id) + '">Log</button></div>') +
         '</div>';
     }).join('');
@@ -1017,7 +1020,7 @@ function work() {
   const merge = ready.length ? '<div class="row"><button data-act="prepareMerge"' + (selected.length ? '' : ' disabled') + '>Prepare integration (' + selected.length + ')</button></div><div class="muted">A coordinating agent reviews conflicts and continues a prepared merge; this panel never chooses source resolutions.</div>' : '';
   const compat = renderIntegrationCompat(!!state.integrationStale);
   const attemptBlock = renderAttemptBlock(state.attempt, state.attemptStatusUnavailable);
-  return '<div class="row"><button class="secondary" data-act="inspectPeers">Inspect peer messaging</button></div>' + compat + readiness + work + degraded + branches + attemptBlock + merge;
+  return '<div class="row"><button data-act="broadcast">Broadcast</button><button class="secondary" data-act="broadcastHistory">Recent broadcasts</button><button class="secondary" data-act="inspectPeers">Inspect peer messaging</button></div>' + compat + readiness + work + degraded + branches + attemptBlock + merge;
 }
 function learningsPanel() {
   const rows = state.learnings || [];
