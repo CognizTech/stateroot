@@ -1634,7 +1634,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn hook_scope_distinguishes_inactive_foreign_and_overlapping_sources() {
         let root = tempfile::tempdir().unwrap();
@@ -1648,8 +1647,12 @@ mod tests {
             )
             .unwrap();
         };
+        // Windows temp folders can have a real user profile as an ancestor.
+        // Compare with the same checkout before adding a project handler.
+        std::fs::create_dir_all(&cwd).unwrap();
         let native = serde_json::json!({"command":"stateroot hook stop --harness cursor"});
         write(&home, native.clone());
+        let baseline = hook_scope_checks(&home, &cwd);
         write(&cwd, native);
         assert!(hook_scope_checks(&home, &cwd)
             .iter()
@@ -1667,10 +1670,11 @@ mod tests {
             .iter()
             .any(|c| c.detail.contains("foreign executable")));
         write(&cwd, serde_json::json!({"command":"echo hello"}));
-        assert!(hook_scope_checks(&home, &cwd).is_empty());
+        assert_eq!(hook_scope_checks(&home, &cwd).len(), baseline.len());
     }
 
     #[test]
+    #[cfg(unix)]
     fn hook_binary_checks_walk_installed_configs() {
         let home = tempfile::tempdir().expect("home");
         let stale = stub_binary(home.path(), "0.1.1");
