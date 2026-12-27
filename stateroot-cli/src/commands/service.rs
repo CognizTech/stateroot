@@ -18,6 +18,8 @@
 //! remain inspectable, but this build never mutates an unproven manager or
 //! signals a numeric PID without a retained native process identity.
 
+mod scheduler;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
@@ -1236,7 +1238,6 @@ fn install_schtasks(ctx: &Ctx, kind: &str, exe: &Path) -> anyhow::Result<String>
     if probes_disabled() {
         return Ok(name);
     }
-    let program = schtasks_program();
     let host_launcher =
         scheduler_path(&launcher).ok_or_else(|| anyhow!("launcher Windows path unavailable"))?;
     let sid = current_windows_sid()
@@ -1250,11 +1251,8 @@ fn install_schtasks(ctx: &Ctx, kind: &str, exe: &Path) -> anyhow::Result<String>
         .ok_or_else(|| anyhow!("task definition Windows path unavailable"))?;
     let args = schtasks_create_args(&name, Path::new(&host_definition));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    if run_quiet(program, &refs) {
-        Ok(name)
-    } else {
-        Err(anyhow!("schtasks /create failed"))
-    }
+    scheduler::run(&refs)?;
+    Ok(name)
 }
 
 #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
@@ -1393,6 +1391,13 @@ fn current_user_task(xml: &str) -> bool {
     let Some(sid) = xml_value(&principal, "UserId") else {
         return false;
     };
+    if xml_value(xml, "Settings").is_some_and(|settings| {
+        ["Enabled", "AllowStartOnDemand"]
+            .iter()
+            .any(|key| xml_value(&settings, key).is_some_and(|v| v != "true"))
+    }) {
+        return false;
+    }
     xml_value(xml, "Triggers")
         .and_then(|triggers| xml_value(&triggers, "LogonTrigger"))
         .filter(|trigger| xml_value(trigger, "Enabled").is_none_or(|v| v == "true"))
@@ -1781,6 +1786,15 @@ fn install_quiet(ctx: &Ctx, quiet: bool) -> anyhow::Result<()> {
             .into();
     }
     write_registration(&ctx.config_dir, kind, &detail, &exe)?;
+    if matches!(kind, "schtasks" | "wsl-schtasks")
+        && !probes_disabled()
+        && !registration_current(ctx, &exe)
+    {
+        return Err(anyhow!(
+            "Could not verify the registered Windows task, account and launcher. {}",
+            scheduler::REPAIR
+        ));
+    }
     say!(
         "continuity service registered ({kind}){detail_suffix}",
         detail_suffix = if detail.is_empty() {
@@ -1803,7 +1817,9 @@ fn install_quiet(ctx: &Ctx, quiet: bool) -> anyhow::Result<()> {
     if started_now && !rearmed {
         start_quiet(ctx, quiet)?;
     }
-    for finding in validate_registration(ctx, &exe, started_now || rearmed) {
+    // Scheduler starts already wait for a verified process heartbeat.
+    let wait = (started_now || rearmed) && !matches!(kind, "schtasks" | "wsl-schtasks");
+    for finding in validate_registration(ctx, &exe, wait) {
         say!("  {finding}");
     }
     Ok(())
@@ -1857,11 +1873,22 @@ fn start_quiet(ctx: &Ctx, quiet: bool) -> anyhow::Result<()> {
         }
         Some("schtasks") | Some("wsl-schtasks") if !probes_disabled() => {
             let name = schtasks_name(&ctx.config_dir);
-            if run_quiet(schtasks_program(), &["/run", "/tn", &name]) {
-                say!("continuity service started ({name})");
-                return Ok(());
+            scheduler::run(&["/run", "/tn", &name])?;
+            let deadline = std::time::Instant::now() + MANAGER_OP_TIMEOUT;
+            loop {
+                if service_live(ctx).0 {
+                    say!("continuity service started ({name}), heartbeat verified");
+                    return Ok(());
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(anyhow!(
+                        "Windows task {name} started but no verified heartbeat arrived within 10 seconds. Check {}. {}",
+                        log_path(&ctx.config_dir).display(),
+                        scheduler::REPAIR
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
             }
-            return Err(anyhow!("scheduled task start unconfirmed; no detached duplicate spawned; controls retained"));
         }
         _ => {}
     }
@@ -2526,6 +2553,14 @@ mod tests {
         let sid = "S-1-5-21-123";
         let xml = schtasks_definition(&launcher.display().to_string(), sid);
         assert!(current_user_task(&xml));
+        for key in ["Enabled", "AllowStartOnDemand"] {
+            let (head, settings) = xml.split_at(xml.find("<Settings>").unwrap());
+            let disabled = settings.replace(
+                &format!("<{key}>true</{key}>"),
+                &format!("<{key}>false</{key}>"),
+            );
+            assert!(!current_user_task(&format!("{head}{disabled}")));
+        }
         // Scheduler exports omit default values; their absence is not drift.
         assert!(current_user_task(
             &xml.replace("<Enabled>true</Enabled>", "")
