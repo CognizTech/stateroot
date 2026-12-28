@@ -39,7 +39,13 @@ pub(super) fn editor() -> Option<PathBuf> {
         .collect();
     #[cfg(windows)]
     if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-        for name in ["CodeBuddy CN", "CodeBuddy", "CodeBuddyCN"] {
+        for name in [
+            "CodeBuddy CN",
+            "CodeBuddy",
+            "CodeBuddyCN",
+            "WorkBuddy Code",
+            "WorkBuddyCode",
+        ] {
             dirs.push(PathBuf::from(&base).join("Programs").join(name).join("bin"));
         }
     }
@@ -54,7 +60,7 @@ pub(super) fn editor() -> Option<PathBuf> {
         };
         let Some(name) = product["applicationName"]
             .as_str()
-            .filter(|n| matches!(*n, "buddycn" | "buddy"))
+            .filter(|n| matches!(*n, "buddycn" | "buddy" | "workbuddy-code" | "workbuddycode"))
         else {
             continue;
         };
@@ -83,7 +89,7 @@ pub(super) struct Client {
     child: Child,
     lines: Lines<BufReader<ChildStdout>>,
     next: u64,
-    capabilities: Value,
+    resume_method: Option<&'static str>,
 }
 impl Client {
     pub(super) async fn open(
@@ -110,19 +116,33 @@ impl Client {
             child,
             lines,
             next: 0,
-            capabilities: Value::Null,
+            resume_method: None,
         };
         let init = client
             .call(
                 "initialize",
-                json!({"protocolVersion":1,"clientCapabilities":{}}),
+                json!({
+                    "protocolVersion": 2,
+                    "capabilities": {},
+                    "info": {"name": "stateroot", "version": crate::cli::BUILD_VERSION}
+                }),
             )
             .await?;
-        ensure!(
-            init["protocolVersion"] == 1,
-            "unsupported CodeBuddy ACP protocol"
-        );
-        client.capabilities = init["agentCapabilities"].clone();
+        client.resume_method = match init["protocolVersion"].as_u64() {
+            Some(2) => {
+                ensure!(
+                    init["capabilities"]["session"].is_object(),
+                    "CodeBuddy did not advertise ACP session support"
+                );
+                Some("session/resume")
+            }
+            Some(1) => {
+                let caps = &init["agentCapabilities"];
+                (caps["loadSession"] == true && caps["sessionCapabilities"]["list"].is_object())
+                    .then_some("session/load")
+            }
+            _ => anyhow::bail!("unsupported CodeBuddy ACP protocol"),
+        };
         Ok(client)
     }
     async fn send(&mut self, data: Value) -> Result<()> {
@@ -184,14 +204,9 @@ impl Client {
             .to_owned())
     }
     async fn load(&mut self, dir: &Path, peer: &Peer) -> Result<()> {
-        ensure!(
-            self.capabilities["loadSession"] == true
-                && self
-                    .capabilities
-                    .pointer("/sessionCapabilities/list")
-                    .is_some_and(Value::is_object),
-            "CodeBuddy cannot verify the requested session"
-        );
+        let method = self
+            .resume_method
+            .context("CodeBuddy cannot verify the requested session")?;
         let mut params = json!({"cwd":dir});
         let mut cursors = std::collections::HashSet::new();
         loop {
@@ -219,7 +234,7 @@ impl Client {
             params["cursor"] = json!(cursor);
         }
         self.call(
-            "session/load",
+            method,
             json!({"sessionId":peer.session,"cwd":dir,"mcpServers":[]}),
         )
         .await?;
@@ -246,18 +261,22 @@ impl Client {
                 json!({"sessionId":peer.session,"prompt":prompt}),
             )
             .await?;
-        ensure!(
-            result["stopReason"]
+        // ACP v2 acknowledges insertion immediately. Generation may still be running.
+        let receipt = if self.resume_method == Some("session/resume") {
+            result["messageId"]
                 .as_str()
-                .is_some_and(|s| matches!(s, "end_turn" | "max_tokens" | "max_turn_requests")),
-            "CodeBuddy did not confirm processing"
-        );
-        mail.record_native(
-            msg,
-            "codebuddy-acp",
-            DeliveryMode::Followup,
-            Some(&peer.session),
-        )?;
+                .filter(|id| !id.trim().is_empty())
+                .context("CodeBuddy did not confirm prompt insertion")?
+        } else {
+            ensure!(
+                result["stopReason"]
+                    .as_str()
+                    .is_some_and(|s| matches!(s, "end_turn" | "max_tokens" | "max_turn_requests")),
+                "CodeBuddy did not confirm processing"
+            );
+            &peer.session
+        };
+        mail.record_native(msg, "codebuddy-acp", DeliveryMode::Followup, Some(receipt))?;
         Mailbox::open(&mail.checkout(peer)?)?.acknowledge(peer, &msg.thread)?;
         Ok(())
     }

@@ -2281,16 +2281,32 @@ fn codebuddy_editor_binds_new_session_and_checks_checkout_before_followup() {
     let launcher = bin.join("buddycn");
     std::fs::write(&launcher,r#"#!/bin/sh
 set -eu
+case "$0" in
+  */workbuddy-code) v2=yes ;;
+  *) v2=no ;;
+esac
 test "$1" = --acp
 i=0
 while read -r request; do
   i=$((i+1))
   case "$request" in
-    *initialize*) result='{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}}' ;;
+    *initialize*)
+      if [ "$v2" = yes ]; then
+        case "$request" in *'"protocolVersion":2'*) ;; *) exit 3 ;; esac
+        result='{"protocolVersion":2,"capabilities":{"session":{}}}'
+      else
+        result='{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}}'
+      fi ;;
     *session/new*) result='{"sessionId":"worker"}' ;;
     *session/list*) result="$SESSION_LIST" ;;
-    *session/load*) result='{}' ;;
-    *session/prompt*) printf '%s\n' "$request" >> prompts; result='{"stopReason":"end_turn"}' ;;
+    *session/resume*) test "$v2" = yes; result='{}' ;;
+    *session/load*) test "$v2" = no; result='{}' ;;
+    *session/prompt*) printf '%s\n' "$request" >> prompts
+      if [ "$v2" = yes ]; then
+        result='{"messageId":"inserted-1"}'
+      else
+        result='{"stopReason":"end_turn"}'
+      fi ;;
     *) exit 2 ;;
   esac
   printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$i" "$result"
@@ -2335,9 +2351,16 @@ done
     assert_eq!(created["delivery_state"], "presented");
     let ask = ["ask", "trunk:codebuddy", "--as", sender, "followup"];
     assert_eq!(run(&ask, &project)["presented"], true);
+    std::fs::rename(&launcher, bin.join("workbuddy-code")).unwrap();
+    std::fs::write(
+        app.join("product.json"),
+        json!({"applicationName":"workbuddy-code","genieVersion":"5.0.0"}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(run(&ask, &project)["presented"], true);
     assert_eq!(run(&ask, temp.path())["presented"], false);
     let prompts = std::fs::read_to_string(project.join("prompts")).unwrap();
-    assert_eq!(prompts.lines().count(), 2);
+    assert_eq!(prompts.lines().count(), 3);
     assert!(prompts.contains("opening") && prompts.contains("followup"));
 }
 
