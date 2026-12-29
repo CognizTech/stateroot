@@ -1273,6 +1273,105 @@ struct HookOutput {
     working_inline: bool,
 }
 
+// Only a prompt that can reach the primary user conversation may
+// compete for the checkout's review receipt. Treat unknown origins as
+// ineligible when the host explicitly labels the event synthetic.
+fn direct_merge_turn(event: &str, payload: &Value) -> bool {
+    if event != "user_prompt_submit"
+        || [
+            "background",
+            "is_background",
+            "is_subagent",
+            "synthetic",
+            "is_synthetic",
+            "is_sidechain",
+            "isSidechain",
+            "is_replay",
+        ]
+        .iter()
+        .any(|key| payload[*key] == true)
+        || [
+            "parent_session_id",
+            "parentSessionId",
+            "parentID",
+            "agent_id",
+        ]
+        .iter()
+        .any(|key| {
+            payload[*key]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty())
+        })
+        || ["role", "source", "origin"].iter().any(|key| {
+            matches!(
+                payload[*key].as_str(),
+                Some(
+                    "assistant"
+                        | "system"
+                        | "subagent"
+                        | "tool"
+                        | "background"
+                        | "scheduler"
+                        | "peer"
+                        | "automation"
+                        | "resume"
+                        | "replay"
+                )
+            )
+        })
+        || payload["message"]["role"]
+            .as_str()
+            .is_some_and(|role| role != "user")
+    {
+        return false;
+    }
+    fn user_text(value: &Value) -> Option<&str> {
+        match value {
+            Value::String(t) if !t.trim().is_empty() => Some(t.trim_start()),
+            Value::Array(parts) => parts.iter().find_map(|part| {
+                if part["synthetic"] == true
+                    || part["type"]
+                        .as_str()
+                        .is_some_and(|kind| !matches!(kind, "text" | "input_text"))
+                {
+                    None
+                } else {
+                    user_text(part)
+                }
+            }),
+            Value::Object(_) if value["synthetic"] != true => value
+                .get("text")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("content").and_then(user_text)),
+            _ => None,
+        }
+    }
+    [
+        "prompt",
+        "text",
+        "message",
+        "user_message",
+        "content",
+        "input",
+        "parts",
+    ]
+    .iter()
+    .find_map(|key| payload.get(*key).and_then(user_text))
+    .is_some_and(|text| {
+        let text = text.trim_start();
+        !text.is_empty()
+            && ![
+                "StateRoot peer delivery ",
+                "StateRoot scheduled task",
+                "StateRoot delegation notice",
+                "<system-reminder>",
+                "<task-notification>",
+            ]
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
+    })
+}
+
 impl HookContext {
     fn emit(
         mut self,
@@ -1292,12 +1391,16 @@ impl HookContext {
         } else {
             None
         };
+        let mut native_peer = false;
         let presentation = peer.as_ref().and_then(|(mail, p)| {
             if matches!(quirk.id, "codex" | "kimi" | "kimi-code")
                 && canonical == "user_prompt_submit"
             {
                 match super::peer::received_native_input(mail, p, payload) {
-                    Ok(true) => return None,
+                    Ok(true) => {
+                        native_peer = true;
+                        return None;
+                    }
                     Err(err) => note!("native peer receipt unavailable: {err}"),
                     Ok(false) => {}
                 }
@@ -1325,6 +1428,13 @@ impl HookContext {
                 None
             })
         });
+        let review = (identity_event_marks(quirk, canonical)
+            && quirk.injection != Injection::None
+            && !native_peer
+            && direct_merge_turn(canonical, payload)
+            && peer_project_matches(quirk, project_dir, payload))
+        .then(|| stateroot_core::roots::pending_merge_brief(project_dir))
+        .flatten();
         let pending = presentation.as_ref().map(|(_, message)| message);
         let notice = pending.map(super::peer::notice);
         let mut block = String::new();
@@ -1341,6 +1451,12 @@ impl HookContext {
                 block.push('\n');
             }
             block.push_str(text);
+        }
+        if let Some(brief) = &review {
+            if !block.is_empty() {
+                block.push('\n');
+            }
+            block.push_str(&brief.text);
         }
         if !block.is_empty() {
             self.full.push_str("\n\n");
@@ -1367,9 +1483,24 @@ impl HookContext {
             &supporting,
         );
         if !delivery.text.is_empty() {
-            print_hook_injection(quirk, canonical, &delivery.text);
+            // A competing publish or abort may have won during rendering.
+            let mut text = delivery.text.as_str();
+            let filtered;
+            if let Some(brief) = review.as_ref().filter(|b| !b.current()) {
+                filtered = text.replace(&brief.text, "");
+                text = &filtered;
+            }
+            print_hook_injection(quirk, canonical, text);
             if std::io::Write::flush(&mut std::io::stdout()).is_err() {
                 return HookOutput::default();
+            }
+            if let Some(brief) = review
+                .as_ref()
+                .filter(|b| !delivery.retry && text.contains(&b.text))
+            {
+                if let Err(err) = brief.record() {
+                    note!("local merge review receipt unavailable: {err}");
+                }
             }
             if let (Some((mail, p)), Some(message), Some(notice)) = (&peer, pending, &notice) {
                 if !delivery.retry && delivery.text.contains(notice) {
@@ -2428,6 +2559,55 @@ fn spool_tail(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn direct_merge_turn_skips_background_and_synthetic_inputs() {
+        use serde_json::json;
+        for (event, payload) in [
+            ("session_start", json!({"prompt":"work"})),
+            ("post_tool_use", json!({"prompt":"work"})),
+            (
+                "user_prompt_submit",
+                json!({"prompt":"StateRoot peer delivery thread for bot"}),
+            ),
+            (
+                "user_prompt_submit",
+                json!({"role":"assistant","prompt":"resume"}),
+            ),
+            (
+                "user_prompt_submit",
+                json!({"prompt":"resume","background":true}),
+            ),
+            (
+                "user_prompt_submit",
+                json!({"prompt":"resume","parent_session_id":"child"}),
+            ),
+            ("user_prompt_submit", json!({"prompt":"  "})),
+            (
+                "user_prompt_submit",
+                json!({"background":true,"text":"continue"}),
+            ),
+            (
+                "user_prompt_submit",
+                json!({"parts":[{"text":"schedule","synthetic":true}]}),
+            ),
+            (
+                "user_prompt_submit",
+                json!({"message":{"role":"assistant","content":"resume"}}),
+            ),
+            (
+                "user_prompt_submit",
+                json!({"prompt":"StateRoot delegation notice\nhelp"}),
+            ),
+            ("user_prompt_submit", json!({})),
+        ] {
+            assert!(!super::direct_merge_turn(event, &payload));
+        }
+        assert!(super::direct_merge_turn(
+            "user_prompt_submit",
+            &json!({"prompt":"continue"})
+        ));
+    }
+
     use super::*;
 
     #[test]

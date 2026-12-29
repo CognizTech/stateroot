@@ -1307,6 +1307,9 @@ pub enum McpAction {
 
 #[derive(Debug, Args)]
 pub struct SnapArgs {
+    /// Require this exact full StateRoot tip on the current lineage.
+    #[arg(long, value_name = "OID")]
+    pub expected_tip: Option<String>,
     /// Free-text reason recorded in the root manifest + transition.
     #[arg(long)]
     pub reason: Option<String>,
@@ -1352,6 +1355,9 @@ pub struct DiffArgs {
 
 #[derive(Debug, Args)]
 pub struct RevertArgs {
+    /// Require this exact full StateRoot tip on the current lineage.
+    #[arg(long, value_name = "OID")]
+    pub expected_tip: Option<String>,
     /// Root hash to revert to (a NEW root is created; history is append-only).
     pub root: String,
     /// Do not ask for confirmation.
@@ -1491,6 +1497,9 @@ pub struct MergeArgs {
     /// merge transition. Repeatable; meaningful only with `--continue`.
     #[arg(long, value_name = "TEXT", requires = "continue_attempt")]
     pub evidence: Vec<String>,
+    /// Validate native command receipts from this staged merge candidate.
+    #[arg(long, value_name = "ID", requires = "continue_attempt")]
+    pub verification: Vec<String>,
     /// Keep the accumulated side at this fold, including earlier reconciliations
     /// or deletion. Inspect the reported ours blob before selecting each path.
     #[arg(long = "resolve-ours", value_name = "PATH")]

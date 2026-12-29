@@ -667,9 +667,26 @@ stateroot merge <fork> [<fork>…]
 stateroot merge --cleanup <fork> [<fork>…]
 stateroot merge --prepare <fork> [<fork>…] --json
 stateroot merge --status <attempt> --json
-stateroot merge --continue <attempt>
+stateroot merge --continue <attempt> [--verification <id>]...
 stateroot merge --abort <attempt>
 ```
+
+Use `snap --expected-tip <full-root-id>` to capture local edits against a
+specific checkpoint. A guarded `revert <target> --expected-tip <full-root-id> --yes`
+also requires a clean project tree. If either input moved, inspect the work
+and capture a fresh checkpoint before retrying.
+
+After a conflicting `merge --prepare`, the next direct user prompt in the
+trunk can receive a short review across harnesses. It lists filenames and
+overlaps and asks for a decision. Open the attempt with `merge --status`.
+Use `merge --abort` to discard a prepared candidate. Session starts, tool
+events and background deliveries leave the review pending.
+
+For checked publication, stage the reconciliation workspace, run `plan verify`
+there and stage again to seal its verification records. Attach each successful
+observation with `--verification <id>` on `merge --continue`. A change to the
+candidate's source, plan, or frozen inputs requires new validation.
+`--evidence` remains free-form review text.
 
 Session-start and explicit resume render the same capped failed-approach and
 context-only sections. Digests name verified project-file changes since the

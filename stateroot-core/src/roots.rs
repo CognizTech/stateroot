@@ -464,10 +464,12 @@ pub fn ensure_repo(dir: &Path) -> Result<Repository, RootsError> {
 use git2::Repository;
 
 mod lifecycle;
+mod local_merge;
 pub use lifecycle::{
     fork_lifecycle, park_fork, reconcile_retirements, reopen_fork, retire_eligible_fork,
     retirement_candidates, retirement_checkout, storage_lifecycle_report,
 };
+pub use local_merge::{pending_merge_brief, MergeBrief};
 
 fn signature() -> Result<git2::Signature<'static>, git2::Error> {
     git2::Signature::now("StateRoot", "local@stateroot")
@@ -1249,7 +1251,30 @@ fn persist_root(
     // report failure after silently publishing a root whose disk state the
     // caller is about to roll back.
     publication_fault(3)?;
-    repo.reference(&lineage, oid, true, "latest root")?;
+    let published = match expected_parent {
+        Some(old) => repo.reference_matching(&lineage, oid, true, old, "latest root"),
+        None => repo.reference(&lineage, oid, false, "first root"),
+    };
+    match published {
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.code(),
+                git2::ErrorCode::Modified | git2::ErrorCode::Exists | git2::ErrorCode::NotFound
+            ) =>
+        {
+            return Err(crate::safe_io::RefCasError::Moved {
+                refname: lineage.clone(),
+                expected: expected_parent
+                    .map_or_else(|| "<none>".to_owned(), |oid| oid.to_string()),
+                current: repo
+                    .refname_to_id(&lineage)
+                    .map_or_else(|_| "<none>".to_owned(), |oid| oid.to_string()),
+            }
+            .into());
+        }
+        Err(error) => return Err(error.into()),
+    }
     Ok((manifest, transition))
 }
 
@@ -1272,6 +1297,43 @@ pub fn create_root(
         harness,
         reason,
         snap_ctx,
+    )?;
+    clear_observed_snapshot(project_dir, pending.as_ref());
+    Ok(result)
+}
+
+/// Capture only if the full lineage tip still matches. None requires an empty lineage.
+pub fn create_root_expected(
+    project_dir: &Path,
+    harness: &str,
+    reason: &str,
+    snap_ctx: Option<&crate::snap_context::SnapContext>,
+    expected: Option<&str>,
+) -> Result<(RootManifest, Transition), RootsError> {
+    let lineage = lineage_refname_checked(project_dir)?;
+    let repo = ensure_repo(project_dir)?;
+    let guard = crate::safe_io::ResourceLock::acquire(crate::safe_io::ref_lock_path(
+        &local_store::root(project_dir).join("local/locks"),
+        &lineage,
+    ))
+    .map_err(crate::safe_io::RefCasError::from)?;
+    let current = latest_oid_for(&repo, project_dir)?.map(|oid| oid.to_string());
+    if current.as_deref() != expected {
+        return Err(RootsError::Merge(
+            "checkpoint capture refused: expected local root changed".into(),
+        ));
+    }
+    let pending = pending_snapshot(project_dir).ok().flatten();
+    let build = build_tree(&repo, project_dir)?;
+    let result = commit_new_root_locked(
+        &repo,
+        project_dir,
+        build.tree,
+        build.pinned,
+        harness,
+        reason,
+        snap_ctx,
+        Some(&guard),
     )?;
     clear_observed_snapshot(project_dir, pending.as_ref());
     Ok(result)
@@ -1427,6 +1489,23 @@ fn project_files_changed(
         let path = delta.new_file().path().or_else(|| delta.old_file().path());
         path.map(|p| !p.starts_with(".stateroot")).unwrap_or(true)
     }))
+}
+
+/// Compare eligible project files against the supplied checkpoint.
+pub fn working_files_match_checkpoint(project: &Path, root: &str) -> Result<bool, RootsError> {
+    let repo = ensure_repo(project)?;
+    product_files_match(&repo, project, git2::Oid::from_str(root)?)
+}
+
+pub(crate) fn product_files_match(
+    repo: &Repository,
+    project: &Path,
+    root: git2::Oid,
+) -> Result<bool, RootsError> {
+    let mut budget = ScanBudget::new(Instant::now(), Duration::MAX);
+    let preview =
+        build_tree_with_budget(repo, project, Some(&mut budget), TreeScope::ProductPreview)?;
+    Ok(!project_files_changed(repo, root, preview.tree)?)
 }
 
 /// Eligible project bytes only: bookkeeping roots may move without changing
@@ -1696,6 +1775,29 @@ fn commit_new_root(
     reason: &str,
     snap_ctx: Option<&crate::snap_context::SnapContext>,
 ) -> Result<(RootManifest, Transition), RootsError> {
+    commit_new_root_locked(
+        repo,
+        project_dir,
+        tree,
+        pinned,
+        harness,
+        reason,
+        snap_ctx,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_new_root_locked(
+    repo: &Repository,
+    project_dir: &Path,
+    tree: git2::Oid,
+    pinned: i64,
+    harness: &str,
+    reason: &str,
+    snap_ctx: Option<&crate::snap_context::SnapContext>,
+    lineage_guard: Option<&crate::safe_io::ResourceLock>,
+) -> Result<(RootManifest, Transition), RootsError> {
     let tree =
         crate::fidelity::publication_tree(repo, tree, project_dir, snap_ctx, "snapshot", None)?;
     let tree_bytes = tree_stats(repo, tree).1;
@@ -1752,10 +1854,10 @@ fn commit_new_root(
             tree_bytes,
             "snapshot",
             evidence,
-            None,
+            lineage_guard,
         ) {
             Err(RootsError::RefCas(crate::safe_io::RefCasError::Moved { .. }))
-                if attempt < CAS_RETRIES =>
+                if lineage_guard.is_none() && attempt < CAS_RETRIES =>
             {
                 attempt += 1;
                 continue;
@@ -2021,6 +2123,15 @@ fn lineage_entry(
         mainline: entry.mainline,
         fork_point: entry.fork_point,
     }
+}
+
+/// Containment follows all Git parents, including a fork folded as the
+/// second parent. The log's first-parent pagination is a display choice.
+pub fn lineage_contains(project: &Path, tip: &str, prior: &str) -> Result<bool, RootsError> {
+    let repo = ensure_repo(project)?;
+    let tip = commit_for(&repo, project, tip)?.id();
+    let prior = commit_for(&repo, project, prior)?.id();
+    Ok(tip == prior || repo.graph_descendant_of(tip, prior)?)
 }
 
 /// Walk the root lineage: mainline from latest, then side roots as forks.
@@ -2367,6 +2478,17 @@ pub fn revert_to_root(
     hash_prefix: &str,
     harness: &str,
 ) -> Result<(RootManifest, Transition), RootsError> {
+    revert_to_root_expected(project_dir, hash_prefix, harness, None)
+}
+
+/// A guarded restore also requires a clean product checkout. The ordinary
+/// explicit restore retains its existing dirty-workspace recovery contract.
+pub fn revert_to_root_expected(
+    project_dir: &Path,
+    hash_prefix: &str,
+    harness: &str,
+    expected_root: Option<&str>,
+) -> Result<(RootManifest, Transition), RootsError> {
     lineage_refname_checked(project_dir)?;
     let repo = ensure_repo(project_dir)?;
     let target = commit_for(&repo, project_dir, hash_prefix)?;
@@ -2377,6 +2499,18 @@ pub fn revert_to_root(
     let rollback_tree = build_tree(&repo, project_dir)?.tree;
     let recovery_parents: Vec<git2::Oid> =
         latest_oid_for(&repo, project_dir)?.into_iter().collect();
+    if let Some(expected) = expected_root {
+        let Some(&parent) = recovery_parents.first() else {
+            return Err(RootsError::Merge(
+                "restore refused: lineage is empty".into(),
+            ));
+        };
+        if parent.to_string() != expected || !product_files_match(&repo, project_dir, parent)? {
+            return Err(RootsError::Merge(
+                "restore refused: expected tip or working files changed".into(),
+            ));
+        }
+    }
     let recovery = commit_root(&repo, rollback_tree, &recovery_parents, "restore recovery")?;
     repo.reference(
         &format!("{ROOTS_REF_PREFIX}{recovery}"),
@@ -2417,6 +2551,13 @@ pub fn revert_to_root(
             return Err(RootsError::Merge(format!("restore not applied: live workspace changed after recovery capture; recovery root {recovery}; retry from current state")));
         }
         let parent = latest_oid_for(&repo, project_dir)?;
+        if expected_root
+            .is_some_and(|expected| parent.map(|oid| oid.to_string()).as_deref() != Some(expected))
+        {
+            return Err(RootsError::Merge(
+                "restore refused: expected tip moved before checkout".into(),
+            ));
+        }
         let parents: Vec<git2::Oid> = parent.into_iter().collect();
         let parent_hashes: Vec<String> = parents.iter().map(|o| o.to_string()).collect();
         let message = format!("revert to {} (by {harness})", &target_id[..12]);
@@ -2456,7 +2597,7 @@ pub fn revert_to_root(
             Some(&guard),
         ) {
             Err(RootsError::RefCas(crate::safe_io::RefCasError::Moved { .. }))
-                if attempt < CAS_RETRIES =>
+                if expected_root.is_none() && attempt < CAS_RETRIES =>
             {
                 checkout_root_tree(&repo, project_dir, rollback_tree, None)?;
                 attempt += 1;
@@ -3490,13 +3631,33 @@ fn merge_attempt_dir(project_dir: &Path) -> PathBuf {
     local_store::root(project_dir).join(MERGE_ATTEMPTS_DIR)
 }
 
+// Serialize sealing, validation, abort and publication for this attempt.
+// Resolve a prefix before turning it into a lock filename.
+fn attempt_lease(project: &Path, prefix: &str) -> Result<crate::safe_io::ResourceLock, RootsError> {
+    let attempt = merge_attempt(project, prefix)?;
+    if !attempt.id.starts_with("ma-")
+        || !attempt
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(RootsError::Merge("invalid attempt identifier".into()));
+    }
+    let path = local_store::root(project)
+        .join("local/locks")
+        .join(format!("merge-{}.lock", attempt.id));
+    crate::safe_io::ResourceLock::acquire(path).map_err(|e| RootsError::Merge(e.to_string()))
+}
+
 fn merge_attempt_path(project_dir: &Path, id: &str) -> PathBuf {
     merge_attempt_dir(project_dir).join(format!("{id}.json"))
 }
 
 /// Only the existing attempt binding can lend a reconciliation candidate its
 /// owner's ODB. Ordinary nested projects continue to own independent repos.
-fn reconciliation_owner(project: &Path) -> Result<Option<(PathBuf, MergeAttempt)>, RootsError> {
+pub(crate) fn reconciliation_owner(
+    project: &Path,
+) -> Result<Option<(PathBuf, MergeAttempt)>, RootsError> {
     let canonical = match project.canonicalize() {
         Ok(path) => path,
         // Ordinary not-yet-created projects still support explicit init.
@@ -3687,7 +3848,7 @@ pub fn prepare_merge_attempt(
         });
     }
 
-    let id = format!("ma-{}", &uuid::Uuid::now_v7().to_string()[..12]);
+    let id = format!("ma-{}", uuid::Uuid::now_v7().simple());
     let analysis = analyze_merge_attempt(project_dir, &id, &repo, trunk_tip, &frozen)?;
     let attempt = MergeAttempt {
         schema_version: MERGE_ATTEMPT_SCHEMA.into(),
@@ -4026,18 +4187,24 @@ pub fn merge_attempt(project_dir: &Path, id_prefix: &str) -> Result<MergeAttempt
         [] => Err(RootsError::NotFound(format!(
             "no merge attempt matching `{id_prefix}`"
         ))),
-        [id] => {
-            let text = std::fs::read_to_string(merge_attempt_path(project_dir, id))?;
-            let attempt: MergeAttempt = serde_json::from_str(&text)?;
-            if attempt.schema_version != MERGE_ATTEMPT_SCHEMA || attempt.id != *id {
-                return Err(RootsError::Merge("unsupported or mismatched merge-attempt schema/identity; no state or refs changed".into()));
-            }
-            Ok(attempt)
-        }
+        [id] => read_merge_attempt(project_dir, id),
         _ => Err(RootsError::Merge(format!(
             "merge attempt prefix `{id_prefix}` is ambiguous"
         ))),
     }
+}
+
+// Internal callers pass a filename stem enumerated from the local directory.
+fn read_merge_attempt(project_dir: &Path, id: &str) -> Result<MergeAttempt, RootsError> {
+    let text = std::fs::read_to_string(merge_attempt_path(project_dir, id))?;
+    let attempt: MergeAttempt = serde_json::from_str(&text)?;
+    if attempt.schema_version != MERGE_ATTEMPT_SCHEMA || attempt.id != id {
+        return Err(RootsError::Merge(
+            "unsupported or mismatched merge-attempt schema/identity; no state or refs changed"
+                .into(),
+        ));
+    }
+    Ok(attempt)
 }
 
 /// Drop attempt-local state only; roots, refs, and worktrees remain intact.
@@ -4046,6 +4213,7 @@ pub fn abort_merge_attempt(
     id_prefix: &str,
 ) -> Result<MergeAttempt, RootsError> {
     lineage_refname_checked(project_dir)?;
+    let _lease = attempt_lease(project_dir, id_prefix)?;
     let attempt = merge_attempt(project_dir, id_prefix)?;
     let dir = merge_attempt_dir(project_dir).join(&attempt.id);
     if dir.exists() {
@@ -4066,7 +4234,19 @@ pub fn continue_merge_attempt(
     id_prefix: &str,
     evidence: &[String],
 ) -> Result<(RootManifest, Transition, Vec<MergedFork>), RootsError> {
+    continue_merge_attempt_verified(project_dir, id_prefix, evidence, &[])
+}
+
+/// Validate native observations and publish the same sealed candidate.
+/// Free-form review notes remain separate from command receipts.
+pub fn continue_merge_attempt_verified(
+    project_dir: &Path,
+    id_prefix: &str,
+    evidence: &[String],
+    verification: &[String],
+) -> Result<(RootManifest, Transition, Vec<MergedFork>), RootsError> {
     lineage_refname_checked(project_dir)?;
+    let _lease = attempt_lease(project_dir, id_prefix)?;
     let attempt = merge_attempt(project_dir, id_prefix)?;
     let repo = ensure_repo(project_dir)?;
     require_supported_root_metadata(project_dir, &attempt.trunk_tip)?;
@@ -4077,15 +4257,18 @@ pub fn continue_merge_attempt(
     if !attempt.publication_blockers.is_empty() {
         return Err(unsupported_store_writes(&attempt.publication_blockers));
     }
+    validate_merge_verification(project_dir, &attempt.id, verification)?;
     match attempt.state.as_str() {
-        "staged" => continue_staged_attempt(project_dir, &repo, &attempt, evidence),
+        "staged" => continue_staged_attempt(project_dir, &repo, &attempt, evidence, verification),
         "ready" => {
             let names = attempt
                 .forks
                 .iter()
                 .map(|fork| fork.name.clone())
                 .collect::<Vec<_>>();
-            let result = merge_forks(project_dir, &names, &attempt.harness)?;
+            // A prepared action must not silently refreeze a newer fork.
+            let result =
+                merge_forks_once(project_dir, &names, &attempt.harness, &[], Some(&attempt))?;
             remove_merge_attempt_state(project_dir, &attempt.id)?;
             Ok(result)
         }
@@ -4189,6 +4372,7 @@ pub fn stage_merge_attempt_retaining_main(
             "stage must run against the trunk project".into(),
         ));
     }
+    let _lease = attempt_lease(project, prefix)?;
     let mut attempt = merge_attempt(project, prefix)?;
     let candidate_fully_folded = attempt.worktree.is_some()
         && attempt.conflicts.is_empty()
@@ -4554,6 +4738,7 @@ fn continue_staged_attempt(
     repo: &Repository,
     attempt: &MergeAttempt,
     evidence: &[String],
+    verification: &[String],
 ) -> Result<(RootManifest, Transition, Vec<MergedFork>), RootsError> {
     if !attempt.pending_forks.is_empty() || !attempt.conflicts.is_empty() {
         return Err(RootsError::Merge(
@@ -4598,13 +4783,59 @@ fn continue_staged_attempt(
         skipped,
         &attempt.harness,
         Some(
-            json!({"attempt":attempt.id,"staged_tree":attempt.staged_tree,"resolved_conflicts":attempt.resolved_conflicts,"retained_main_paths":attempt.retained_main_paths,"agent_evidence":evidence}),
+            json!({"attempt":attempt.id,"staged_tree":attempt.staged_tree,"resolved_conflicts":attempt.resolved_conflicts,"retained_main_paths":attempt.retained_main_paths,"agent_evidence":evidence,"verification_ids": verification}),
         ),
         &attempt.retained_main_paths,
         &mut phases,
     )?;
     remove_merge_attempt_state(project, &attempt.id)?;
     Ok(result)
+}
+
+/// Validate exact IDs in the bound workspace. A plain review note never counts as a receipt.
+pub fn validate_merge_verification(
+    project: &Path,
+    id: &str,
+    observations: &[String],
+) -> Result<(), RootsError> {
+    if observations.is_empty() {
+        return Ok(());
+    }
+    let attempt = merge_attempt(project, id)?;
+    if attempt.id != id || attempt.state != "staged" || attempt.staged_tree.is_none() {
+        return Err(RootsError::Merge(
+            "stage the exact candidate before attaching verification IDs".into(),
+        ));
+    }
+    let candidate = attempt_worktree(project, &attempt)?;
+    let (owner, bound) = reconciliation_owner(&candidate)?.ok_or_else(|| {
+        RootsError::Merge("verification has no qualified reconciliation workspace".into())
+    })?;
+    if owner.canonicalize()? != project.canonicalize()? || bound.id != id {
+        return Err(RootsError::Merge(
+            "verification candidate belongs to another merge attempt".into(),
+        ));
+    }
+    let repo = ensure_repo(project)?;
+    verify_attempt_inputs(&repo, &attempt)?;
+    if Some(build_tree(&repo, &candidate)?.tree.to_string()) != attempt.staged_tree {
+        return Err(RootsError::Merge(
+            "candidate differs from its sealed staged tree; stage and verify again".into(),
+        ));
+    }
+    for id in observations {
+        let observation = crate::verification::load(&candidate, id).map_err(RootsError::Merge)?;
+        if observation.merge_attempt.as_deref() != Some(attempt.id.as_str())
+            || observation.source_root.as_deref() != Some(attempt.trunk_tip.as_str())
+        {
+            return Err(RootsError::Merge(
+                "verification belongs to a different attempt or trunk checkpoint".into(),
+            ));
+        }
+        crate::verification::validate(&candidate, &observation.plan_id, id)
+            .map_err(RootsError::Merge)?;
+    }
+    Ok(())
 }
 
 fn remove_merge_attempt_state(project_dir: &Path, id: &str) -> Result<(), RootsError> {
@@ -4832,9 +5063,9 @@ pub fn merge_forks_resolving(
     const CAS_RETRIES: usize = 8;
     let mut attempt = 0;
     loop {
-        match merge_forks_once(project_dir, forks, harness, keep_trunk_paths) {
+        match merge_forks_once(project_dir, forks, harness, keep_trunk_paths, None) {
             Err(RootsError::RefCas(crate::safe_io::RefCasError::Moved { .. }))
-                if attempt < CAS_RETRIES =>
+                if keep_trunk_paths.is_empty() && attempt < CAS_RETRIES =>
             {
                 attempt += 1;
                 continue;
@@ -4849,12 +5080,20 @@ fn merge_forks_once(
     forks: &[String],
     harness: &str,
     keep_trunk_paths: &[String],
+    prepared: Option<&MergeAttempt>,
 ) -> Result<(RootManifest, Transition, Vec<MergedFork>), RootsError> {
     let repo = ensure_repo(project_dir)?;
     let base_oid = repo
         .refname_to_id(LATEST_REF)
         .map_err(|_| RootsError::NotFound("no roots yet — nothing to merge into".into()))?;
     require_supported_root_metadata(project_dir, &base_oid.to_string())?;
+    if let Some(attempt) = prepared {
+        if !metadata_successor(&repo, attempt.trunk_tip.parse()?, base_oid)? {
+            return Err(RootsError::Merge(
+                "prepared trunk changed; prepare again".into(),
+            ));
+        }
+    }
     let analysis_start = Instant::now();
     // The accumulated fold: `current_tree` is the union so far, `head_oid`
     // is the line's head for the NEXT merge_base. After folding fork A the
@@ -4873,6 +5112,17 @@ fn merge_forks_once(
         let tip = repo
             .refname_to_id(&refname)
             .map_err(|_| RootsError::NotFound(format!("no fork named {name}")))?;
+        if let Some(attempt) = prepared {
+            if !attempt
+                .forks
+                .iter()
+                .any(|f| f.name == *name && f.tip == tip.to_string())
+            {
+                return Err(RootsError::Merge(format!(
+                    "prepared fork {name} moved; prepare again"
+                )));
+            }
+        }
         require_supported_root_metadata(project_dir, &tip.to_string())?;
         let Some(mut index) = fold_fork_index(&repo, head_oid, &current_tree, tip)? else {
             // The accumulated line already contains this fork entirely.
@@ -4935,7 +5185,7 @@ fn merge_forks_once(
         merged,
         skipped,
         harness,
-        None,
+        prepared.map(|a| json!({"attempt":a.id})),
         &[],
         &mut phases,
     )
@@ -5131,6 +5381,31 @@ fn publish_merge(
             .map_err(crate::safe_io::RefCasError::from)?;
     phases.push(("lock_wait".into(), lock_start.elapsed().as_millis()));
     let published_base = repo.refname_to_id(&lineage)?;
+    if published_base != base_oid
+        && evidence_extra
+            .as_ref()
+            .and_then(|e| e["verification_ids"].as_array())
+            .is_some_and(|v| !v.is_empty())
+    {
+        return Err(RootsError::Merge(
+            "verified trunk tip moved before candidate publication; prepare again".into(),
+        ));
+    }
+    // A direct merge has no prepared receipt to invalidate. Refold
+    // against a genuinely newer trunk instead of publishing the old tree.
+    // Prepared/explicit choices must never be replayed on different inputs.
+    if published_base != base_oid
+        && evidence_extra.is_none()
+        && repo.graph_descendant_of(published_base, base_oid)?
+        && !metadata_successor(repo, base_oid, published_base)?
+    {
+        return Err(crate::safe_io::RefCasError::Moved {
+            refname: lineage,
+            expected: base_oid.to_string(),
+            current: published_base.to_string(),
+        }
+        .into());
+    }
     if !metadata_successor(repo, base_oid, published_base)? {
         return Err(RootsError::Merge(
             "trunk moved before materialization; nothing applied; prepare again".into(),
@@ -5216,41 +5491,6 @@ fn publish_merge(
                 live_index.conflict_remove(Path::new(&path))?;
                 live_index.add(&entry)?;
             }
-        } else if path == ".stateroot/memories/episodic.jsonl" {
-            let baseline = conflict
-                .ancestor
-                .as_ref()
-                .map(|entry| repo.find_blob(entry.id))
-                .transpose()?
-                .map(|blob| blob.content().to_vec())
-                .unwrap_or_default();
-            let mut bytes = baseline.clone();
-            for entry in [conflict.our.as_ref(), conflict.their.as_ref()]
-                .into_iter()
-                .flatten()
-            {
-                let blob = repo.find_blob(entry.id)?;
-                let Some(suffix) = blob.content().strip_prefix(baseline.as_slice()) else {
-                    return Err(RootsError::Merge(format!(
-                        "{path} is not append-only; exact sources retained; reconcile explicitly"
-                    )));
-                };
-                if !suffix.is_empty()
-                    && (suffix.last() != Some(&b'\n')
-                        || suffix
-                            .split(|byte| *byte == b'\n')
-                            .filter(|line| !line.is_empty())
-                            .any(|line| serde_json::from_slice::<Value>(line).is_err()))
-                {
-                    return Err(RootsError::Merge(format!("{path} contains incomplete or invalid appended bytes; exact sources retained; reconcile explicitly")));
-                }
-                bytes.extend_from_slice(suffix);
-            }
-            let mut entry = conflict.our.or(conflict.their).unwrap();
-            entry.id = repo.blob(&bytes)?;
-            entry.flags &= !0x3000;
-            live_index.conflict_remove(Path::new(&path))?;
-            live_index.add(&entry)?;
         }
     }
     let mut live_entries = git2::Index::new()?;
@@ -5964,6 +6204,23 @@ fn checkout_tree_delta(
     if changed.is_empty() {
         return Ok(());
     }
+    // Git's index is independent of the root store. A staged addition
+    // removed or edited on disk is invisible to a diff of the two trees.
+    if expected_before.is_some() {
+        let index = repo.index()?;
+        for path in &changed {
+            if path.starts_with(".stateroot") || before.get_path(path).is_ok() {
+                continue;
+            }
+            if let Some(staged) = index.get_path(path, 0) {
+                if let Ok(incoming) = target.get_path(path) {
+                    if staged.id != incoming.id() || staged.mode != incoming.filemode() as u32 {
+                        return Err(RootsError::Merge(format!("staged addition at {} overlaps incoming work; preserve it before applying",path.display())));
+                    }
+                }
+            }
+        }
+    }
     let staged = stage_tracked_excluded(repo, project_dir, &target)?;
     let object = repo.find_object(tree, Some(git2::ObjectType::Tree))?;
     let conflicts = std::cell::RefCell::new(Vec::new());
@@ -6463,6 +6720,52 @@ fn reconcile_segment(
     Ok(())
 }
 
+// Validate both append streams even when Git would silently line-merge
+// independent rewrites of the same immutable journal.
+fn reconcile_episodic(
+    repo: &Repository,
+    index: &mut git2::Index,
+    sources: &[git2::Index; 3],
+) -> Result<(), RootsError> {
+    let path = Path::new(".stateroot/memories/episodic.jsonl");
+    let [base, our, their] = sources.each_ref().map(|src| src.get_path(path, 0));
+    let key = |e: &git2::IndexEntry| (e.id, e.mode);
+    let original = base.as_ref().map(key);
+    let left = our.as_ref().map(key);
+    let right = their.as_ref().map(key);
+    if left == original || right == original || left == right {
+        return Ok(());
+    }
+    let (Some(mut entry), Some(incoming)) = (our, their) else {
+        return Err(RootsError::Merge(
+            "episodic journal deleted during concurrent append; reconcile explicitly".into(),
+        ));
+    };
+    if entry.mode != 0o100644
+        || incoming.mode != entry.mode
+        || base.as_ref().is_some_and(|e| e.mode != entry.mode)
+    {
+        return Err(RootsError::Merge("invalid episodic journal mode".into()));
+    }
+    let baseline = base.map(|e| repo.find_blob(e.id)).transpose()?;
+    let baseline = baseline.as_ref().map_or(&[][..], |b| b.content());
+    let mut merged = baseline.to_vec();
+    for blob in [entry.id, incoming.id] {
+        let blob = repo.find_blob(blob)?;
+        let suffix =
+            local_store::validated_episodic_suffix(baseline, blob.content()).map_err(|why| {
+                RootsError::Merge(format!("episodic journal {why}; reconcile explicitly"))
+            })?;
+        merged.extend_from_slice(suffix);
+    }
+    entry.id = repo.blob(&merged)?;
+    if index.conflict_get(path).is_ok() {
+        index.conflict_remove(path)?;
+    }
+    index.add(&entry)?;
+    Ok(())
+}
+
 /// Retention and execution ownership are independent. Preserve exact binding
 /// versions as domain history, keep receiver routing/cursors (including
 /// absence), and never three-way-edit an immutable evidence identity.
@@ -6483,6 +6786,7 @@ fn apply_receiver_records(
         source.read_tree(tree)?;
     }
     // Resolve append-only segments before their frontiers, including
+    reconcile_episodic(repo, index, &sources)?;
     // collisions introduced by the final live-tree rebase.
     if controls {
         for entry in sources[1].iter() {
@@ -6572,6 +6876,35 @@ fn apply_receiver_records(
     Ok(())
 }
 
+fn fork_records_differ_only_in_cleanup(
+    repo: &Repository,
+    ours: git2::Oid,
+    theirs: git2::Oid,
+) -> Result<bool, git2::Error> {
+    let normalize = |id| -> Result<Option<Value>, git2::Error> {
+        let blob = repo.find_blob(id)?;
+        let Ok(Value::Object(mut record)) = serde_json::from_slice(blob.content()) else {
+            return Ok(None);
+        };
+        if record.get("schema_version").and_then(Value::as_str) != Some("stateroot.fork.local.v1") {
+            return Ok(None);
+        }
+        let marker = record.remove("cleanup_pending");
+        let last_attempt = record
+            .get_mut("lifecycle")
+            .and_then(Value::as_object_mut)
+            .and_then(|lifecycle| lifecycle.remove("last_attempt"));
+        if !marker.as_ref().is_none_or(Value::is_string)
+            || !last_attempt.as_ref().is_none_or(Value::is_string)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Value::Object(record)))
+    };
+    let ours = normalize(ours)?;
+    Ok(ours.is_some() && ours == normalize(theirs)?)
+}
+
 /// Resolve the coordination records which necessarily diverge while a fork
 /// is being executed. They are control-plane state, not competing work: the
 /// trunk owns its current handoff, a plan sidecar is a monotonic lifecycle
@@ -6625,6 +6958,19 @@ fn resolve_control_plane_conflicts(
             .flatten()
             .all(|entry| crate::fidelity::generated_declaration(repo, entry.id))
         {
+            conflict.our
+        } else if path.parent() == Some(Path::new(".stateroot/forks"))
+            && path.extension().is_some_and(|e| e == "json")
+        {
+            let (Some(left), Some(right)) = (&conflict.our, &conflict.their) else {
+                continue;
+            };
+            if left.mode != 0o100644
+                || right.mode != left.mode
+                || !fork_records_differ_only_in_cleanup(repo, left.id, right.id)?
+            {
+                continue;
+            }
             conflict.our
         } else if path_text == ".stateroot/handoffs/current.json" {
             // A fork's current handoff describes work inside that fork. It
@@ -7729,6 +8075,265 @@ mod tests {
         assert!(abort_merge_attempt(&dir, id).is_err());
         assert_eq!(std::fs::read(path).unwrap(), bytes);
         assert_eq!(latest_root(&dir).unwrap(), Some(base.id));
+    }
+
+    #[test]
+    fn staged_addition_with_missing_live_bytes_cannot_be_clobbered() {
+        let (_temp, dir) = project();
+        write(&dir, "base", "common");
+        let (base, _) = create_root(&dir, "cli", "base", None).unwrap();
+        let (_branch, tip) = fork_with_change(&dir, &base.id, "add", "next.rs", "other");
+        write(&dir, "next.rs", "prepared");
+        let repo = ensure_repo(&dir).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("next.rs")).unwrap();
+        index.write().unwrap();
+        drop(index);
+        let before = std::fs::read(repo.path().join("index")).unwrap();
+        std::fs::remove_file(dir.join("next.rs")).unwrap();
+        assert!(merge_forks(&dir, &["add".into()], "cli").is_err());
+        assert!(!dir.join("next.rs").exists());
+        assert_eq!(std::fs::read(repo.path().join("index")).unwrap(), before);
+        assert_eq!(latest_root(&dir).unwrap().unwrap(), base.id);
+        assert_eq!(
+            repo.refname_to_id(&format!("{FORKS_REF_PREFIX}add"))
+                .unwrap()
+                .to_string(),
+            tip
+        );
+    }
+
+    #[test]
+    fn guarded_restore_preserves_a_late_editor_save_and_blocks_lineage() {
+        let _hooks = TestCleanupHooks;
+        let (_temp, dir) = project();
+        write(&dir, "draft", "old");
+        let (old, _) = create_root(&dir, "cli", "old", None).unwrap();
+        write(&dir, "draft", "next");
+        let (next, _) = create_root(&dir, "cli", "next", None).unwrap();
+        TEST_BEFORE_ROOT_PUBLICATION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|path| write(path, "draft", "late save")));
+        });
+        let error = revert_to_root_expected(&dir, &old.id, "cli", Some(&next.id)).unwrap_err();
+        assert!(error.to_string().contains("late project write"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("draft")).unwrap(),
+            "late save"
+        );
+        assert_eq!(latest_root(&dir).unwrap().unwrap(), next.id);
+    }
+
+    #[test]
+    fn expected_checkpoint_capture_preserves_work_and_rejects_stale_input() {
+        let (_temp, dir) = project();
+        write(&dir, "src/main.rs", "one\n");
+        let (one, _) = create_root_expected(&dir, "cli", "one", None, None).unwrap();
+        let repo = ensure_repo(&dir).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("src/main.rs")).unwrap();
+        index.write().unwrap();
+        let staged = std::fs::read(repo.path().join("index")).unwrap();
+        write(&dir, "src/main.rs", "two\n");
+        let (two, _) = create_root_expected(&dir, "cli", "two", None, Some(&one.id)).unwrap();
+        assert!(working_files_match_checkpoint(&dir, &two.id).unwrap());
+        assert!(create_root_expected(&dir, "cli", "stale", None, Some(&one.id)).is_err());
+        assert!(create_root_expected(&dir, "cli", "not genesis", None, None).is_err());
+        assert!(revert_to_root_expected(&dir, &one.id, "cli", Some(&one.id)).is_err());
+        write(&dir, "src/main.rs", "late save\n");
+        assert!(!working_files_match_checkpoint(&dir, &two.id).unwrap());
+        assert!(revert_to_root_expected(&dir, &one.id, "cli", Some(&two.id)).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/main.rs")).unwrap(),
+            "late save\n"
+        );
+        assert_eq!(latest_root(&dir).unwrap(), Some(two.id.clone()));
+        write(&dir, "src/main.rs", "two\n");
+        let (restored, _) = revert_to_root_expected(&dir, &one.id, "cli", Some(&two.id)).unwrap();
+        assert_eq!(restored.parents, [two.id]);
+        assert_eq!(std::fs::read(repo.path().join("index")).unwrap(), staged);
+    }
+
+    #[test]
+    fn offline_parallel_forks_retain_both_histories_across_retry() {
+        let (_tmp, dir) = project();
+        write(&dir, "common", "base");
+        let (base, _) = create_root(&dir, "cli", "base", None).unwrap();
+        let (_a, left) = fork_with_change(&dir, &base.id, "offline-a", "a.txt", "left");
+        let (_b, right) = fork_with_change(&dir, &base.id, "offline-b", "b.txt", "right");
+        let old = prepare_merge_attempt(&dir, &["offline-b".into()], "cli").unwrap();
+        let (first, _, _) = merge_forks(&dir, &["offline-a".into()], "cli").unwrap();
+        assert!(continue_merge_attempt(&dir, &old.id, &[]).is_err());
+        assert!(!dir.join("b.txt").exists());
+        let retry = prepare_merge_attempt(&dir, &["offline-b".into()], "cli").unwrap();
+        let (result, _, _) = continue_merge_attempt(&dir, &retry.id, &[]).unwrap();
+        assert_eq!(result.parents, [first.id, right.clone()]);
+        for ancestor in [&left, &right, &base.id] {
+            assert!(lineage_contains(&dir, &result.id, ancestor).unwrap());
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "left");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "right");
+        assert!(!working_files_match_checkpoint(&dir, &base.id).unwrap());
+        assert!(working_files_match_checkpoint(&dir, &result.id).unwrap());
+    }
+
+    #[test]
+    fn offline_conflict_review_claim_is_checkout_wide_and_stale_safe() {
+        let (_temp, dir) = project();
+        write(&dir, "shared.rs", "original\n");
+        let (base, _) = create_root(&dir, "cli", "base", None).unwrap();
+        let (_a, _) = fork_with_change(&dir, &base.id, "first", "shared.rs", "private bytes a\n");
+        let (_b, _) = fork_with_change(&dir, &base.id, "second", "shared.rs", "private bytes b\n");
+        let (main, _) = create_root(&dir, "cli", "bookkeeping", None).unwrap();
+        let prepared =
+            prepare_merge_attempt(&dir, &["first".into(), "second".into()], "cli").unwrap();
+        assert_eq!(prepared.state, "attention");
+        let review = pending_merge_brief(&dir).unwrap();
+        assert!(
+            review.text.contains("shared.rs")
+                && review.text.contains("first@")
+                && review.text.contains("second@")
+        );
+        assert!(!review.text.contains("private bytes"));
+        std::thread::scope(|scope| {
+            let contender = scope.spawn(|| pending_merge_brief(&dir).is_none());
+            assert!(contender.join().unwrap());
+        });
+        drop(review);
+        let restart = pending_merge_brief(&dir).unwrap();
+        restart.record().unwrap();
+        drop(restart);
+        assert!(pending_merge_brief(&dir).is_none());
+        abort_merge_attempt(&dir, &prepared.id).unwrap();
+        write(&dir, "shared.rs", "new trunk\n");
+        let (next, _) = create_root(&dir, "cli", "changed", None).unwrap();
+        let stale = prepare_merge_attempt(&dir, &["second".into()], "cli").unwrap();
+        let hold = pending_merge_brief(&dir).unwrap();
+        let repo = ensure_repo(&dir).unwrap();
+        let fork_ref = format!("{FORKS_REF_PREFIX}second");
+        repo.reference(&fork_ref, main.id.parse().unwrap(), true, "test")
+            .unwrap();
+        assert!(!hold.current());
+        assert!(pending_merge_brief(&dir).is_none());
+        drop(hold);
+        repo.reference(&fork_ref, stale.forks[0].tip.parse().unwrap(), true, "test")
+            .unwrap();
+        let review = pending_merge_brief(&dir).unwrap();
+        write(&dir, "new.txt", "live");
+        create_root(&dir, "cli", "new tip", None).unwrap();
+        assert!(!review.current());
+        assert!(pending_merge_brief(&dir).is_none());
+        assert_eq!(get_root(&dir, &next.id).unwrap().parents, [main.id]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("shared.rs")).unwrap(),
+            "new trunk\n"
+        );
+    }
+
+    #[test]
+    fn local_records_merge_cleanup_and_validate_both_journal_appends() {
+        let (_tmp, dir) = project();
+        let file = ".stateroot/forks/notices.json";
+        let journal = ".stateroot/memories/episodic.jsonl";
+        let mut record = json!({"schema_version":"stateroot.fork.local.v1","name":"notices","root":"origin","lifecycle":{"phase":"active"}});
+        write(&dir, "src/a", "base");
+        write(&dir, file, &record.to_string());
+        write(&dir, journal, "{\"start\":true}\n");
+        let (base, _) = create_root(&dir, "cli", "base", None).unwrap();
+        let (_fork, _) = fork_with_work(&dir, &base.id, "local-history", |path| {
+            let mut incoming = record.clone();
+            incoming["cleanup_pending"] = json!("later");
+            incoming["lifecycle"]["last_attempt"] = json!("unavailable");
+            write(path, file, &incoming.to_string());
+            write(path, journal, "{\"start\":true}\n{\"side\":2}\n");
+        });
+        record["cleanup_pending"] = json!("active");
+        write(&dir, file, &record.to_string());
+        write(&dir, journal, "{\"start\":true}\n{\"side\":1}\n");
+        create_root(&dir, "cli", "primary", None).unwrap();
+        let attempt = prepare_merge_attempt(&dir, &["local-history".into()], "cli").unwrap();
+        assert!(attempt.conflicts.is_empty(), "{:?}", attempt.conflicts);
+        continue_merge_attempt(&dir, &attempt.id, &[]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(journal)).unwrap(),
+            "{\"start\":true}\n{\"side\":1}\n{\"side\":2}\n"
+        );
+        let repo = ensure_repo(&dir).unwrap();
+        let current = repo.blob(record.to_string().as_bytes()).unwrap();
+        record["lifecycle"]["phase"] = json!("retired");
+        let other = repo.blob(record.to_string().as_bytes()).unwrap();
+        assert!(!fork_records_differ_only_in_cleanup(&repo, current, other).unwrap());
+        assert!(local_store::validated_episodic_suffix(b"{}\n", b"{}\n{").is_err());
+        assert!(local_store::validated_episodic_suffix(b"{}\n", b"[]\n").is_err());
+    }
+
+    #[test]
+    fn local_merge_verification_is_bound_to_the_sealed_attempt() {
+        let (_temp, dir) = project();
+        local_store::init_skeleton(&dir, "local-sealed", "Offline", "owner").unwrap();
+        write(&dir, "src/main.rs", "base\n");
+        let (base, _) = create_root(&dir, "cli", "base", None).unwrap();
+        let (_fork, tip) = fork_with_change(&dir, &base.id, "sealed", "feature", "work\n");
+        let stage = || {
+            let attempt = prepare_merge_attempt(&dir, &["sealed".into()], "cli").unwrap();
+            stage_merge_attempt(&dir, &attempt.id, &[]).unwrap()
+        };
+        let first = stage();
+        let other = stage();
+        let candidate = PathBuf::from(first.worktree.as_ref().unwrap());
+        let plan = crate::plans::record(
+            &candidate,
+            "Candidate test",
+            "cli",
+            None,
+            "# Check changes\n",
+        )
+        .unwrap();
+        let observe = |exit| {
+            let observation =
+                crate::verification::start(&candidate, &plan.id, "cli", &["fixture".into()])
+                    .unwrap();
+            crate::verification::finish(&candidate, observation, Some(exit), None, vec![])
+                .unwrap()
+                .id
+        };
+        let failed = observe(1);
+        stage_merge_attempt(&dir, &first.id, &[]).unwrap();
+        assert!(validate_merge_verification(&dir, &first.id, &[failed])
+            .unwrap_err()
+            .to_string()
+            .contains("successful"));
+        assert!(
+            continue_merge_attempt_verified(&dir, &first.id, &[], &["v_unknown".into()]).is_err()
+        );
+        let ids = [observe(0)];
+        // Copying even a successful pair of started/finished records into
+        // an identical checkout must not change its original attempt binding.
+        let wrong = PathBuf::from(other.worktree.as_ref().unwrap());
+        let file = |root: &Path, phase: &str| {
+            local_store::root(root).join(format!("plans/verification/{}.{phase}.json", ids[0]))
+        };
+        std::fs::create_dir_all(file(&wrong, "started").parent().unwrap()).unwrap();
+        for phase in ["started", "finished"] {
+            std::fs::copy(file(&candidate, phase), file(&wrong, phase)).unwrap();
+        }
+        stage_merge_attempt(&dir, &other.id, &[]).unwrap();
+        let rejected = validate_merge_verification(&dir, &other.id, &ids).unwrap_err();
+        assert!(
+            rejected.to_string().contains("different attempt"),
+            "{rejected}"
+        );
+        // Seal the gate records together with the tested source before publish.
+        let first = stage_merge_attempt(&dir, &first.id, &[]).unwrap();
+        validate_merge_verification(&dir, &first.id, &ids).unwrap();
+        write(&candidate, "feature", "late edit\n");
+        assert!(continue_merge_attempt_verified(&dir, &first.id, &[], &ids).is_err());
+        assert_eq!(latest_root(&dir).unwrap(), Some(base.id.clone()));
+        assert!(!dir.join("feature").exists());
+        write(&candidate, "feature", "work\n");
+        let (merged, transition, _) =
+            continue_merge_attempt_verified(&dir, &first.id, &[], &ids).unwrap();
+        assert_eq!(transition.evidence["verification_ids"], json!(ids));
+        assert_eq!(merged.parents, [base.id, tip]);
     }
 
     fn project() -> (tempfile::TempDir, PathBuf) {

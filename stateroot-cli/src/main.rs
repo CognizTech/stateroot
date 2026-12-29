@@ -398,6 +398,7 @@ async fn dispatch() -> anyhow::Result<()> {
             &ctx,
             args.reason.as_deref(),
             args.harness.as_deref().or(actor.as_deref()),
+            args.expected_tip.as_deref(),
         )?,
         Command::Log(args) => commands::roots::log(
             &ctx,
@@ -413,7 +414,9 @@ async fn dispatch() -> anyhow::Result<()> {
         } => commands::roots::show(&ctx, &hash, fidelity, json)?,
         Command::Diff(args) => commands::roots::diff(&ctx, &args.from, &args.to, args.content)?,
         Command::Compare(args) => commands::roots::compare(&ctx, &args.a, &args.b)?,
-        Command::Revert(args) => commands::roots::revert(&ctx, &args.root, args.yes)?,
+        Command::Revert(args) => {
+            commands::roots::revert(&ctx, &args.root, args.yes, args.expected_tip.as_deref())?
+        }
         Command::Fork(args) => {
             if let Some(name) = &args.migrate_output {
                 commands::roots::migrate_output(
@@ -470,6 +473,7 @@ async fn dispatch() -> anyhow::Result<()> {
                 args.status.as_deref(),
                 args.abort.as_deref(),
                 &args.evidence,
+                &args.verification,
             )?;
         }
         Command::Receipt { id, json } => commands::roots::receipt(&ctx, &id, json)?,

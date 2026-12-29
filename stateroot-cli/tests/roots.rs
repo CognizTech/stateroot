@@ -1393,3 +1393,115 @@ fn inspected_legacy_migration_uses_the_installed_fork_command() {
         inspection["tip"]
     );
 }
+
+#[test]
+fn offline_merge_review_reaches_only_one_direct_prompt_across_harnesses() {
+    use stateroot_core::roots as engine;
+    let config = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let trunk = dir.path();
+    let checkout_home = tempfile::tempdir().unwrap();
+    init_project(config.path(), home.path(), trunk);
+    write(trunk, "shared.rs", "initial\n");
+    let (base, _) = engine::create_root(trunk, "cli", "base", None).unwrap();
+    for (name, body) in [("editor-a", "left\n"), ("editor-b", "right\n")] {
+        engine::fork_root(trunk, &base.id, Some(name), "cli").unwrap();
+        let checkout =
+            checkout_home
+                .path()
+                .join(format!("review-{}-{}", uuid::Uuid::now_v7(), name));
+        engine::fork_materialize(trunk, name, &checkout, None).unwrap();
+        write(&checkout, "shared.rs", body);
+        engine::create_root(&checkout, "cli", "offline", None).unwrap();
+        engine::park_fork(trunk, name).unwrap();
+        assert!(!checkout.exists());
+    }
+    let attempt =
+        engine::prepare_merge_attempt(trunk, &["editor-a".into(), "editor-b".into()], "cli")
+            .unwrap();
+    assert_eq!(attempt.state, "attention");
+    let run = |event: &str, harness: &str, prompt: &str| {
+        let input = serde_json::json!({
+            "session_id": format!("local-{harness}"),
+            "cwd": trunk,
+            "prompt": prompt
+        });
+        let result = stateroot(config.path(), home.path(), trunk)
+            .args(["hook", event, "--harness", harness])
+            .write_stdin(input.to_string())
+            .assert()
+            .success();
+        String::from_utf8(result.get_output().stdout.clone()).unwrap()
+    };
+    let idle = run("SessionStart", "claude-code", "resume");
+    assert!(!idle.contains("Pending local merge"));
+    assert!(!run(
+        "UserPromptSubmit",
+        "claude-code",
+        "StateRoot peer delivery ping"
+    )
+    .contains("Pending local merge"));
+    let barrier = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let submit = |harness| {
+            barrier.wait();
+            run("UserPromptSubmit", harness, "continue our work")
+        };
+        let other = scope.spawn(move || submit("kimi-code"));
+        [submit("claude-code"), other.join().unwrap()]
+    });
+    let mut shown = results
+        .iter()
+        .filter(|out| out.contains("Pending local merge"));
+    let first = shown
+        .next()
+        .expect("one direct prompt must receive the review");
+    assert!(shown.next().is_none(), "{results:?}");
+    assert!(
+        first.contains("Pending local merge") && first.contains("shared.rs"),
+        "{first}"
+    );
+    assert!(!run("UserPromptSubmit", "kimi-code", "can you check").contains("Pending local merge"));
+    assert!(engine::pending_merge_brief(trunk).is_none());
+    assert_eq!(
+        std::fs::read_to_string(trunk.join("shared.rs")).unwrap(),
+        "initial\n"
+    );
+    assert_eq!(
+        engine::merge_attempt(trunk, &attempt.id).unwrap().state,
+        "attention"
+    );
+}
+
+#[test]
+fn offline_checkpoint_commands_check_exact_tip() {
+    let config = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    init_project(config.path(), home.path(), p);
+    let cli = || stateroot(config.path(), home.path(), p);
+    write(p, "entry", "initial");
+    let (base, _) = stateroot_core::roots::create_root(p, "cli", "base", None).unwrap();
+    write(p, "entry", "current");
+    cli()
+        .args(["snap", "--expected-tip", &base.id])
+        .assert()
+        .success();
+    let next = stateroot_core::roots::latest_root(p).unwrap().unwrap();
+    cli()
+        .args(["snap", "--expected-tip", &base.id])
+        .assert()
+        .failure();
+    cli()
+        .args(["revert", &base.id, "--yes", "--expected-tip", &base.id])
+        .assert()
+        .failure();
+    assert_eq!(std::fs::read_to_string(p.join("entry")).unwrap(), "current");
+    cli()
+        .args(["revert", &base.id, "--yes", "--expected-tip", &next])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(p.join("entry")).unwrap(), "initial");
+}

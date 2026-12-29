@@ -18,6 +18,10 @@ pub struct CommandObservation {
     pub plan_body_sha256: String,
     pub product_tree: String,
     pub source_root: Option<String>,
+    /// Set only for commands started inside an owner-qualified candidate.
+    /// Old observations still load for ordinary plan work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_attempt: Option<String>,
     pub actor: String,
     pub command: Vec<String>,
     pub started_at: String,
@@ -181,6 +185,9 @@ pub fn start_reserved(
         plan_body_sha256: plans::body_digest(&body).ok_or("plan body unreadable")?,
         product_tree: roots::current_product_tree(project).map_err(|e| e.to_string())?,
         source_root: roots::latest_root(project).map_err(|e| e.to_string())?,
+        merge_attempt: roots::reconciliation_owner(project)
+            .map_err(|error| error.to_string())?
+            .map(|(_, a)| a.id),
         actor: actor.into(),
         command: command.to_vec(),
         started_at: local_store::now_rfc3339(),

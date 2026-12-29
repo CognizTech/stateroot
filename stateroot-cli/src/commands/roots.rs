@@ -90,7 +90,12 @@ fn health_environment_facts(
 }
 
 /// `stateroot snap [--reason R] [--harness H]`
-pub fn snap(ctx: &Ctx, reason: Option<&str>, harness: Option<&str>) -> anyhow::Result<()> {
+pub fn snap(
+    ctx: &Ctx,
+    reason: Option<&str>,
+    harness: Option<&str>,
+    expected_tip: Option<&str>,
+) -> anyhow::Result<()> {
     ctx.require_project()?;
     let resolved_harness = if let Some(raw) = harness {
         super::active_harness::canonical_id(raw)?
@@ -110,12 +115,18 @@ pub fn snap(ctx: &Ctx, reason: Option<&str>, harness: Option<&str>) -> anyhow::R
         artifact_refs,
         ..Default::default()
     };
-    let (manifest, transition) = engine::create_root(
-        &ctx.cwd,
-        &resolved_harness,
-        reason.unwrap_or(""),
-        Some(&snap_ctx),
-    )?;
+    let reason = reason.unwrap_or("");
+    let (manifest, transition) = if let Some(expected) = expected_tip {
+        engine::create_root_expected(
+            &ctx.cwd,
+            &resolved_harness,
+            reason,
+            Some(&snap_ctx),
+            Some(expected),
+        )
+    } else {
+        engine::create_root(&ctx.cwd, &resolved_harness, reason, Some(&snap_ctx))
+    }?;
     println!("root {}", manifest.id);
     // Same contract as checkpoint: the next harness sees who worked last.
     stateroot_core::local_store::stamp_handoff_activity(&ctx.cwd, &resolved_harness, "root");
@@ -325,8 +336,10 @@ pub fn diff(ctx: &Ctx, from: &str, to: &str, content: bool) -> anyhow::Result<()
 }
 
 /// `stateroot revert <hash> [--yes]` — append-only revert to a root's tree.
-pub fn revert(ctx: &Ctx, hash: &str, yes: bool) -> anyhow::Result<()> {
+pub fn revert(ctx: &Ctx, hash: &str, yes: bool, expected_tip: Option<&str>) -> anyhow::Result<()> {
     ctx.require_project()?;
+    let observed = engine::latest_root(&ctx.cwd)?;
+    let expected_tip = expected_tip.or_else(|| (!yes).then_some(observed.as_deref()).flatten());
     if !yes {
         let manifest = engine::get_root(&ctx.cwd, hash).map_err(|e| anyhow::anyhow!(e))?;
         println!("stateroot revert — plan");
@@ -351,7 +364,8 @@ pub fn revert(ctx: &Ctx, hash: &str, yes: bool) -> anyhow::Result<()> {
         }
     }
     let (manifest, transition) =
-        engine::revert_to_root(&ctx.cwd, hash, LOCAL_HARNESS).map_err(|e| anyhow::anyhow!(e))?;
+        engine::revert_to_root_expected(&ctx.cwd, hash, LOCAL_HARNESS, expected_tip)
+            .map_err(|e| anyhow::anyhow!(e))?;
     println!(
         "reverted to {} — new root {}",
         short(transition.evidence["revert_to"].as_str().unwrap_or("")),
@@ -642,6 +656,7 @@ pub fn merge(
     status: Option<&str>,
     abort: Option<&str>,
     evidence: &[String],
+    verification: &[String],
 ) -> anyhow::Result<()> {
     ctx.require_project()?;
     let print_attempt = |attempt: &engine::MergeAttempt| -> anyhow::Result<()> {
@@ -735,8 +750,9 @@ pub fn merge(
         )?);
     }
     if let Some(id) = continue_attempt {
-        let (manifest, transition, merged) = engine::continue_merge_attempt(&ctx.cwd, id, evidence)
-            .map_err(|e| anyhow::anyhow!(e))?;
+        let (manifest, transition, merged) =
+            engine::continue_merge_attempt_verified(&ctx.cwd, id, evidence, verification)
+                .map_err(|e| anyhow::anyhow!(e))?;
         if json_output {
             let payload = serde_json::json!({
                 "schema_version": "stateroot.merge.continue.v1",

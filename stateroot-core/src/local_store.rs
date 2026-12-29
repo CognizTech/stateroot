@@ -368,6 +368,23 @@ pub fn episodic_guard(project_dir: &Path) -> std::io::Result<crate::safe_io::Res
         .map_err(std::io::Error::other)
 }
 
+pub(crate) fn validated_episodic_suffix<'a>(
+    baseline: &[u8],
+    journal: &'a [u8],
+) -> Result<&'a [u8], &'static str> {
+    let suffix = journal.strip_prefix(baseline).ok_or("is not append-only")?;
+    if !suffix.is_empty()
+        && (suffix.last() != Some(&b'\n')
+            || suffix
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .any(|line| serde_json::from_slice::<Value>(line).is_err()))
+    {
+        return Err("contains incomplete or invalid appended bytes");
+    }
+    Ok(suffix)
+}
+
 // ---------------------------------------------------------------------------
 // Write-audit ledger (WS3.4)
 //
