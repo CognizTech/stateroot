@@ -1750,6 +1750,159 @@ fn session_sync_fail_closed_on_corrupt_tombstones() {
     );
 }
 
+/// Use the rendered plugin and real local mailbox, substituting only the editor SDK.
+#[test]
+fn opencode_running_session_requires_matching_native_part() {
+    use stateroot_core::harness_install::{plugins::render_ts_plugin, registry::quirk};
+    use stateroot_core::peers::Mailbox;
+
+    // The fixture needs Node's built-in TypeScript loader (22.6+).
+    if !std::process::Command::new("node")
+        .args(["--experimental-strip-types", "--version"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        return;
+    }
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let mail = Mailbox::open(project.path()).unwrap();
+    let peer = mail.join("opencode", "ses_fixture").unwrap();
+    let notice = mail
+        .delegation_notice(&peer.address, "One idle followup", uuid::Uuid::now_v7())
+        .unwrap();
+    let plugin = render_ts_plugin(quirk("opencode").unwrap());
+    std::fs::write(project.path().join("plugin.mts"), plugin).unwrap();
+    std::fs::write(
+        project.path().join("exercise.mjs"),
+        r#"
+import assert from 'node:assert/strict'
+import { existsSync, readdirSync } from 'node:fs'
+import { setTimeout as sleep } from 'node:timers/promises'
+import plugin from './plugin.mts'
+const directory = process.cwd(), id = 'ses_fixture', calls = []
+let info = {id, directory, parentID:'child'}
+const client = {session:{
+  get: async () => ({data: info}),
+  promptAsync: async request => calls.push(request)
+}}
+const hooks = await plugin.server({directory,client})
+const fire = (type,properties) => hooks.event({event:{type,properties}})
+const idle = () => fire('session.idle',{sessionID:id})
+const inbox = process.env.INBOX
+const pending = () => readdirSync(inbox).some(file => file.endsWith('.json'))
+const until = async check => {
+  for (let n=0; n<200 && !check(); ++n) await sleep(50)
+  assert.ok(check())
+}
+try {
+  for (info of [{id,directory,parentID:'parent'}, {id,directory:'elsewhere'},
+                {id:'different',directory}, {id,directory,time:{archived:1}}]) {
+    await idle()
+    assert.equal(existsSync(process.env.LEASE),false)
+  }
+  info = {id,directory}
+  await idle()
+  await until(() => calls.length > 0)
+  assert.equal(calls.length,1)
+  assert.equal(calls[0].path.id,id)
+  const {messageID,parts} = calls[0].body
+  assert.ok(parts[0].text.includes('One idle followup'))
+  const output = {message:{id:messageID},parts:structuredClone(parts)}
+  await hooks['chat.message']({sessionID:id,messageID},output)
+  assert.deepEqual(output.parts,parts)
+  const part = {sessionID:id,messageID,...parts[0]}
+  const record = part => fire('message.part.updated',{part})
+  await record({...part,sessionID:'foreign'})
+  await record({...part,messageID:'other'})
+  await record({...part,text:'unrelated'})
+  assert.ok(pending())
+  await record(part)
+  await until(() => !pending())
+  await until(() => existsSync(process.env.LEASE))
+  await fire('session.deleted',{info})
+  assert.ok(!existsSync(process.env.LEASE))
+  await fire('server.instance.disposed')
+  await idle()
+  assert.ok(!existsSync(process.env.LEASE))
+  assert.equal(calls.length,1)
+} finally { await fire('server.instance.disposed') }
+"#,
+    )
+    .unwrap();
+    let inbox = mail.pending_dir(&peer).unwrap();
+    let output = std::process::Command::new("node")
+        .args(["--experimental-strip-types", "exercise.mjs"])
+        .env("STATEROOT_BIN", env!("CARGO_BIN_EXE_stateroot"))
+        .env("STATEROOT_HOME", config.path())
+        .env("STATEROOT_TEST_HOME", user.path())
+        .env("STATEROOT_TEST_CMD_PROBES", "")
+        .env("INBOX", &inbox)
+        .env("LEASE", inbox.with_file_name("receiver-live.json"))
+        .current_dir(project.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let delivery = mail.delivery(&notice).unwrap();
+    assert!(delivery.presented);
+    assert!(delivery
+        .native
+        .unwrap()
+        .native_id
+        .unwrap()
+        .starts_with("msg_"));
+}
+
+#[test]
+fn every_registered_harness_can_receive_one_addressed_notice() {
+    use stateroot_core::{peers::Mailbox, skill_federation};
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let mail = Mailbox::open(project.path()).unwrap();
+    for entry in skill_federation::load_registry().unwrap().harnesses {
+        let peer = mail.join(&entry.id, "addressed").unwrap();
+        let other = mail.join(&entry.id, "other").unwrap();
+        let msg = mail
+            .delegation_notice(
+                &peer.address,
+                "Review the local fixture.",
+                uuid::Uuid::now_v7(),
+            )
+            .unwrap();
+        let receive = || {
+            let mut command = stateroot(config.path(), user.path(), project.path());
+            command.args([
+                "peer",
+                "receive",
+                "--as",
+                &peer.address,
+                "--thread",
+                &msg.thread,
+            ]);
+            command
+        };
+        let offer = receive().assert().success();
+        let data: serde_json::Value = serde_json::from_slice(&offer.get_output().stdout).unwrap();
+        assert_eq!(data["to"], peer.address);
+        assert_eq!(data["thread"], msg.thread);
+        assert!(!mail.delivery(&msg).unwrap().presented);
+        assert!(mail.inbox(&other, 1).unwrap().is_empty());
+        receive()
+            .write_stdin(format!("{}\n", msg.thread))
+            .assert()
+            .success();
+        assert!(mail.delivery(&msg).unwrap().presented);
+        assert!(mail.inbox(&peer, 1).unwrap().is_empty());
+    }
+}
+
 #[test]
 fn claude_rewake_requires_exact_native_transcript_evidence() {
     use serde_json::{json, Value};
@@ -1763,14 +1916,14 @@ fn claude_rewake_requires_exact_native_transcript_evidence() {
     let session = Uuid::new_v4().to_string();
     let claude = user.path().join(".claude");
     let transcripts = claude.join("projects").join("fixture");
-    std::fs::create_dir_all(&transcripts).unwrap();
+    std::fs::create_dir_all(transcripts.parent().unwrap()).unwrap();
     let transcript = transcripts.join(format!("{session}.jsonl"));
-    let mut stream = std::fs::File::create(&transcript).unwrap();
-    let hook = |event: &str, file: Option<&Path>| {
+    // The editor first opens without a transcript. Claude creates it on the first turn.
+    let invoke = |command_name: &str, event: &str, file: Option<&Path>| {
         let mut command = stateroot(config.path(), user.path(), project.path());
         command
             .env("CLAUDE_CONFIG_DIR", &claude)
-            .args(["hook", "claude_peer", "--harness", "claude-code"])
+            .args(["hook", command_name, "--harness", "claude-code"])
             .write_stdin(
                 json!({"hook_event_name":event,"session_id":session,"cwd":project.path(),
                 "transcript_path":transcript,"file_path":file})
@@ -1778,8 +1931,10 @@ fn claude_rewake_requires_exact_native_transcript_evidence() {
             );
         command
     };
+    let hook = |event: &str, file: Option<&Path>| invoke("claude_peer", event, file);
+    let startup = || invoke("claude_peer_wait", "SessionStart", None);
     let output = hook("SessionStart", None).assert().success();
-    hook("Stop", None)
+    startup()
         .env("STATEROOT_CLAUDE_ONESHOT", "1")
         .timeout(std::time::Duration::from_secs(8))
         .assert()
@@ -1807,7 +1962,10 @@ fn claude_rewake_requires_exact_native_transcript_evidence() {
         .unwrap();
     // No wake from a sibling's signal. The exact receiver submits only once.
     hook("FileChanged", Some(&transcript)).assert().success();
-    let issued = hook("FileChanged", Some(signal)).assert().code(2);
+    let issued = startup()
+        .env("STATEROOT_CLAUDE_ONESHOT", "1")
+        .assert()
+        .code(2);
     let notice = std::str::from_utf8(&issued.get_output().stderr)
         .unwrap()
         .trim();
@@ -1818,6 +1976,9 @@ fn claude_rewake_requires_exact_native_transcript_evidence() {
         "uncertain"
     );
 
+    assert!(!transcripts.exists());
+    std::fs::create_dir_all(&transcripts).unwrap();
+    let mut stream = std::fs::File::create(&transcript).unwrap();
     let native = Uuid::new_v4().to_string();
     let row = json!({"sessionId":session, "type":"user", "isSidechain":false,"promptSource":"system",
         "origin":{"kind":"task-notification","producer":"session-task"},"uuid":native,"cwd":project.path(),
@@ -1903,6 +2064,16 @@ fn claude_rewake_requires_exact_native_transcript_evidence() {
             );
             std::thread::sleep(std::time::Duration::from_millis(60));
         }
+        // A simultaneous startup reader must yield to the already armed Stop reader.
+        startup()
+            .timeout(std::time::Duration::from_secs(6))
+            .assert()
+            .success();
+        assert!(
+            stateroot_core::safe_io::ResourceMutationGuard::acquire(&lock)
+                .unwrap()
+                .is_none()
+        );
         scope("claude_peer", &subdir, &fork).assert().success();
         let stale = mail
             .start(
@@ -2322,7 +2493,12 @@ done
             )
             .env(
                 "SESSION_LIST",
-                json!({"sessions":[{"sessionId":"worker","cwd":cwd}]}).to_string(),
+                if cwd.as_os_str().is_empty() {
+                    json!({"sessions":[{"sessionId":"worker","title":"Current conversation"}]})
+                } else {
+                    json!({"sessions":[{"sessionId":"worker","cwd":cwd}]})
+                }
+                .to_string(),
             )
             .arg("peer")
             .args(args)
@@ -2351,6 +2527,16 @@ done
     assert_eq!(created["delivery_state"], "presented");
     let ask = ["ask", "trunk:codebuddy", "--as", sender, "followup"];
     assert_eq!(run(&ask, &project)["presented"], true);
+    // WorkBuddy Code CN 5.1.1 reports sessionId and title but omits cwd.
+    assert_eq!(run(&ask, Path::new(""))["presented"], false);
+    let transcripts = home.path().join(".codebuddy/projects/fixture");
+    std::fs::create_dir_all(&transcripts).unwrap();
+    std::fs::write(
+        transcripts.join("worker.jsonl"),
+        json!({"sessionId":"worker", "cwd":project}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(run(&ask, Path::new(""))["presented"], true);
     std::fs::rename(&launcher, bin.join("workbuddy-code")).unwrap();
     std::fs::write(
         app.join("product.json"),
@@ -2360,7 +2546,7 @@ done
     assert_eq!(run(&ask, &project)["presented"], true);
     assert_eq!(run(&ask, temp.path())["presented"], false);
     let prompts = std::fs::read_to_string(project.join("prompts")).unwrap();
-    assert_eq!(prompts.lines().count(), 3);
+    assert_eq!(prompts.lines().count(), 4);
     assert!(prompts.contains("opening") && prompts.contains("followup"));
 }
 

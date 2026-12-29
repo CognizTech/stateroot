@@ -180,9 +180,12 @@ fn nested_entries(quirk: &HarnessQuirk) -> Map<String, Value> {
                 out.insert(event.into(), json!([{"hooks":[hook]}]));
             }
         }
-        out["CwdChanged"][0]["hooks"].as_array_mut().unwrap().push(json!({
-            "type":"command", "command":command_for(quirk,"claude_peer_wait"), "asyncRewake":true, "timeout":604800
-        }));
+        // Arm before the first prompt. A fresh editor may never have fired Stop.
+        for event in ["SessionStart", "CwdChanged"] {
+            out[event][0]["hooks"].as_array_mut().unwrap().push(json!({
+                "type":"command", "command":command_for(quirk,"claude_peer_wait"), "asyncRewake":true, "timeout":604800
+            }));
+        }
         for group in out.values_mut() {
             for hook in group[0]["hooks"].as_array_mut().unwrap() {
                 if hook["command"]
@@ -2547,6 +2550,20 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("hook claude_peer "));
+        }
+        for event in ["SessionStart", "CwdChanged"] {
+            let handlers = hooks[event][0]["hooks"].as_array().unwrap();
+            assert_eq!(
+                handlers
+                    .iter()
+                    .filter(|h| h["asyncRewake"] == true
+                        && h["command"]
+                            .as_str()
+                            .unwrap()
+                            .contains("hook claude_peer_wait "))
+                    .count(),
+                1
+            );
         }
         // Reinstall is byte-identical (idempotent).
         install_hooks(home.path(), q).expect("second install");

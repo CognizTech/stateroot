@@ -114,7 +114,10 @@ pub fn render_ts_plugin(quirk: &HarnessQuirk) -> String {
         quirk.display, quirk.id
     );
     match quirk.id {
-        "opencode" => out.push_str(include_str!("opencode_plugin.ts")),
+        "opencode" => {
+            out.push_str(include_str!("dsh/peer_receiver.mjs"));
+            out.push_str(include_str!("opencode_plugin.ts"));
+        }
         "omp" => out.push_str(&omp_body()),
         "pi" => {
             out.push_str(include_str!("dsh/peer_receiver.mjs"));
@@ -290,6 +293,8 @@ mod tests {
         assert!(src.contains("STATEROOT_BIN"));
         assert!(src.contains("[\"hook\", event, \"--harness\", \"opencode\"]"));
         assert!(src.contains("export default { id: \"stateroot\", server, setup }"));
+        assert!(src.contains("registerPeerReceiver"));
+        assert!(src.contains("client.session.promptAsync"));
         assert!(src.contains("session.created"));
         assert!(src.contains("chat.message"));
         assert!(src.contains("tool.execute.before"));

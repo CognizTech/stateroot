@@ -43,6 +43,22 @@ pub(crate) fn parse_session_file(path: &Path) -> Option<Vec<Value>> {
 /// messages carry both fields on the first line; later metadata is not
 /// required for this cheap boundary check.
 pub(crate) fn session_identity(file: &Path, project_dir: &Path) -> Option<(String, String)> {
+    let (session_id, cwd) = native_identity(file)?;
+    if !cwd_matches(&cwd, project_dir) {
+        return None;
+    }
+    let session_id = session_id.unwrap_or_else(|| {
+        file.file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("unknown")
+            .to_string()
+    });
+    Some((session_id, cwd))
+}
+
+// Transcript import may fall back to a file stem. Waking a session
+// requires an explicit native session ID.
+fn native_identity(file: &Path) -> Option<(Option<String>, String)> {
     let handle = std::fs::File::open(file).ok()?;
     let mut cwd = None;
     let mut session_id = None;
@@ -69,17 +85,21 @@ pub(crate) fn session_identity(file: &Path, project_dir: &Path) -> Option<(Strin
             break;
         }
     }
-    let cwd = cwd?;
-    if !cwd_matches(&cwd, project_dir) {
-        return None;
-    }
-    let session_id = session_id.unwrap_or_else(|| {
-        file.file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("unknown")
-            .to_string()
-    });
-    Some((session_id, cwd))
+    Some((session_id, cwd?))
+}
+
+/// Some IDE bridges omit cwd from session/list. Verify the exact session
+/// against a local transcript before allowing an existing conversation wake.
+pub fn session_matches_checkout(home: &Path, project: &Path, session: &str) -> bool {
+    session_files(home).into_iter().any(|file| {
+        file.file_stem().and_then(|s| s.to_str()) == Some(session)
+            && native_identity(&file).is_some_and(|(id, cwd)| {
+                id.as_deref() == Some(session)
+                    && Path::new(&cwd).is_absolute()
+                    && crate::path_identity::same_directory(Path::new(&cwd), project)
+                        .unwrap_or(false)
+            })
+    })
 }
 
 pub(crate) fn project_ids(home: &Path, project_dir: &Path) -> BTreeSet<String> {
@@ -355,6 +375,30 @@ mod tests {
         for event in events {
             writeln!(file, "{}", serde_json::to_string(event).expect("json")).expect("write");
         }
+    }
+
+    #[test]
+    fn session_without_list_cwd_requires_exact_transcript_checkout() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let child = project.path().join("sub");
+        std::fs::create_dir_all(&child).unwrap();
+        let file = home
+            .path()
+            .join(".codebuddy/projects/project/session.jsonl");
+        let check = || session_matches_checkout(home.path(), project.path(), "session");
+        assert!(!check());
+        write_events(&file, &[json!({"cwd":project.path()})]);
+        assert!(!check());
+        write_events(&file, &[json!({"sessionId":"other","cwd":project.path()})]);
+        assert!(!check());
+        write_events(&file, &[json!({"sessionId":"session","cwd":child})]);
+        assert!(!check());
+        write_events(
+            &file,
+            &[json!({"sessionId":"session","cwd":project.path()})],
+        );
+        assert!(check());
     }
 
     #[test]

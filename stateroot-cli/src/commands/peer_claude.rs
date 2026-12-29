@@ -34,7 +34,35 @@ fn receiver_dir(mail: &Mailbox, peer: &Peer) -> Result<PathBuf> {
 }
 
 fn transcript_path(raw: &Path, session: &str) -> Result<PathBuf> {
-    let path = raw.canonicalize()?;
+    // A fresh editor session can start watching before its first turn
+    // creates the project directory or transcript. Never create either.
+    let path = match raw.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = raw
+                .parent()
+                .context("missing Claude transcript directory")?;
+            ensure!(
+                raw.is_absolute() && raw.symlink_metadata().is_err(),
+                "invalid Claude transcript"
+            );
+            let directory = if parent.try_exists()? {
+                parent.canonicalize()?
+            } else {
+                ensure!(
+                    parent.symlink_metadata().is_err(),
+                    "invalid Claude directory"
+                );
+                parent
+                    .parent()
+                    .context("missing Claude projects root")?
+                    .canonicalize()?
+                    .join(parent.file_name().context("missing Claude project name")?)
+            };
+            directory.join(raw.file_name().context("missing transcript name")?)
+        }
+        Err(error) => return Err(error.into()),
+    };
     let root = harness_install::paths::claude_projects_root(&harness_install::home_dir()?)
         .canonicalize()?;
     ensure!(
@@ -59,6 +87,9 @@ fn reconcile(mail: &Mailbox, peer: &Peer, dir: &Path, message: &Message) -> Resu
     };
     let issued: Submission = serde_json::from_slice(&bytes)?;
     let transcript = transcript_path(&issued.transcript, &peer.session)?;
+    if !issued.transcript.try_exists()? {
+        return Ok(false);
+    }
     let file = fs::File::open(transcript)?;
     let mut reader = BufReader::new(file);
     reader.seek(SeekFrom::Start(issued.offset))?;
@@ -107,6 +138,23 @@ fn reconcile(mail: &Mailbox, peer: &Peer, dir: &Path, message: &Message) -> Resu
     Ok(false)
 }
 
+fn managed_receiver(handler: &Value) -> bool {
+    if handler["asyncRewake"] != true || handler["type"] != "command" {
+        return false;
+    }
+    let Some(command) = harness_install::hooks::active_command(handler) else {
+        return false;
+    };
+    command.ends_with(" hook claude_peer --harness claude-code")
+        && harness_install::health::is_stateroot_hook_command(command)
+}
+
+fn waiting(mail: &Mailbox, peer: &Peer) -> Result<bool> {
+    let dir = receiver_dir(mail, peer)?;
+    Ok(dir.join("claude-stop-waiter.guard").try_exists()?
+        && ResourceMutationGuard::acquire(dir.join("claude-stop-waiter"))?.is_none())
+}
+
 /// A process already running before hooks were installed reloads user
 /// settings, but it cannot retroactively run SessionStart. A metadata-only
 /// settings event lets its managed ConfigChange callback adopt just the
@@ -124,7 +172,7 @@ fn adopt_running(
         return Ok(None);
     };
     let config: Value = serde_json::from_slice(&bytes)?;
-    let command = harness_install::paths::hook_command("claude-code", "claude_peer");
+
     if !config
         .pointer("/hooks/ConfigChange")
         .and_then(Value::as_array)
@@ -132,7 +180,7 @@ fn adopt_running(
         .flatten()
         .filter_map(|group| group["hooks"].as_array())
         .flatten()
-        .any(|handler| handler["command"] == command && handler["asyncRewake"] == true)
+        .any(managed_receiver)
     {
         return Ok(None);
     }
@@ -225,9 +273,7 @@ pub(super) fn signal(mail: &Mailbox, message: &Message) -> Result<Option<&'stati
     };
     let signal = dir.join(SIGNAL);
     atomic_replace_json(&signal, &json!(message.thread))?;
-    if dir.join("claude-stop-waiter.guard").try_exists()?
-        && ResourceMutationGuard::acquire(dir.join("claude-stop-waiter"))?.is_none()
-    {
+    if waiting(&own, &peer)? {
         return Ok(Some(
             "Signalled the addressed Claude Code waiting hook. Awaiting native presentation.",
         ));
@@ -260,7 +306,11 @@ fn offer(
         if fs::read(dir.join(WATCH)).ok().as_deref() != generation {
             return Ok(0);
         }
-        let offset = fs::metadata(transcript)?.len();
+        let offset = match fs::metadata(transcript) {
+            Ok(meta) => meta.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error.into()),
+        };
         atomic_replace_json(
             &submission_path(dir, &offered),
             &serde_json::to_value(Submission {
@@ -277,14 +327,14 @@ fn offer(
 
 /// The hook payload comes from Claude itself. Missing or anonymous native
 /// identities never fall back to the most recent conversation or active fork.
-pub(super) async fn hook(payload: &Value, cwd_waiter: bool) -> Result<u8> {
+pub(super) async fn hook(payload: &Value, background_waiter: bool) -> Result<u8> {
     let Some(event) = payload["hook_event_name"].as_str() else {
         return Ok(0);
     };
     if !matches!(
         event,
         "SessionStart" | "SessionEnd" | "FileChanged" | "ConfigChange" | "Stop" | "CwdChanged"
-    ) || (cwd_waiter && event != "CwdChanged")
+    ) || (background_waiter && !matches!(event, "CwdChanged" | "SessionStart"))
     {
         return Ok(0);
     }
@@ -304,7 +354,7 @@ pub(super) async fn hook(payload: &Value, cwd_waiter: bool) -> Result<u8> {
     } else {
         project("cwd")
     };
-    if event == "CwdChanged" && !cwd_waiter {
+    if event == "CwdChanged" && !background_waiter {
         if let Some(old) = project("old_cwd") {
             if !root.as_ref().is_some_and(|new| {
                 stateroot_core::path_identity::same_directory(&old, new).unwrap_or(false)
@@ -341,7 +391,7 @@ pub(super) async fn hook(payload: &Value, cwd_waiter: bool) -> Result<u8> {
         atomic_replace_json(&watch, &Value::Null)?;
         return Ok(0);
     }
-    if event == "SessionStart" || (event == "CwdChanged" && !cwd_waiter) {
+    if matches!(event, "SessionStart" | "CwdChanged") && !background_waiter {
         fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -359,12 +409,8 @@ pub(super) async fn hook(payload: &Value, cwd_waiter: bool) -> Result<u8> {
     let Some(raw) = payload["transcript_path"].as_str() else {
         return Ok(0);
     };
-    // ConfigChange can fire before the first native transcript row exists.
-    if !Path::new(raw).try_exists()? {
-        return Ok(0);
-    }
-    if cwd_waiter {
-        // Claude can run both CwdChanged handlers in parallel. Only the
+    if background_waiter {
+        // Claude can run both scope handlers in parallel. Only the
         // synchronous handler may open a binding; an obsolete waiter cannot
         // revive a checkout the session has already left.
         for _ in 0..50 {
@@ -417,7 +463,7 @@ pub(super) async fn hook(payload: &Value, cwd_waiter: bool) -> Result<u8> {
     let nominated = fs::read(&signal)
         .ok()
         .and_then(|b| serde_json::from_slice::<String>(&b).ok());
-    if event == "Stop" || cwd_waiter || nominated.is_some() {
+    if event == "Stop" || background_waiter || nominated.is_some() {
         let code = offer(
             &mail,
             &peer,
@@ -444,7 +490,7 @@ pub(super) async fn hook(payload: &Value, cwd_waiter: bool) -> Result<u8> {
     // sessions which were already running before SessionStart was installed.
     let wait_lock = dir.join("claude-stop-waiter");
     let mut worker = ResourceMutationGuard::acquire(&wait_lock)?;
-    if worker.is_none() && cwd_waiter {
+    if worker.is_none() && background_waiter {
         // A very fast switch back may still have the previous generation's
         // waiter releasing the lock at its next tick.
         tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -482,4 +528,33 @@ fn active_generation(watch: &Path) -> bool {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
         .is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receiver_recognizes_active_managed_hook_only() {
+        for executable in [
+            "stateroot",
+            "/home/test/.local/bin/stateroot",
+            "\"C:/User Apps/stateroot.exe\"",
+        ] {
+            let mut hook = json!({"type":"command", "asyncRewake":true,
+                "command":format!("{executable} hook claude_peer --harness claude-code")});
+            assert!(managed_receiver(&hook));
+            hook["asyncRewake"] = json!(false);
+            assert!(!managed_receiver(&hook));
+        }
+        for command in [
+            "echo stateroot hook claude_peer --harness claude-code",
+            "stateroot hook claude_peer_wait --harness claude-code",
+            "stateroot hook claude_peer --harness codex",
+        ] {
+            assert!(!managed_receiver(
+                &json!({"type":"command", "asyncRewake":true,"command":command})
+            ));
+        }
+    }
 }

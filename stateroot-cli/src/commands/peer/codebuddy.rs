@@ -31,6 +31,51 @@ pub(super) fn workspace(dir: &Path) -> &Path {
     dir
 }
 
+// WorkBuddy Code CN compares the workspace path as a string, including
+// the Windows drive letter. Pass the IDE's spelling only for the same directory.
+#[cfg(windows)]
+fn bridge_workspace(dir: &Path) -> PathBuf {
+    #[derive(serde::Deserialize)]
+    struct Registration {
+        cwd: PathBuf,
+        #[serde(rename = "updatedAt")]
+        updated_at: u64,
+    }
+    if let Ok(home) = stateroot_core::harness_install::home_dir() {
+        if let Ok(entries) = std::fs::read_dir(home.join(".codebuddy/ide-acp")) {
+            let matching = entries.flatten().filter_map(|entry| {
+                let file = entry.path();
+                if file.extension()?.to_str()? != "json" {
+                    return None;
+                }
+                let registration: Registration =
+                    serde_json::from_reader(std::fs::File::open(file).ok()?).ok()?;
+                let cwd = &registration.cwd;
+                if !cwd.is_absolute() || !cwd.to_str()?.eq_ignore_ascii_case(dir.to_str()?) {
+                    return None;
+                }
+                path_identity::same_directory(cwd, dir)
+                    .ok()?
+                    .then_some(registration)
+            });
+            if let Some(registration) = matching.max_by_key(|item| item.updated_at) {
+                return registration.cwd;
+            }
+        }
+    }
+    // A cold editor has no registration yet. VS Code uses lower-case drives.
+    if let Some(value) = dir.to_str() {
+        if value.as_bytes().get(1) == Some(&b':') && value.as_bytes()[0].is_ascii_uppercase() {
+            let mut spelling = value.to_owned();
+            spelling[..1].make_ascii_lowercase();
+            if path_identity::same_directory(Path::new(&spelling), dir).unwrap_or(false) {
+                return spelling.into();
+            }
+        }
+    }
+    dir.to_owned()
+}
+
 /// Only use launchers belonging to a CodeBuddy installation with IDE CLI support.
 /// In particular, never send a prompt as an editor filename on older versions.
 pub(super) fn editor() -> Option<PathBuf> {
@@ -43,6 +88,7 @@ pub(super) fn editor() -> Option<PathBuf> {
             "CodeBuddy CN",
             "CodeBuddy",
             "CodeBuddyCN",
+            "WorkBuddy Code CN",
             "WorkBuddy Code",
             "WorkBuddyCode",
         ] {
@@ -97,6 +143,10 @@ impl Client {
         dir: &Path,
         env: Vec<(String, String)>,
     ) -> Result<Self> {
+        #[cfg(windows)]
+        let bridge_dir = bridge_workspace(dir);
+        #[cfg(windows)]
+        let dir = bridge_dir.as_path();
         let mut child = Command::new(launcher)
             .arg("--acp")
             .arg(dir)
@@ -154,7 +204,12 @@ impl Client {
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next += 1;
         let id = self.next;
-        let limit = if method == "session/prompt" { 300 } else { 12 };
+        // The IDE may need to start its private ACP child on a cold connection.
+        let limit = match method {
+            "initialize" => 45,
+            "session/prompt" => 300,
+            _ => 12,
+        };
         let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         timeout(Duration::from_secs(limit), async {
             self.send(request).await?;
@@ -215,13 +270,19 @@ impl Client {
                 .as_array()
                 .context("missing ACP session list")?;
             if let Some(session) = sessions.iter().find(|s| s["sessionId"] == peer.session) {
-                let cwd = session["cwd"]
-                    .as_str()
-                    .context("CodeBuddy session has no checkout")?;
-                ensure!(
-                    path_identity::same_directory(Path::new(cwd), dir)?,
-                    "CodeBuddy session belongs to another checkout"
-                );
+                let matches = match session.get("cwd") {
+                    Some(Value::String(cwd)) => path_identity::same_directory(Path::new(cwd), dir)?,
+                    None | Some(Value::Null) => {
+                        let home = stateroot_core::harness_install::home_dir()?;
+                        stateroot_core::transcripts::codebuddy::session_matches_checkout(
+                            &home,
+                            dir,
+                            &peer.session,
+                        )
+                    }
+                    _ => false,
+                };
+                ensure!(matches, "CodeBuddy session checkout could not be verified");
                 break;
             }
             let cursor = list["nextCursor"]

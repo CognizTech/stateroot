@@ -1,8 +1,9 @@
 // StateRoot managed peer receiver. Native submission and proof
 // come from the bound host; an accepted CLI handshake does not prove display.
 import { execFile as peerExec, spawn as peerSpawn } from 'node:child_process'
-import { watch as watchInbox } from 'node:fs'
-import { readdir as readInbox } from 'node:fs/promises'
+import { watch as watchInbox, readFileSync as readLease, unlinkSync as dropLease } from 'node:fs'
+import { readdir as readInbox, rename as publishLease, writeFile as writeLease, unlink as removeLease } from 'node:fs/promises'
+import { randomUUID as leaseID } from 'node:crypto'
 import { createInterface as readLines } from 'node:readline'
 
 export async function registerPeerReceiver({ command, cwd, harness, session, current, recorded, admitted, effectiveMode, submit }) {
@@ -137,12 +138,40 @@ export async function registerPeerReceiver({ command, cwd, harness, session, cur
     watcher = watchInbox(directory, {persistent:false}, changed)
     watcher.on('error', () => watcher.close())
   } catch { /* A shared filesystem can lack watch support. */ }
+  // Advertise only while this exact session owns an active inbox reader.
+  // A crash expires naturally. No CLI launch per heartbeat.
+  let updatingLease = false
+  const lease = JSON.stringify({address:to, pid:process.pid, owner:leaseID()})
+  function retireLease() {
+    // Another reader can replace this lease while the session is closing.
+    if (!reg.receiver_lease) return
+    try {
+      if (readLease(reg.receiver_lease, 'utf8') === lease) dropLease(reg.receiver_lease)
+    } catch { /* Already gone or inaccessible. Freshness remains bounded. */ }
+  }
+  async function heartbeat() {
+    if (!active() || updatingLease || !reg.receiver_lease) return
+    updatingLease = true
+    const temp = reg.receiver_lease + '.' + leaseID()
+    try {
+      await writeLease(temp, lease, {flag:'wx',mode:0o600})
+      if (!active()) { await removeLease(temp); return }
+      await publishLease(temp, reg.receiver_lease)
+      if (!active()) retireLease()
+    } catch { await removeLease(temp).catch(() => {}) }
+    finally { updatingLease = false }
+  }
+  const leaseTimer = setInterval(heartbeat, 15000)
+  leaseTimer.unref()
+  void heartbeat()
   const interval = setInterval(changed, 5000)
   interval.unref()
   changed()
   return { address: to, changed, close() {
     closed = true
     clearInterval(interval)
+    clearInterval(leaseTimer)
+    retireLease()
     watcher?.close()
     for (const reader of readers) reader.child?.stdin.end()
   } }

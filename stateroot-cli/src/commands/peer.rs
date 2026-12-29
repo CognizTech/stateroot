@@ -17,6 +17,17 @@ pub(super) mod reopen;
 
 const WAKE_NOT_CONFIRMED: &str = "Queued for the receiving session. No native wake was confirmed.";
 
+const ACTIVE_READER: &str = "The addressed inbox listener is active. Awaiting a native receipt.";
+const NEXT_READ: &str = "Queued for the addressed session. Awaiting its next hook or inbox read.";
+
+fn listener_detail(mail: &Mailbox, peer: &Peer) -> &'static str {
+    if has_receiver(mail, peer) {
+        ACTIVE_READER
+    } else {
+        hook_delivery_detail(&peer.harness).unwrap_or(NEXT_READ)
+    }
+}
+
 fn hook_delivery_detail(harness: &str) -> Option<&'static str> {
     match harness {
         "chatgpt-work"|"claude-cowork"|"kimi-work"|"workbuddy"=>Some(
@@ -341,6 +352,44 @@ pub(super) fn cross_project_prompt(
     Ok(text)
 }
 
+fn receiver_lease(mail: &Mailbox, peer: &Peer) -> Result<std::path::PathBuf> {
+    Ok(mail.pending_dir(peer)?.with_file_name("receiver-live.json"))
+}
+
+// A joined session can outlive its process. This lease is only a wake
+// diagnostic; it never advances the mailbox or substitutes for a receipt.
+fn has_receiver(mail: &Mailbox, peer: &Peer) -> bool {
+    let Ok(path) = receiver_lease(mail, peer) else {
+        return false;
+    };
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_file()
+        || meta.len() > 512
+        || meta
+            .modified()
+            .ok()
+            .and_then(|at| at.elapsed().ok())
+            .is_none_or(|age| age.as_secs() >= 45)
+    {
+        return false;
+    }
+    let Some(lease) = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    else {
+        return false;
+    };
+    lease["address"] == peer.address
+        && lease["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .is_some_and(|pid| {
+                pid > 0 && i32::try_from(pid).is_ok() && stateroot_core::safe_io::pid_alive(pid)
+            })
+}
+
 pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'static str>> {
     let recipient = mail.resolve_recipient(&msg.to)?;
     if recipient.harness == "codebuddy" {
@@ -352,7 +401,7 @@ pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'stati
         );
     }
     if !matches!(recipient.harness.as_str(), "codex" | "kimi") {
-        return Ok(hook_delivery_detail(&recipient.harness));
+        return Ok(Some(listener_detail(mail, &recipient)));
     }
     let Some(_guard) = mail.try_dispatch(msg)? else {
         return Ok(Some(
@@ -368,17 +417,16 @@ pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'stati
 
 async fn wake_receipt(mail: &Mailbox, msg: &Message, allow_reopen: bool) -> String {
     let native = wake(mail, msg).await.map(|v| v.map(str::to_owned));
-    let result = if allow_reopen {
-        // Preserve any native receipt. Only a still-queued message and
-        // verified closed receiver may start a new terminal.
-        match reopen::try_start(mail, msg) {
-            Ok(Some(detail)) => Ok(Some(detail)),
-            Ok(None) => native,
-            Err(error) => Err(error),
-        }
-    } else {
-        native
-    };
+    let result =
+        if allow_reopen && !matches!(native, Ok(Some(ref detail)) if detail == ACTIVE_READER) {
+            match reopen::try_start(mail, msg) {
+                Ok(Some(detail)) => Ok(Some(detail)),
+                Ok(None) => native,
+                Err(error) => Err(error),
+            }
+        } else {
+            native
+        };
     let report = match result {
         Ok(Some(receipt)) => format!("\n{receipt}"),
         Ok(None) => format!("\n{WAKE_NOT_CONFIRMED}"),
@@ -666,7 +714,7 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
             );
             let peer = create::register(&mail, &ctx.cwd, &harness, &session)?;
             print(
-                json!({"peer":peer,"inbox_directory":mail.pending_dir(&peer)?,"receive_modes":true,"receive_thread":true,"receive_attempts":true}),
+                json!({"peer":peer,"inbox_directory":mail.pending_dir(&peer)?,"receiver_lease":receiver_lease(&mail,&peer)?,"receive_modes":true,"receive_thread":true,"receive_attempts":true}),
                 format!(
                     "Your StateRoot peer address is {} ({})",
                     peer.address,
@@ -938,13 +986,11 @@ fn describe_hook_delivery(mail: &Mailbox, delivery: &mut stateroot_core::peers::
     if delivery.state == "queued"
         && matches!(
             delivery.wake_detail.as_deref(),
-            None | Some(WAKE_NOT_CONFIRMED)
+            None | Some(WAKE_NOT_CONFIRMED | ACTIVE_READER | NEXT_READ)
         )
     {
         if let Ok(peer) = mail.resolve_recipient(&delivery.message.to) {
-            if let Some(detail) = hook_delivery_detail(&peer.harness) {
-                delivery.wake_detail = Some(detail.into());
-            }
+            delivery.wake_detail = Some(listener_detail(mail, &peer).into());
         }
     }
 }
@@ -961,6 +1007,48 @@ fn delivery_label(delivery: &stateroot_core::peers::Delivery) -> String {
         text.push_str(&format!(", {detail}"));
     }
     text
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+    #[test]
+    fn receiver_requires_fresh_live_exact_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        stateroot_core::local_store::init_skeleton(dir.path(), "test", "local", "owner")?;
+        stateroot_core::roots::create_root(dir.path(), "cli", "base", None)?;
+        let mail = Mailbox::open(dir.path())?;
+        let peer = mail.join("opencode", "sess1")?;
+        let other = mail.join("opencode", "sess2")?;
+        let path = receiver_lease(&mail, &peer)?;
+        let write = |addr: &str, pid: u32| {
+            std::fs::write(&path, json!({"address":addr,"pid":pid}).to_string())
+        };
+        assert!(!has_receiver(&mail, &peer));
+        write(&other.address, std::process::id())?;
+        assert!(!has_receiver(&mail, &peer));
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        child.wait()?;
+        write(&peer.address, child.id())?;
+        assert!(!has_receiver(&mail, &peer));
+        write(&peer.address, std::process::id())?;
+        let msg = mail.delegation_notice(&peer.address, "local test", uuid::Uuid::now_v7())?;
+        let mut delivery = mail.delivery(&msg)?;
+        describe_hook_delivery(&mail, &mut delivery);
+        assert_eq!(delivery.wake_detail.as_deref(), Some(ACTIVE_READER));
+        assert!(!delivery.presented);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(50))?;
+        describe_hook_delivery(&mail, &mut delivery);
+        assert_eq!(delivery.wake_detail.as_deref(), Some(NEXT_READ));
+        assert!(!mail.delivery(&msg)?.presented);
+        Ok(())
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -9,19 +9,99 @@ function contextText(digest: string) {
   return "\n\n<stateroot-opencode-context>\n" + digest + "\n</stateroot-opencode-context>";
 }
 
-async function server({ directory }: any) {
+async function server({ directory, client }: any) {
+  // Bind only top-level sessions observed in this server's own workspace.
+  const readers = new Map<string, any>();
+  let disposed = false;
+  const stop = (id: string) => {
+    readers.get(id)?.receiver?.close();
+    readers.delete(id);
+  };
+  async function listen(id: string) {
+    if (disposed || !directory || typeof id !== "string" || !id || readers.has(id) ||
+        !client?.session?.get || !client.session.promptAsync) return;
+    const state: any = { pending: new Map(), receipts: new Map(), owns };
+    readers.set(id, state);
+    const current = () => readers.get(id) === state;
+    async function owns() {
+      const result = await client.session.get({ path: { id } });
+      const session = result?.data;
+      return current() && session?.id === id && session.directory === directory &&
+        !session.parentID && !session.time?.archived && !session.time?.deleted;
+    }
+    try {
+      if (!(await owns())) return;
+      const receiver = await registerPeerReceiver({
+        command: staterootBin(), cwd: directory, harness: "opencode", session: id, current,
+        effectiveMode: () => "followup",
+        recorded: (thread: string) => state.receipts.get(thread),
+        admitted: () => undefined,
+        submit(offer: any, _mode: string, to: string) {
+          const messageID = "msg_" + crypto.randomUUID().replaceAll("-", "");
+          const text = "StateRoot peer delivery " + offer.thread + " for " + to + "\n" + offer.notice;
+          state.pending.set(messageID, { thread: offer.thread, text });
+          void owns().then(async valid => {
+            if (!valid) {
+              if (current()) stop(id);
+              return;
+            }
+            if (current()) {
+              await client.session.promptAsync({path: { id }, body: {
+                messageID, parts: [{type: "text", text}],
+              }});
+            }
+          }).catch(() => { /* Only a matching native message can confirm admission. */ });
+        },
+      });
+      if (current()) state.receiver = receiver;
+      else receiver?.close();
+    } catch { /* Prompt hooks continue when an older server lacks this API. */ }
+    finally { if (current() && !state.receiver) stop(id); }
+  }
+
   return {
     event: async ({ event }: any) => {
       const props = event?.properties;
-      if (!props) return;
+      if (disposed || (!props && event?.type !== "server.instance.disposed")) return;
       switch (event.type) {
+        case "session.updated":
+          if (props.info && (props.info.parentID || props.info.time?.archived || props.info.time?.deleted ||
+              (props.info.directory && props.info.directory !== directory))) stop(props.info.id);
+          break;
+        case "session.deleted":
+          stop(props.info?.id);
+          break;
+        case "server.instance.disposed":
+          disposed = true;
+          for (const id of readers.keys()) stop(id);
+          break;
+        case "message.part.updated": {
+          const part = props.part;
+          const state = readers.get(part?.sessionID);
+          const pending = state?.pending.get(part?.messageID);
+          if (pending && part.type === "text" && part.text === pending.text) {
+            // An HTTP response only accepts the request. Recheck workspace
+            // ownership before recording the host's exact persisted part.
+            if (!(await state.owns().catch(() => false))) {
+              if (readers.get(part.sessionID) === state) stop(part.sessionID);
+              return;
+            }
+            if (readers.get(part.sessionID) !== state || state.pending.get(part.messageID) !== pending) return;
+            state.pending.delete(part.messageID);
+            state.receipts.set(pending.thread, { mode: "followup", native_id: part.messageID });
+            state.receiver?.changed();
+          }
+          break;
+        }
         case "session.created":
           if (props.info?.directory === directory) {
             await send("session_start", directory, props.info.id);
+            if (!props.info.parentID) await listen(props.info.id);
           }
           break;
         case "session.idle":
           await send("stop", directory, props.sessionID);
+          await listen(props.sessionID);
           break;
         case "session.compacted":
           await send("post_compaction", directory, props.sessionID);
@@ -32,6 +112,10 @@ async function server({ directory }: any) {
       }
     },
     "chat.message": async (input: any, output: any) => {
+      const existing = readers.get(input.sessionID);
+      // A native peer prompt must not call the normal inbox hook recursively.
+      if (existing?.pending.has(input.messageID ?? output.message?.id)) return;
+      await listen(input.sessionID);
       const digest = (await send("user_prompt_submit", directory, input.sessionID, {
         message_id: input.messageID ?? output.message?.id,
         parts: output.parts,
