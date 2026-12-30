@@ -351,7 +351,7 @@ pub fn write_object<W: Write>(
     expected: ObjectType,
 ) -> Result<(), ExchangeError> {
     let odb = repo.odb()?;
-    let (mut reader, size, kind) = odb.reader(oid)?;
+    let (size, kind) = odb.read_header(oid)?;
     if kind != expected {
         return Err(invalid(format!("Git object kind mismatch for {oid}")));
     }
@@ -359,7 +359,25 @@ pub fn write_object<W: Write>(
         return Err(invalid("Git object exceeds v2 bound"));
     }
     write_frame_header(writer, frame_type(kind)?, &oid.to_string(), size as u64)?;
-    copy_exact(&mut reader, writer, size as u64)?;
+    // Git maintenance can pack an otherwise valid snapshot. libgit2
+    // streams loose objects only. Bound the fallback by the same header
+    // and object-size limit, and let staging verify the exact object ID.
+    match odb.reader(oid) {
+        Ok((mut reader, n, ty)) if (n, ty) == (size, kind) => {
+            copy_exact(&mut reader, writer, size as u64)?;
+        }
+        Ok(_) => return Err(invalid(format!("Git object changed during export: {oid}"))),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => {
+            let packed = odb.read(oid)?;
+            if packed.kind() != kind || packed.data().len() != size {
+                return Err(invalid(format!(
+                    "packed object changed during export: {oid}"
+                )));
+            }
+            writer.write_all(packed.data())?;
+        }
+        Err(error) => return Err(error.into()),
+    }
     Ok(())
 }
 

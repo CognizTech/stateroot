@@ -213,6 +213,22 @@ fn append_encoding_reuses_exact_prefixes_and_preserves_legacy_exchange() {
 #[test]
 fn independent_roundtrip_preserves_evidence_bytes_and_ancestry() {
     let (_temp, _home, donor, p0, root_a, _plan, observation) = fixture();
+    // Include a packed-only blob in the real export, import and restore.
+    {
+        let repo = Repository::open(&donor).unwrap();
+        let tree = repo
+            .find_commit(root_a.parse().unwrap())
+            .unwrap()
+            .tree()
+            .unwrap();
+        let blob = tree.get_name("note.txt").unwrap().id();
+        let objects = repo.path().join("objects");
+        let mut pack = repo.packbuilder().unwrap();
+        pack.insert_object(blob, None).unwrap();
+        pack.write(&objects.join("pack"), 0).unwrap();
+        let hex = blob.to_string();
+        std::fs::remove_file(objects.join(&hex[..2]).join(&hex[2..])).unwrap();
+    }
     let bundle = export(&donor, &root_a);
     let inspected = inspect(&bundle).unwrap();
     assert!(inspected.full_evidence);
@@ -796,4 +812,57 @@ fn late_writes_and_lineage_races_preserve_destination_work() {
         std::fs::read(ref_race.join("note.txt")).unwrap(),
         b"root A\n"
     );
+}
+
+#[test]
+fn splitting_legacy_lineage_keeps_receipts_without_exporting_old_sources() {
+    let (_tmp, _home, project, old, tip, _, _) = fixture();
+    let repo = Repository::open(&project).unwrap();
+    let public = repo.find_commit(tip.parse().unwrap()).unwrap();
+    let sig = git2::Signature::now("Fixture", "test@example.invalid").unwrap();
+    let mut fork = repo.treebuilder(None).unwrap();
+    let manifest = repo.blob(br#"{"project_id":"unrelated"}"#).unwrap();
+    fork.insert("manifest.json", manifest, 0o100644).unwrap();
+    let mut tree = repo.treebuilder(None).unwrap();
+    tree.insert(".stateroot", fork.write().unwrap(), 0o040000)
+        .unwrap();
+    let foreign = repo
+        .commit(
+            None,
+            &sig,
+            &sig,
+            "foreign",
+            &repo.find_tree(tree.write().unwrap()).unwrap(),
+            &[],
+        )
+        .unwrap();
+    let legacy = repo
+        .commit(
+            None,
+            &sig,
+            &sig,
+            "legacy",
+            &public.tree().unwrap(),
+            &[&repo.find_commit(foreign).unwrap()],
+        )
+        .unwrap();
+    repo.reference(roots::LATEST_REF, legacy, true, "legacy")
+        .unwrap();
+    let isolated = roots::create_root(&project, "cli", "isolated", None)
+        .unwrap()
+        .0;
+    assert!(isolated.parents.is_empty());
+    let bundle = export(&project, &isolated.id);
+    let report = inspect(&bundle).unwrap();
+    assert!(!report.full_evidence);
+    assert!(report.omission_count >= 1);
+    let (manifest, frames) = read_frames(&bundle);
+    assert!(!frames
+        .iter()
+        .any(|(_, id, _)| id == &old || id == &foreign.to_string()));
+    assert!(manifest
+        .omissions
+        .iter()
+        .any(|item| item.oid.as_ref() == Some(&old)));
+    assert!(repo.find_commit(old.parse().unwrap()).is_ok());
 }

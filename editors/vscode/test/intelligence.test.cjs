@@ -110,16 +110,46 @@ test("plan graph preserves declared prerequisites and assignment in Plans and Wo
   assert.match(push({ tab: "plans", plans: [{ id: "plan-target", title: "Target", status: "approved", created_by_harness: "codex" }], selectedPlanId: "plan-target", harnesses: [], planGraph: { rows: [{ id: "plan-target", readiness: "unknown", workerState: "unknown", blockers: [] }] } }), /Assignment unknown/);
 });
 
-test("historical real CLI graph preserves original assignment and prerequisites", { skip: !process.env.STATEROOT_CLI_TEST_BINARY || !process.env.STATEROOT_I7_FIXTURE }, () => {
-  const fixture = process.env.STATEROOT_I7_FIXTURE;
+// Build the graph with the CLI under test. An ordinary checkout may have
+// no plans, and a historical project can predate execution declarations.
+function graphFixture(home, env, historical) {
+  const cwd = fs.mkdtempSync(path.join(home, "graph-"));
+  function run(args, input) {
+    const result = spawnSync(process.env.STATEROOT_CLI_TEST_BINARY, args, {
+      cwd, env, input, encoding: "utf8", timeout: 90000,
+    });
+    assert.equal(result.status, 0, args.join(" ") + " " + result.stderr);
+    return result.stdout;
+  }
+  run(["init"]);
+  for (const title of ["Input A", "Input B", "Input C", "Input D", "Input E", "Integration"]) {
+    run(["plan", "record", "--title", title, "--stdin"], "# " + title + "\n");
+  }
+  const {nodes} = JSON.parse(run(["plan", "graph", "--json"]));
+  const target = nodes.find(row => row.title === "Integration");
+  const dependencies = nodes.filter(row => row.id !== target.id).map(row => ({
+    plan_id: row.id, body_digest: row.body_digest, kind: "completion", outputs: [],
+  }));
+  run(["plan", "declare", target.id, "--revision", target.revision],
+    JSON.stringify({ dependencies, assignment: { harness: "codex" } }));
+  run(["plan", historical ? "abandon" : "approve", target.id]);
+  return { cwd, id: target.id };
+}
+
+test("historical real CLI graph preserves original assignment and prerequisites", { skip: !process.env.STATEROOT_CLI_TEST_BINARY }, () => {
   const testHome = fs.mkdtempSync(path.join(os.tmpdir(), "stateroot-i7-graph-"));
   try {
+    const env = { ...process.env, STATEROOT_TEST_HOME: testHome, STATEROOT_HOME: path.join(testHome, "config"), STATEROOT_NO_AUTO_UPDATE: "1", STATEROOT_TEST_CMD_PROBES: "" };
+    const fixture = process.env.STATEROOT_I7_FIXTURE
+      ? { cwd: process.env.STATEROOT_I7_FIXTURE, id: "plan_2026-10-27T03-17-23Z_i6" }
+      : graphFixture(testHome, env, true);
     const graph = spawnSync(process.env.STATEROOT_CLI_TEST_BINARY, ["plan", "graph", "--json"], {
-      cwd: fixture, env: { ...process.env, STATEROOT_TEST_HOME: testHome, STATEROOT_HOME: path.join(testHome, "config"), STATEROOT_NO_AUTO_UPDATE: "1" }, encoding: "utf8", timeout: 90000,
+      cwd: fixture.cwd, env, encoding: "utf8", timeout: 90000,
     });
     assert.equal(graph.status, 0, graph.stderr);
     const raw = JSON.parse(graph.stdout);
-    const rawNode = raw.nodes.find(row => row.id.startsWith("plan_2026-10-27T03-17-23Z_i6"));
+    const rawNode = raw.nodes.find(row => row.id.startsWith(fixture.id));
+    assert.ok(rawNode && ["done", "abandoned"].includes(rawNode.status));
     const view = parsePlanGraph(graph.stdout);
     const node = view.rows.find(row => row.id === rawNode.id);
     assert.deepEqual(node.dependencies.map(row => row.planId), rawNode.dependencies.map(row => row.dependency.plan_id));
@@ -133,9 +163,8 @@ test("historical real CLI graph preserves original assignment and prerequisites"
 
 test("structured inventory readers agree with a real CLI", { skip: !process.env.STATEROOT_CLI_TEST_BINARY }, () => {
   const binary = process.env.STATEROOT_CLI_TEST_BINARY;
-  const cwd = process.env.STATEROOT_I7_FIXTURE || path.resolve(__dirname, "../../..");
   const testHome = fs.mkdtempSync(path.join(os.tmpdir(), "stateroot-intelligence-"));
-  const env = { ...process.env, STATEROOT_TEST_HOME: testHome, STATEROOT_NO_AUTO_UPDATE: "1" };
+  const env = { ...process.env, STATEROOT_TEST_HOME: testHome, STATEROOT_HOME: path.join(testHome, "config"), STATEROOT_NO_AUTO_UPDATE: "1", STATEROOT_TEST_CMD_PROBES: "" };
   const calls = {
     skills: ["skill", "scan", "--json"],
     rules: ["rules", "list", "--json"],
@@ -145,6 +174,7 @@ test("structured inventory readers agree with a real CLI", { skip: !process.env.
     health: ["doctor", "--json"],
   };
   try {
+    const cwd = process.env.STATEROOT_I7_FIXTURE || graphFixture(testHome, env, false).cwd;
     for (const [kind, args] of Object.entries(calls)) {
       const result = spawnSync(binary, args, { cwd, env, encoding: "utf8", timeout: 90000 });
       assert.equal(result.status, 0, `${kind}: ${result.stderr}`);

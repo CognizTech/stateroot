@@ -158,7 +158,7 @@ pub fn validate_tree_paths(
     for oid in commits {
         let tree = repo.find_commit(*oid)?.tree()?;
         let mut invalid_path = None;
-        tree.walk(git2::TreeWalkMode::PreOrder, |directory, entry| {
+        let result = tree.walk(git2::TreeWalkMode::PreOrder, |directory, entry| {
             let relative = format!("{directory}{}", entry.name().unwrap_or_default());
             if hardcoded.is_ignored(
                 &relative.to_ascii_lowercase(),
@@ -168,12 +168,13 @@ pub fn validate_tree_paths(
                 return git2::TreeWalkResult::Abort;
             }
             git2::TreeWalkResult::Ok
-        })?;
+        });
         if let Some(path) = invalid_path {
             return Err(invalid(format!(
                 "root tree contains machine-local path {path}"
             )));
         }
+        result?;
     }
     Ok(())
 }
@@ -242,6 +243,7 @@ pub(super) fn collect_verification_refs(
 ) -> Result<(Vec<AuxiliaryRef>, Vec<OmittedRef>), ExchangeError> {
     let mut auxiliary = BTreeMap::<String, AuxiliaryRef>::new();
     let mut omissions = BTreeMap::<String, OmittedRef>::new();
+    let refs = roots::lineage_refs(repo)?;
     for (filename_id, record) in verification_records(repo, selected)? {
         let id = record["id"].as_str().unwrap_or(&filename_id);
         let reference = format!("refs/stateroot/verification/{id}");
@@ -264,8 +266,34 @@ pub(super) fn collect_verification_refs(
             );
             continue;
         }
+        // A verification left on disk after splitting a shared trunk may
+        // reference the previous (mixed) chain. Never make an old receipt
+        // an implicit second route into another checkout's Git history.
+        if refs.legacy_shared() || refs.roots != roots::ROOTS_REF_PREFIX {
+            if let Some(source) = record["source_root"].as_str().filter(|s| !s.is_empty()) {
+                let oid = parse_oid(source)?;
+                if oid != selected && !repo.graph_descendant_of(selected, oid).unwrap_or(false) {
+                    for (reference, oid, kind) in [
+                        (format!("refs/stateroot/roots/{source}"), source, "commit"),
+                        (reference, product_tree, "tree"),
+                    ] {
+                        omissions.insert(
+                            reference.clone(),
+                            OmittedRef {
+                                reference,
+                                oid: Some(oid.to_string()),
+                                kind: kind.to_string(),
+                                status: "verification source outside the selected checkout lineage"
+                                    .into(),
+                            },
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
         if repo
-            .refname_to_id(&roots::lineage_refs(repo)?.local(&reference))
+            .refname_to_id(&refs.local(&reference))
             .ok()
             .is_some_and(|oid| oid.to_string() != product_tree)
         {
