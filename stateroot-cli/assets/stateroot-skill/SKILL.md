@@ -297,6 +297,12 @@ The list shows recorded registrations. A session may have closed since registrat
 - When asked to check for messages without an exchange ID, run `stateroot peer inbox --session <your-native-id> --actor <your-harness>` once in the project. It checks this conversation across forks and identifies the receiving checkout. An empty result completes the request. Use `peer inbox --as <self>` for a checkout-specific lookup. If the identity mismatches, report it. Do not switch actors, enumerate peers or page through resume to find mail.
 - Answer questions addressed to you during your normal work with `stateroot peer reply <thread> '<answer>' --as <self>`. Acknowledge a reply with `stateroot peer ack <thread> --as <self>` when reading it manually.
 
+When reading a notice or reply early, acknowledge it in the addressed checkout.
+Answering a question also acknowledges it. If a follow-up arrives later, match
+the exact exchange and recipient against work already handled in this session.
+Skip repeated work and duplicate status updates. A reply on the same thread
+can be new. Presentation alone does not prove the task was completed.
+
 Include the exchange ID when reporting a result the user wants to review. In VS
 Code or Cursor they can open **Work → Inspect peer messaging** to inspect it.
 

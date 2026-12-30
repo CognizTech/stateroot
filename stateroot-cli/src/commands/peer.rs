@@ -837,10 +837,12 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                     thread,
                     answer,
                     mode,
-                } => (
-                    mail.reply_with_mode(&sender, &thread, &answer, mode)?,
-                    "reply",
-                ),
+                } => {
+                    let reply = mail.reply_with_mode(&sender, &thread, &answer, mode)?;
+                    #[cfg(unix)]
+                    super::peer_codex::acknowledged(&mail, &sender, &thread).await;
+                    (reply, "reply")
+                }
                 _ => unreachable!(),
             };
             let wake = wake_receipt(delivery_mail, &msg, true).await;
@@ -939,7 +941,10 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
             print(json!(items), notices.join("\n\n"))
         }
         PeerAction::Ack { thread } => {
-            mail.acknowledge(&own()?, &thread)?;
+            let recipient = own()?;
+            mail.acknowledge(&recipient, &thread)?;
+            #[cfg(unix)]
+            super::peer_codex::acknowledged(&mail, &recipient, &thread).await;
             print(
                 json!({"thread":thread,"presented":true}),
                 format!("Acknowledged {thread}"),

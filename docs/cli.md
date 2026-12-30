@@ -440,6 +440,15 @@ the addressed project. The receiver reads the original exchange with the
 provided project-scoped command and acknowledges or answers it there. The
 native queue receipt and original mailbox presentation remain distinct.
 
+If you read a pending notice or reply early, use `peer ack` from the
+receiving checkout. Answer a question with `peer reply`, which also
+acknowledges it. StateRoot asks a compatible Codex server to withdraw the
+matching queued prompt after recording the acknowledgement. It checks the
+thread, submission ID, client ID and original prompt. Edits, other prompts
+and active turns are preserved. `peer inbox` and `peer show` only inspect mail.
+If the prompt already started or the host cannot withdraw it, use the
+exchange ID and recipient to check what was handled before repeating work.
+
 On a Unix host, Codex can also wake a thread through the native app server that
 already owns it. For a server started with `--listen unix://<absolute-path>`,
 run `stateroot peer bind-codex --as <address> --socket <absolute-path>` from

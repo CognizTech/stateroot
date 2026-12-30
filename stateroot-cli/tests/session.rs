@@ -588,6 +588,8 @@ async fn codex_wake_targets_the_bound_thread_once_and_leaves_presentation_pendin
     let other = runtime.path().canonicalize().unwrap();
     let submissions = Arc::new(AtomicUsize::new(0));
     let total = submissions.clone();
+    let queue = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let queued = queue.clone();
     let server = tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let mut socket = accept_async(socket).await.unwrap();
@@ -618,10 +620,48 @@ async fn codex_wake_targets_the_bound_thread_once_and_leaves_presentation_pendin
                                 .unwrap();
                             continue;
                         }
-                        json!({"queuedSubmission":{
-                            "id":"accepted-submission",
-                            "clientUserMessageId":call["params"]["clientUserMessageId"]
-                        }})
+                        let mut item = call["params"].clone();
+                        item["id"] = json!(format!("submission-{}", total.load(Ordering::SeqCst)));
+                        item["input"][0]["text_elements"] = json!([]);
+                        queued.lock().unwrap().push(item.clone());
+                        if item["input"][0]["text"]
+                            .as_str()
+                            .unwrap()
+                            .contains("ack during add")
+                        {
+                            // The receiver reads the durable inbox before the sender has
+                            // received a native submission ID.
+                            let mail = stateroot_core::peers::Mailbox::open(&cwd).unwrap();
+                            let peer = mail
+                                .session_peer("codex", "thread-receiver")
+                                .unwrap()
+                                .unwrap();
+                            let thread = item["input"][0]["text"]
+                                .as_str()
+                                .unwrap()
+                                .split_whitespace()
+                                .nth(3)
+                                .unwrap();
+                            mail.acknowledge(&peer, thread).unwrap();
+                        }
+                        json!({"queuedSubmission":item})
+                    }
+                    Some("thread/queue/list") => {
+                        assert_eq!(call["params"]["threadId"], "thread-receiver");
+                        if call["params"]["cursor"].is_null() {
+                            json!({"data":[{"id":"human","clientUserMessageId":"other"}],"nextCursor":"next"})
+                        } else {
+                            assert_eq!(call["params"]["cursor"], "next");
+                            json!({"data":*queued.lock().unwrap()})
+                        }
+                    }
+                    Some("thread/queue/delete") => {
+                        assert_eq!(call["params"]["threadId"], "thread-receiver");
+                        let mut items = queued.lock().unwrap();
+                        let key = &call["params"]["queuedSubmissionId"];
+                        let position = items.iter().position(|item| item["id"] == *key).unwrap();
+                        items.remove(position);
+                        json!({"deleted":true})
                     }
                     _ => panic!("unexpected method: {}", call["method"]),
                 };
@@ -692,6 +732,67 @@ async fn codex_wake_targets_the_bound_thread_once_and_leaves_presentation_pendin
         .assert()
         .success()
         .stdout(predicates::str::contains(r#""status":"queued""#));
+    // Reading alone is passive. Replying acknowledges the question and
+    // withdraws its queued reminder, leaving an independent notice intact.
+    let notify = |text: &str| {
+        let out = command()
+            .args(["peer", "notify", &receiver, text, "--as", &sender, "--json"])
+            .assert()
+            .success();
+        serde_json::from_slice::<Value>(&out.get_output().stdout).unwrap()
+    };
+    let notice = notify("Continue");
+    assert_eq!(queue.lock().unwrap().len(), 2);
+    command()
+        .args(["peer", "reply", thread, "Done", "--as", &receiver])
+        .assert()
+        .success();
+    {
+        let items = queue.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], notice["native"]["native_id"]);
+    }
+    let ack = |thread: &str| {
+        command()
+            .args(["peer", "ack", thread, "--as", &receiver])
+            .assert()
+            .success();
+    };
+    ack(notice["thread"].as_str().unwrap());
+    ack(notice["thread"].as_str().unwrap());
+    assert!(queue.lock().unwrap().is_empty());
+
+    // Incoming replies use the same thread as the outgoing question,
+    // but their native receipt belongs to the other leg.
+    let ask = command()
+        .args([
+            "peer", "ask", &sender, "Status?", "--as", &receiver, "--json",
+        ])
+        .assert()
+        .success();
+    let question: Value = serde_json::from_slice(&ask.get_output().stdout).unwrap();
+    let outgoing = question["thread"].as_str().unwrap();
+    command()
+        .args(["peer", "reply", outgoing, "Done", "--as", &sender])
+        .assert()
+        .success();
+    assert_eq!(queue.lock().unwrap().len(), 1);
+    ack(outgoing);
+    assert!(queue.lock().unwrap().is_empty());
+
+    notify("ack during add");
+    assert!(queue.lock().unwrap().is_empty());
+    let edited = notify("original");
+    queue.lock().unwrap()[0]["input"][0]["text"] = json!("user revision");
+    ack(edited["thread"].as_str().unwrap());
+    assert_eq!(
+        queue.lock().unwrap()[0]["input"][0]["text"],
+        "user revision"
+    );
+    let foreign = notify("unrelated");
+    queue.lock().unwrap()[1]["clientUserMessageId"] = json!("user-message");
+    ack(foreign["thread"].as_str().unwrap());
+    assert_eq!(queue.lock().unwrap().len(), 2);
     server.abort();
 }
 
