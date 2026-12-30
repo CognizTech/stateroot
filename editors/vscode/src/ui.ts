@@ -35,7 +35,11 @@ export function renderIntegrationCompat(stale: boolean): string {
  * command is handed to the coordinating agent, never run from a button.
  * Injected into the workbench script (see workbenchHtml), so it must stay
  * self-contained: only esc is in scope. */
-export function renderAttemptBlock(attempt?: MergeAttempt, statusUnavailable = false): string {
+export function renderAttemptBlock(
+  attempt?: MergeAttempt,
+  statusUnavailable = false,
+  verificationSupport?: boolean
+): string {
   if (!attempt) {
     return "";
   }
@@ -82,14 +86,29 @@ export function renderAttemptBlock(attempt?: MergeAttempt, statusUnavailable = f
       commandRow(`stateroot merge --stage ${attempt.id}`) +
       (publicationBlockers.length ? "" : commandRow(`stateroot merge --continue ${attempt.id} --evidence "<tests run>"`)) +
       commandRow(`stateroot merge --abort ${attempt.id}`) +
+      `<div class="muted">Use --evidence for authored review. Stage the candidate to see the verification options supported by your CLI.</div>` +
       `<div class="muted">Hand these to the coordinating agent — this panel never runs them and never chooses resolutions.</div>`;
   } else if (state === "staged") {
-    handoff =
+    const staged =
       `<div class="kicker">Final checks</div><div class="muted">The candidate is staged; this is not evidence that source checks passed. Check the candidate workspace, then restage any new verification records before continuing.</div>` +
       (attempt.worktree ? commandRow(attempt.worktree) : "") +
       (attempt.staged_tree ? `<details><summary>Saved candidate details</summary><code>${esc(attempt.staged_tree)}</code></details>` : "") +
-      commandRow(`stateroot merge --stage ${attempt.id}`) +
-      commandRow(`stateroot merge --continue ${attempt.id} --evidence "<checks and review>"`);
+      commandRow(`stateroot merge --stage ${attempt.id}`);
+    if (verificationSupport === true) {
+      handoff =
+        staged +
+        `<div class="kicker">Optional machine verification</div>` +
+        `<div class="muted">In the candidate, run <code>stateroot plan verify &lt;plan-id&gt; -- &lt;check command&gt;</code>. Keep the <code>v_…</code> ID. Stage again to seal the verification metadata from the owning project. Run checks again if source changes. <code>--evidence</code> records your review separately.</div>` +
+        commandRow(`stateroot merge --continue ${attempt.id} --verification <ID> --evidence "<checks and review>"`) +
+        `<div class="muted">To publish with your review alone, use this command.</div>` +
+        commandRow(`stateroot merge --continue ${attempt.id} --evidence "<checks and review>"`);
+    } else {
+      handoff =
+        staged +
+        `<div class="kicker">Authored review</div>` +
+        `<div class="muted">${verificationSupport === false ? "This installed CLI does not support attaching a machine-observed command receipt to a merge." : "Machine merge verification could not be confirmed for the installed CLI."} Keep the existing authored workflow or update the CLI. <code>--evidence</code> records your review. It does not attach a command receipt.</div>` +
+        commandRow(`stateroot merge --continue ${attempt.id} --evidence "<checks and review>"`);
+    }
   } else {
     handoff =
       `<div class="kicker">Review the prepared work</div>` +
@@ -1319,7 +1338,7 @@ function work() {
     : '<div class="muted">No parallel lineages yet.</div>';
   const merge = ready.length ? '<div class="row"><button data-act="prepareMerge"' + (selected.length ? '' : ' disabled') + '>Prepare integration (' + selected.length + ')</button></div><div class="muted">A coordinating agent reviews conflicts and continues a prepared merge; this panel never chooses source resolutions.</div>' : '';
   const compat = renderIntegrationCompat(!!state.integrationStale);
-  const attemptBlock = renderAttemptBlock(state.attempt, state.attemptStatusUnavailable);
+  const attemptBlock = renderAttemptBlock(state.attempt, state.attemptStatusUnavailable, state.mergeVerificationSupported);
   return '<div class="row"><button data-act="broadcast">Broadcast</button><button class="secondary" data-act="broadcastHistory">Recent broadcasts</button><button class="secondary" data-act="inspectPeers">Inspect peer messaging</button></div>' + compat + tree + degraded + malformed + sessionBlock + readiness + branches + attemptBlock + merge;
 }
 function learningsPanel() {

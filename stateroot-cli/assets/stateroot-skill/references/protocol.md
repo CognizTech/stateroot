@@ -40,6 +40,8 @@ Handoff carries **session continuity**. **Root lineage** records verified projec
 4. Run `stateroot fork <root>` when work should diverge from an earlier root.
 5. Use `stateroot log`, `stateroot show`, `stateroot diff`, and `stateroot compare` to inspect lineage — do not invent history the CLI has not verified.
 
+Guard exact source selection with `stateroot snap --expected-tip <full-root-id>` before capturing edits; it refuses if another root moved the lineage tip. A guarded `stateroot revert <target> --expected-tip <full-root-id> --yes` requires both the exact tip and eligible product files (a clean project tree) to match. If a checkpoint reports **snapshot pending**, its note exists but the last root may omit newer files; check `status`/`doctor`, run `stateroot snap` when an immediate root is needed, and never present the pending snapshot as complete. When either guard refuses, inspect the work and capture a fresh checkpoint before retrying.
+
 For isolated agent work, use `stateroot fork <root> --plan <id> --worktree`.
 Bare `--worktree` and `delegate --plan` use the same managed location,
 `.stateroot/local/worktrees/<fork-id>/`, excluded from roots and federation.
@@ -409,9 +411,11 @@ harness when the retained source establishes the emitter.
 
 ## Verification and publication
 
-Run `stateroot plan verify <id> -- <project-check-command> [args...]` on the actual source to retain command evidence. The observation binds eligible source bytes and the plan body; its source-root pointer may predate unsnapped edits, so compare the observed product tree, not just the root pointer. Exit zero is command evidence, not semantic acceptance.
+Run `stateroot plan verify <id> -- <project-check-command> [args...]` on the actual source to retain command evidence. The observation binds eligible source bytes and the plan body; its source-root pointer may predate unsnapped edits, so compare the observed product tree, not just the root pointer. Exit zero is command evidence, not semantic acceptance. `--evidence` is authored review text, not a command receipt.
 
-For a reconciliation candidate, verify there using its owning repository, then restage the observation metadata and publish from the owner. Do not snapshot the candidate or create a private repository. Unchanged source may reuse evidence across metadata-only restaging; changed source needs new checks. Raw stdout/stderr stay in the owner's local verification lane after publication and candidate cleanup.
+For a reconciliation candidate, verify there using its owning repository, then restage the observation metadata and publish from the owner. Do not snapshot the candidate or create a private repository. A staged candidate prints an exact `verification v_…` ID from `plan verify`; run `stateroot merge --stage <attempt>` again to seal that metadata into the candidate, then publish with `stateroot merge --continue <attempt> --verification <observation-id> --evidence "<authored review>"`. `--verification` validates the exact successful observation against this attempt, its frozen trunk checkpoint, plan body and eligible product source; changed candidate bytes reject stale verification and require restaging and fresh checks. Metadata-only restaging preserves unchanged product evidence across `staged_tree` changes. Unchanged source may reuse evidence; changed source needs new checks. No verification command runs automatically. Raw stdout/stderr stay in the owner's local verification lane after publication and candidate cleanup.
+
+Check `stateroot merge --help` for `--verification`: when the flag is absent, the installed CLI is older; keep the authored `--evidence` workflow and do not pass the unsupported flag. The editor Workbench shows machine-verification commands only when help confirms support and otherwise keeps authored guidance, including when a probe is inconclusive.
 
 When automating installation, parse the complete stdout of `stateroot install --json` as one document and inspect its `install` outcome. Human scheduling and editor-reconciliation messages belong to stderr. Malformed output is not success and must not be repaired by stripping arbitrary text or recording a Ready receipt.
 
@@ -447,11 +451,12 @@ omissions prevent full shared-evidence claims. Import never executes scripts.
 Review offered B independently of a contributor's later D: from the coordinator
 create `fork <B> --name submission-b --worktree`, inspect the exact offer packet
 with `--project <contributor> handoff show --id <packet>`, prepare/stage the offer,
-verify the candidate and publish only that checked attempt. A moved target
-requires a new attempt; changed candidate bytes require restaging and applicable
-verification. Confirm the merge parents identify the target and B, not D.
-Link the exact offer, roots, attempt, verification and result in the return handoff.
-The full staged tree includes shared metadata; verification's product tree
+verify the candidate and publish only that checked attempt with
+`merge --continue <attempt> --verification <observation-id> --evidence "<authored review>"`.
+A moved target requires a new attempt; changed candidate bytes require restaging
+and applicable verification. Confirm the merge parents identify the target and B,
+not D. Link the exact offer, roots, attempt, verification and result in the return
+handoff. The full staged tree includes shared metadata; verification's product tree
 identifies product bytes. Metadata-only restaging does not invalidate unchanged
 product evidence. Local attribution and command exit zero are not semantic approval.
 

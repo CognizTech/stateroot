@@ -594,16 +594,9 @@ fn rebuild_with_conn(
         scopes.push(format!("domain:{slug}"));
     }
     for scope in scopes {
-        for learning in crate::learnings::read_scope(project_dir, home, &scope) {
-            if learning.status == "active" && learning.superseded_by.is_empty() {
-                insert_doc(
-                    conn,
-                    "learning",
-                    &format!("{scope}:{}", learning.id),
-                    &learning.render_bullet(),
-                    false,
-                )?;
-            }
+        let all = crate::learnings::read_scope(project_dir, home, &scope);
+        for (id, text) in recalled_learnings(&all) {
+            insert_doc(conn, "learning", &format!("{scope}:{id}"), &text, false)?;
         }
     }
 
@@ -973,6 +966,54 @@ pub fn source_fallback(
     source_fallback_visible(project_dir, home, query, limit, true)
 }
 
+/// Searchable text for a current learning plus deterministic, explicit
+/// supersession links. The link comes from authored `superseded_by` metadata
+/// only — no semantic inference. A query for the superseded instruction can
+/// therefore surface the current choice with its provenance.
+fn recalled_learnings(all: &[crate::learnings::Learning]) -> Vec<(&str, String)> {
+    use std::collections::BTreeMap;
+    let active: BTreeMap<_, _> = all
+        .iter()
+        .filter(|l| l.status == "active")
+        .map(|l| (l.id.as_str(), l))
+        .collect();
+    let mut previous = BTreeMap::<&str, Vec<_>>::new();
+    let mut result = Vec::new();
+    for learning in active.values() {
+        let mut current = *learning;
+        let mut seen = std::collections::BTreeSet::new();
+        while !current.superseded_by.is_empty() && seen.insert(current.id.as_str()) {
+            let Some(next) = active.get(current.superseded_by.as_str()) else {
+                break;
+            };
+            current = next;
+        }
+        if !current.superseded_by.is_empty() {
+            result.push((
+                learning.id.as_str(),
+                format!(
+                    "{}\nsupersession successor {} unavailable in this scope or cyclic",
+                    learning.render_bullet(),
+                    current.superseded_by
+                ),
+            ));
+        } else if learning.id != current.id {
+            previous
+                .entry(current.id.as_str())
+                .or_default()
+                .push(*learning);
+        }
+    }
+    for current in active.values().filter(|l| l.superseded_by.is_empty()) {
+        let mut text = current.render_bullet();
+        for old in previous.get(current.id.as_str()).into_iter().flatten() {
+            text.push_str(&format!("\nsupersedes {}: {}", old.id, old.statement));
+        }
+        result.push((current.id.as_str(), text));
+    }
+    result
+}
+
 fn source_fallback_visible(
     project_dir: &Path,
     home: &Path,
@@ -998,19 +1039,14 @@ fn source_fallback_visible(
             });
         }
     };
-    for scope in ["project", "user", "workspace"] {
-        for learning in crate::learnings::read_scope(project_dir, home, scope)
-            .into_iter()
-            .take(1000)
-        {
-            if learning.status == "active" && learning.superseded_by.is_empty() {
-                add(
-                    "learning",
-                    format!("{scope}:{}", learning.id),
-                    learning.render_bullet(),
-                    false,
-                );
-            }
+    let mut scopes = vec!["project".to_string(), "user".into(), "workspace".into()];
+    if let Some(slug) = crate::learnings::bound_domain(project_dir) {
+        scopes.push(format!("domain:{slug}"));
+    }
+    for scope in scopes {
+        let all = crate::learnings::read_scope(project_dir, home, &scope);
+        for (id, text) in recalled_learnings(&all).into_iter().take(1000) {
+            add("learning", format!("{scope}:{id}"), text, false);
         }
     }
     if let Ok(text) = hot_apex::read_text(project_dir, home, "memory") {
@@ -1021,6 +1057,49 @@ fn source_fallback_visible(
                 entry.clone(),
                 hot_apex::is_private(&entry),
             );
+        }
+    }
+    if let Ok(text) = hot_apex::read_text(project_dir, home, "global_memory") {
+        for entry in hot_apex::split_entries(&text).into_iter().take(1000) {
+            add(
+                "memory_user",
+                hot_apex::GLOBAL_MEMORY_PATH.into(),
+                entry.clone(),
+                hot_apex::is_private(&entry),
+            );
+        }
+    }
+    if let Some(user) = crate::user_profile::read(home) {
+        add("user", "user/USER.md".into(), user, false);
+    }
+    let root = local_store::root(project_dir);
+    for rel in wiki::list_pages(project_dir) {
+        if let Ok(text) = fs::read_to_string(root.join(&rel)) {
+            let private = text.contains(hot_apex::PRIVATE_MARKER);
+            add("page", rel, text, private);
+        }
+    }
+    if let Ok(text) = fs::read_to_string(root.join(local_store::EPISODIC_PATH)) {
+        for (index, line) in text.lines().enumerate() {
+            let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let note = record
+                .get("note")
+                .or_else(|| record.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if note.is_empty() {
+                continue;
+            }
+            let id = record
+                .get("source_id")
+                .or_else(|| record.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("episodic:{index}"));
+            add("episodic", id, note.to_string(), false);
         }
     }
     hits

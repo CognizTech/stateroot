@@ -609,8 +609,9 @@ pub fn record_note(
     Ok((id, new, category))
 }
 
-/// Deterministic distiller: mine episodic checkpoints + hook spool and emit
-/// unique statement strings for the wiki inbox (does **not** activate learnings).
+/// Deterministic distiller: mine episodic checkpoints and the durable hook
+/// observation store (legacy spool + v2 segments) and emit unique statement
+/// strings for the wiki inbox (does **not** activate learnings).
 /// Taste still goes through `learn_record` / `record_note`.
 /// No keyword classification into soul/skill/memory.
 pub fn distill(project_dir: &Path, home: &Path) -> Vec<Learning> {
@@ -661,6 +662,9 @@ pub fn distill_statements(project_dir: &Path, home: &Path) -> Vec<(String, Strin
                 }
             }
         }
+    }
+    for assertion in crate::observations::segment_user_assertions(project_dir) {
+        statements.push((assertion, "observation".into()));
     }
 
     let mut counts: std::collections::BTreeMap<String, (usize, String, String)> =

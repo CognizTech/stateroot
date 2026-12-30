@@ -64,6 +64,81 @@ pub struct PeerProject {
     pub sender: Peer,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Relation {
+    Followup,
+    Correction,
+    Retry,
+    Duplicate,
+    Return,
+}
+
+impl std::fmt::Display for Relation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Followup => "followup",
+            Self::Correction => "correction",
+            Self::Retry => "retry",
+            Self::Duplicate => "duplicate",
+            Self::Return => "return",
+        })
+    }
+}
+
+impl std::str::FromStr for Relation {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "followup" => Ok(Self::Followup),
+            "correction" => Ok(Self::Correction),
+            "retry" => Ok(Self::Retry),
+            "duplicate" => Ok(Self::Duplicate),
+            "return" => Ok(Self::Return),
+            _ => Err("choose followup, correction, retry, duplicate or return"),
+        }
+    }
+}
+
+/// Explicit binding from a later message to the exchange it amends. Source
+/// pointers (root, plan, fork, sender) stay on the message itself.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Links {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responds_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<Relation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_launch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_attempt: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<String>,
+}
+
+impl Links {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// Caller-supplied relationship declaration for one new send.
+#[derive(Clone, Debug, Default)]
+pub struct LinkInput {
+    pub relation: Option<Relation>,
+    pub responds_to: Option<String>,
+    pub worker_launch: Option<String>,
+    pub worker_attempt: Option<u64>,
+    pub delegation: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
     pub thread: String,
@@ -85,6 +160,10 @@ pub struct Message {
     pub reopen_on_delivery: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_project: Option<PeerProject>,
+    /// Optional explicit relation to an earlier exchange. Older mail omits it;
+    /// replies derive their return link from thread and kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<Links>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -94,6 +173,28 @@ fn is_false(value: &bool) -> bool {
 impl Message {
     pub fn is_delegation_notice(&self) -> bool {
         self.one_way && self.from.harness == "stateroot" && self.from.session == "delegation"
+    }
+
+    /// Declared relationships, or the return link inherent in a legacy reply.
+    /// Old questions are never given invented relationships.
+    pub fn effective_links(&self) -> Option<Links> {
+        if self.links.is_some() {
+            return self.links.clone();
+        }
+        if self.kind == Kind::Reply {
+            return Some(Links {
+                responds_to: Some(self.thread.clone()),
+                relation: Some(Relation::Return),
+                request: self
+                    .thread
+                    .split_once('@')
+                    .map(|(request, _)| request.to_owned()),
+                plan: self.plan.clone(),
+                fork: self.from.fork.clone(),
+                ..Links::default()
+            });
+        }
+        None
     }
 }
 
@@ -154,6 +255,43 @@ fn question_recipient(thread: &str) -> io::Result<&str> {
         .split_once('@')
         .and_then(|(id, to)| (valid_address(id) && valid_address(to)).then_some(to))
         .ok_or_else(|| io::Error::other("invalid peer question ID"))
+}
+
+fn invalid_link_id(value: &str) -> bool {
+    value.is_empty() || value.len() > 256 || value.chars().any(char::is_control)
+}
+
+fn invalid_links(links: &Links, thread: &str, kind: Kind) -> bool {
+    let bad_target = links.responds_to.as_deref().is_some_and(|target| {
+        question_recipient(target).is_err() || (kind == Kind::Question && target == thread)
+    });
+    let bad_relation = match kind {
+        Kind::Reply => {
+            links
+                .relation
+                .is_some_and(|relation| relation != Relation::Return)
+                || links
+                    .responds_to
+                    .as_deref()
+                    .is_some_and(|target| target != thread)
+        }
+        Kind::Question => links.relation == Some(Relation::Return),
+    };
+    let bad_request = links
+        .request
+        .as_deref()
+        .is_some_and(|request| !valid_address(request));
+    let bad_worker = links.worker_launch.is_some() != links.worker_attempt.is_some()
+        || links.worker_attempt == Some(0)
+        || links
+            .worker_launch
+            .as_deref()
+            .is_some_and(|launch| Uuid::parse_str(launch).is_err());
+    let bad_fields = [&links.delegation, &links.plan, &links.fork]
+        .into_iter()
+        .flatten()
+        .any(|value| invalid_link_id(value));
+    bad_target || bad_relation || bad_request || bad_worker || bad_fields
 }
 
 fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
@@ -687,6 +825,10 @@ impl Mailbox {
                         &message.from.session,
                         message.from.fork.as_deref(),
                     ) != message.from.address
+                    || message
+                        .links
+                        .as_ref()
+                        .is_some_and(|links| invalid_links(links, &message.thread, message.kind))
                     || match message.kind {
                         Kind::Question => target != recipient,
                         Kind::Reply => target != message.from.address,
@@ -747,6 +889,152 @@ impl Mailbox {
         Ok(None)
     }
 
+    /// Validate and materialize a relationship against the original exchange.
+    /// The original prompt, result and receipts are never modified.
+    fn resolve_links(
+        &self,
+        from: &Peer,
+        to: &str,
+        kind: Kind,
+        input: LinkInput,
+        own_plan: Option<&str>,
+    ) -> io::Result<Links> {
+        if input.worker_launch.is_some() != input.worker_attempt.is_some() {
+            return Err(io::Error::other(
+                "worker launch and attempt must be supplied together",
+            ));
+        }
+        if input.worker_attempt == Some(0) {
+            return Err(io::Error::other("worker attempt must be at least 1"));
+        }
+        let worker_launch = match input.worker_launch {
+            Some(launch) => Some(
+                Uuid::parse_str(&launch)
+                    .map_err(|_| io::Error::other("worker launch must be a UUID"))?
+                    .to_string(),
+            ),
+            None => None,
+        };
+        if [
+            &input.delegation,
+            &input.relation.as_ref().map(|r| r.to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| {
+            value.is_empty()
+                || value.len() > 160
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        }) {
+            return Err(io::Error::other(
+                "delegation and relation identifiers contain unsupported characters",
+            ));
+        }
+        if input.relation == Some(Relation::Return) && kind != Kind::Reply {
+            return Err(io::Error::other(
+                "use peer reply for a return; ask/notify relations are followup, correction, retry or duplicate",
+            ));
+        }
+        let Some(target) = input.responds_to else {
+            if input.relation.is_some() {
+                return Err(io::Error::other(
+                    "a relationship needs --relates-to with the original exchange ID",
+                ));
+            }
+            if worker_launch.is_none() && input.delegation.is_none() {
+                return Ok(Links::default());
+            }
+            return Ok(Links {
+                worker_launch,
+                worker_attempt: input.worker_attempt,
+                delegation: input.delegation,
+                plan: own_plan.map(str::to_owned),
+                fork: from.fork.clone(),
+                ..Links::default()
+            });
+        };
+        question_recipient(&target)?;
+        let exchange = self.thread(&target).map_err(|_| {
+            io::Error::other("the referenced exchange does not exist in this project")
+        })?;
+        let original = &exchange.question.message;
+        if !((from.address == original.from.address && to == original.to)
+            || (from.address == original.to && to == original.from.address))
+        {
+            return Err(io::Error::other(
+                "linked exchanges must have the original two participants",
+            ));
+        }
+        let relation = match kind {
+            Kind::Reply => {
+                if from.address != original.to {
+                    return Err(io::Error::other(
+                        "only the addressed peer can reply in this exchange",
+                    ));
+                }
+                if input.relation.is_some_and(|r| r != Relation::Return) {
+                    return Err(io::Error::other(
+                        "a reply always returns to its original exchange",
+                    ));
+                }
+                Relation::Return
+            }
+            Kind::Question => input.relation.unwrap_or(Relation::Followup),
+        };
+        let original_links = original.effective_links();
+        let request = target
+            .split_once('@')
+            .map(|(request, _)| request.to_owned());
+        let inherited_plan = original_links
+            .as_ref()
+            .and_then(|links| links.plan.clone())
+            .or_else(|| original.plan.clone());
+        let inherited_fork = original
+            .from
+            .fork
+            .clone()
+            .or_else(|| original_links.as_ref().and_then(|links| links.fork.clone()));
+        let inherited_worker = original_links.as_ref().and_then(|links| {
+            links
+                .worker_launch
+                .clone()
+                .zip(links.worker_attempt)
+                .map(|(launch, attempt)| (launch, attempt, links.delegation.clone()))
+        });
+        let (worker_launch, worker_attempt, delegation) =
+            match (worker_launch, input.worker_attempt) {
+                (Some(launch), Some(attempt)) => (Some(launch), Some(attempt), input.delegation),
+                _ => match inherited_worker {
+                    Some((launch, attempt, inherited_delegation)) => (
+                        Some(launch),
+                        Some(attempt),
+                        input.delegation.or(inherited_delegation),
+                    ),
+                    None => (
+                        None,
+                        None,
+                        input
+                            .delegation
+                            .or_else(|| original_links.as_ref().and_then(|l| l.delegation.clone())),
+                    ),
+                },
+            };
+        Ok(Links {
+            responds_to: Some(target),
+            relation: Some(relation),
+            request,
+            worker_launch,
+            worker_attempt,
+            delegation,
+            // A linked message keeps the original declared plan and fork;
+            // the sender's current binding remains on Message.plan.
+            plan: inherited_plan.or_else(|| own_plan.map(str::to_owned)),
+            fork: inherited_fork.or_else(|| from.fork.clone()),
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn send(
         &self,
@@ -758,6 +1046,7 @@ impl Mailbox {
         mode: DeliveryMode,
         one_way: bool,
         from_project: Option<PeerProject>,
+        link_input: Option<LinkInput>,
     ) -> io::Result<Message> {
         if text.trim().is_empty() || from.address == to {
             return Err(io::Error::other(
@@ -767,22 +1056,6 @@ impl Mailbox {
         let dir = self.directory_for(to)?;
         let _guard =
             safe_io::ResourceLock::acquire(dir.join("mail.lock")).map_err(io::Error::other)?;
-        if let Some(existing) = self.lookup(to, thread)? {
-            let message = existing.message;
-            if message.from.address == from.address
-                && (message.text == text || message.is_delegation_notice())
-                && message.kind == kind
-                && message.mode == mode
-                && message.one_way == one_way
-                && message.from_project.as_ref().map(|p| &p.id)
-                    == from_project.as_ref().map(|p| &p.id)
-            {
-                return Ok(message);
-            }
-            return Err(io::Error::other(
-                "this question ID already has a different message",
-            ));
-        }
         let (root, plan) = if from_project.is_none() {
             let hook_harness = crate::harness_install::registry::quirk_any(&from.harness)
                 .map_or(from.harness.as_str(), |q| q.id);
@@ -793,6 +1066,49 @@ impl Mailbox {
         } else {
             (None, None)
         };
+        let links = match link_input {
+            Some(_) if from_project.is_some() => {
+                return Err(io::Error::other(
+                    "cross-project notices cannot link a local exchange",
+                ));
+            }
+            Some(input) => {
+                let links = self.resolve_links(&from, to, kind, input, plan.as_deref())?;
+                if links.is_empty() {
+                    None
+                } else if invalid_links(&links, thread, kind) {
+                    return Err(io::Error::other("invalid peer relationship"));
+                } else {
+                    Some(links)
+                }
+            }
+            None => None,
+        };
+        if let Some(existing) = self.lookup(to, thread)? {
+            let message = existing.message;
+            let legacy_compatible = message.links.is_none()
+                && (kind == Kind::Reply
+                    || links.as_ref().is_none_or(|links| {
+                        links.responds_to.is_none()
+                            && links.relation.is_none()
+                            && links.worker_launch.is_none()
+                            && links.delegation.is_none()
+                    }));
+            if message.from.address == from.address
+                && (message.text == text || message.is_delegation_notice())
+                && message.kind == kind
+                && message.mode == mode
+                && message.one_way == one_way
+                && message.from_project.as_ref().map(|p| &p.id)
+                    == from_project.as_ref().map(|p| &p.id)
+                && (message.links == links || legacy_compatible)
+            {
+                return Ok(message);
+            }
+            return Err(io::Error::other(
+                "this question ID already has a different message",
+            ));
+        }
         let reopen_on_delivery =
             from.harness != "stateroot" || from.session.starts_with("schedule/");
         let message = Message {
@@ -808,6 +1124,7 @@ impl Mailbox {
             mode,
             one_way,
             from_project,
+            links,
         };
         safe_io::atomic_replace_json(
             &dir.join("pending").join(format!("{thread}.json")),
@@ -829,6 +1146,20 @@ impl Mailbox {
         mode: DeliveryMode,
         one_way: bool,
     ) -> io::Result<Message> {
+        self.start_linked(from, to, text, request_id, mode, one_way, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_linked(
+        &self,
+        from: &Peer,
+        to: &str,
+        text: &str,
+        request_id: Uuid,
+        mode: DeliveryMode,
+        one_way: bool,
+        links: Option<LinkInput>,
+    ) -> io::Result<Message> {
         let sender = self.own(&from.address, Some(&from.harness))?;
         let recipient = self
             .registration(to)?
@@ -843,6 +1174,7 @@ impl Mailbox {
             mode,
             one_way,
             None,
+            links,
         )
     }
 
@@ -907,6 +1239,7 @@ impl Mailbox {
                 name: source.project_name.clone(),
                 sender,
             }),
+            None,
         )
     }
 
@@ -940,6 +1273,7 @@ impl Mailbox {
             DeliveryMode::Followup,
             true,
             None,
+            None,
         )
     }
 
@@ -962,6 +1296,7 @@ impl Mailbox {
             text,
             DeliveryMode::Followup,
             true,
+            None,
             None,
         )
     }
@@ -997,6 +1332,11 @@ impl Mailbox {
             mode,
             false,
             None,
+            Some(LinkInput {
+                relation: Some(Relation::Return),
+                responds_to: Some(thread.to_owned()),
+                ..LinkInput::default()
+            }),
         )?;
         self.acknowledge(from, thread)?;
         Ok(reply)
@@ -1020,6 +1360,82 @@ impl Mailbox {
             .ok_or_else(|| io::Error::other("recorded peer delivery unavailable"))
     }
 
+    /// Read each participating mailbox at most once. Partial discovery must be
+    /// reported even if the caller has room for more results.
+    pub fn related_threads(
+        &self,
+        seeds: &[String],
+        limit: usize,
+    ) -> io::Result<(Vec<String>, bool)> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut participants = BTreeSet::new();
+        for seed in seeds {
+            let question = self.thread(seed)?.question.message;
+            participants.insert(question.to);
+            if valid_address(&question.from.address) {
+                participants.insert(question.from.address);
+            }
+        }
+        let mut remaining = 4096_usize;
+        let mut related = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut partial = false;
+        'scan: for recipient in participants {
+            let dir = self.directory_for(&recipient)?;
+            for folder in ["pending", "presented"] {
+                let entries = match fs::read_dir(dir.join(folder)) {
+                    Ok(entries) => entries,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                for entry in entries {
+                    if remaining == 0 {
+                        partial = true;
+                        break 'scan;
+                    }
+                    remaining -= 1;
+                    let path = entry?.path();
+                    let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if path.extension().is_none_or(|ext| ext != "json")
+                        || question_recipient(name).ok() != Some(&recipient)
+                    {
+                        continue;
+                    }
+                    let Ok(Some(msg)) = read::<Message>(&path) else {
+                        partial = true;
+                        continue;
+                    };
+                    if msg.thread != name || msg.to != recipient || msg.kind != Kind::Question {
+                        continue;
+                    }
+                    if let Some(parent) = msg.links.and_then(|links| links.responds_to) {
+                        related
+                            .entry(parent.clone())
+                            .or_default()
+                            .insert(msg.thread.clone());
+                        related.entry(msg.thread).or_default().insert(parent);
+                    }
+                }
+            }
+        }
+        let mut selected = seeds.to_vec();
+        let mut seen = seeds.iter().cloned().collect::<BTreeSet<_>>();
+        let mut cursor = 0;
+        while cursor < selected.len() {
+            for next in related.get(&selected[cursor]).into_iter().flatten() {
+                if seen.insert(next.clone()) {
+                    if selected.len() == limit {
+                        return Ok((selected, true));
+                    }
+                    selected.push(next.clone());
+                }
+            }
+            cursor += 1;
+        }
+        Ok((selected, partial))
+    }
+
     pub fn inbox(&self, peer: &Peer, limit: usize) -> io::Result<Vec<Message>> {
         let mut ids = Vec::new();
         for entry in fs::read_dir(self.pending_dir(peer)?)? {
@@ -1039,7 +1455,15 @@ impl Mailbox {
                 }
             }
         }
-        messages.sort_by_cached_key(|msg| chrono::DateTime::parse_from_rfc3339(&msg.sent_at).ok());
+        // Delivery order is oldest first, with a stable identity tie-break so
+        // restart recovery offers the same sequence every time.
+        messages.sort_by(|a, b| {
+            let at = chrono::DateTime::parse_from_rfc3339(&a.sent_at).ok();
+            let bt = chrono::DateTime::parse_from_rfc3339(&b.sent_at).ok();
+            at.cmp(&bt)
+                .then_with(|| a.sent_at.cmp(&b.sent_at))
+                .then_with(|| a.thread.cmp(&b.thread))
+        });
         messages.truncate(limit);
         Ok(messages)
     }

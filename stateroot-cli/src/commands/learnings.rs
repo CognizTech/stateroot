@@ -41,12 +41,18 @@ pub fn list(
     }
     println!("Learnings ({scope} scope):");
     for l in filtered {
+        let superseded = if l.superseded_by.is_empty() {
+            String::new()
+        } else {
+            format!("; superseded_by {}", l.superseded_by)
+        };
         println!(
-            "  {} [{}; {:.2}; {}] {} — {}",
+            "  {} [{}; {:.2}; {}{}] {} — {}",
             l.id,
             l.status,
             l.confidence,
             l.category,
+            superseded,
             truncate(&l.statement, 80),
             l.sources
         );
@@ -81,6 +87,12 @@ pub fn show(
             learning.statement,
             learning.sources
         );
+        if !learning.superseded_by.is_empty() {
+            println!(
+                "Superseded by: {} (historical; not the current choice)",
+                learning.superseded_by
+            );
+        }
     }
     Ok(())
 }

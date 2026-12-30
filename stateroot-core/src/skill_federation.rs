@@ -164,6 +164,18 @@ pub fn build_launch_argv_from_spec(
     skill_paths: &[String],
     ambient_skills: bool,
 ) -> Option<Vec<String>> {
+    build_launch_argv_from_spec_with_runtime(spec, prompt, skill_paths, ambient_skills, &[])
+}
+
+/// As [`build_launch_argv_from_spec`], inserting explicit runtime option
+/// arguments before the prompt so options cannot be consumed as prompt text.
+pub fn build_launch_argv_from_spec_with_runtime(
+    spec: &DelegationSpec,
+    prompt: Option<&str>,
+    skill_paths: &[String],
+    ambient_skills: bool,
+    runtime_args: &[String],
+) -> Option<Vec<String>> {
     let command = spec.command.clone()?;
     let mut argv = vec![command];
     let policy = &spec.skill_isolation;
@@ -182,7 +194,23 @@ pub fn build_launch_argv_from_spec(
         } else {
             spec.argv.clone()
         };
-        argv.extend(template.iter().map(|arg| arg.replace("{prompt}", prompt)));
+        // Keep any prompt-taking flag or option terminator with its operand.
+        let mut pos = template
+            .iter()
+            .position(|arg| arg.contains("{prompt}"))
+            .unwrap_or(template.len());
+        if template.get(pos).is_some_and(|arg| arg == "{prompt}")
+            && pos > 0
+            && template[pos - 1].starts_with('-')
+        {
+            pos -= 1;
+        }
+        let (before, after) = template.split_at(pos);
+        argv.extend(before.iter().cloned());
+        argv.extend(runtime_args.iter().cloned());
+        argv.extend(after.iter().map(|arg| arg.replace("{prompt}", prompt)));
+    } else if !runtime_args.is_empty() {
+        argv.extend(runtime_args.iter().cloned());
     }
     Some(argv)
 }
@@ -2752,6 +2780,130 @@ mod tests {
         assert_eq!(entry.delegation.mode, "cli");
         let argv = build_argv_from_spec(&entry.delegation, "do the thing").expect("argv");
         assert_eq!(argv, vec!["kimi", "--prompt", "do the thing"]);
+    }
+
+    #[test]
+    fn runtime_arguments_are_inserted_before_prompt_and_prompt_options() {
+        let reg = load_registry().expect("registry");
+        let row = |id: &str| {
+            reg.harnesses
+                .iter()
+                .find(|entry| entry.id == id)
+                .expect("registry row")
+        };
+        let runtime = vec!["--model".to_string(), "m".to_string()];
+        assert_eq!(
+            build_launch_argv_from_spec_with_runtime(
+                &row("claude").delegation,
+                Some("prompt"),
+                &[],
+                false,
+                &runtime,
+            ),
+            Some(
+                vec![
+                    "claude",
+                    "--print",
+                    "--permission-mode",
+                    "bypassPermissions",
+                    "--model",
+                    "m",
+                    "prompt"
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+            )
+        );
+        assert_eq!(
+            build_launch_argv_from_spec_with_runtime(
+                &row("kimi").delegation,
+                Some("prompt"),
+                &[],
+                false,
+                &runtime,
+            ),
+            Some(
+                vec!["kimi", "--model", "m", "--prompt", "prompt"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            )
+        );
+        assert_eq!(
+            build_launch_argv_from_spec_with_runtime(
+                &row("openclaw").delegation,
+                Some("prompt"),
+                &[],
+                false,
+                &runtime,
+            ),
+            Some(
+                vec!["openclaw", "agent", "--model", "m", "--message", "prompt"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            )
+        );
+        assert_eq!(
+            build_launch_argv_from_spec_with_runtime(
+                &row("github_copilot").delegation,
+                Some("prompt"),
+                &[],
+                false,
+                &runtime,
+            ),
+            Some(
+                vec![
+                    "copilot",
+                    "--allow-all-tools",
+                    "--model",
+                    "m",
+                    "--prompt=prompt"
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+            )
+        );
+        assert_eq!(
+            build_launch_argv_from_spec_with_runtime(
+                &row("pi").delegation,
+                Some("prompt"),
+                &[],
+                true,
+                &runtime,
+            ),
+            Some(
+                vec!["pi", "--approve", "--model", "m", "-p", "prompt"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            )
+        );
+        assert_eq!(
+            build_launch_argv_from_spec_with_runtime(
+                &row("codex").delegation,
+                Some("prompt"),
+                &[],
+                false,
+                &runtime,
+            ),
+            Some(
+                vec![
+                    "codex",
+                    "exec",
+                    "--skip-git-repo-check",
+                    "--model",
+                    "m",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "prompt"
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+            )
+        );
     }
 
     #[test]

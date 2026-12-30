@@ -25,6 +25,7 @@ use super::{harness, harness_cli, truncate, Ctx};
 use crate::cli::{DelegateAction, DelegateArgs};
 
 pub(super) mod notifications;
+mod runtime;
 mod tree;
 pub(super) mod worker;
 
@@ -356,7 +357,9 @@ fn spawn_plan(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
         .to
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("delegate --plan requires --to <harness>"))?;
-    resolve(to)?;
+    let (target_id, _, _) = resolve(to)?;
+    let early_request = runtime::RuntimeRequest::from_args(args)?;
+    runtime::validate_capabilities(&target_id, &early_request)?;
     let digest = Sha256::digest(plan.id.as_bytes());
     let key = format!(
         "plan-{}",
@@ -498,6 +501,7 @@ fn spawn_plan(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
 
 pub fn targets(json_out: bool) -> Result<()> {
     let registry = load_registry().map_err(anyhow::Error::msg)?;
+    let home = stateroot_core::harness_install::home_dir().ok();
     let mut rows = Vec::new();
     for entry in registry
         .harnesses
@@ -506,15 +510,24 @@ pub fn targets(json_out: bool) -> Result<()> {
     {
         let resolved =
             resolve_delegation_command(&entry.delegation, binary_probe(None), cfg!(windows));
+        let audit = runtime::audit_report(entry, home.as_deref());
         if json_out {
             rows.push(json!({
                 "id": entry.id, "display": entry.display, "available": resolved.is_ok(),
                 "reason": resolved.err().map(|error| error.to_string()),
+                "runtime": audit,
             }));
         } else {
+            let runtime_status = audit["status"].as_str().unwrap_or("unknown");
             match resolved {
-                Ok(_) => println!("{} · {} · available", entry.id, entry.display),
-                Err(error) => println!("{} · {} · {error}", entry.id, entry.display),
+                Ok(_) => println!(
+                    "{} · {} · available · runtime {}",
+                    entry.id, entry.display, runtime_status
+                ),
+                Err(error) => println!(
+                    "{} · {} · {error} · runtime {}",
+                    entry.id, entry.display, runtime_status
+                ),
             }
         }
     }
@@ -554,6 +567,23 @@ fn reassign(ctx: &Ctx, args: &DelegateArgs, id: &str, to: &str, json_out: bool) 
     let plan_binding = plan_binding_from_record(&record, &work_dir)?;
     validate_existing_plan_binding(&record, plan_binding.as_ref(), false)?;
     spawn_observed(ctx, &launch, None, Some(&record), plan_binding)
+}
+
+fn skill_prerequisites(
+    ctx: &Ctx,
+    home: &Path,
+    slugs: &[String],
+) -> Result<Vec<runtime::SkillPrerequisite>> {
+    slugs
+        .iter()
+        .map(|slug| {
+            let path = harness::canonical_skill_path(ctx, home, slug)?;
+            Ok(runtime::SkillPrerequisite {
+                slug: slug.clone(),
+                path,
+            })
+        })
+        .collect()
 }
 
 /// Resolve the named harness to (id, command, delegation spec) or a loud
@@ -769,6 +799,7 @@ fn spawn_observed(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("delegate spawn requires --task <text>"))?;
     let (id, command, _spec) = resolve(to)?;
+    let caller_request = runtime::RuntimeRequest::from_args(args)?;
 
     let caller = Depth::read(args.max_depth)?;
     let depth = caller.current;
@@ -804,14 +835,6 @@ fn spawn_observed(
     let dir = delegations_dir(&ctx.cwd);
     std::fs::create_dir_all(&dir)?;
 
-    // The request fingerprint: a same-key request that differs is a
-    // different task — rejected, never silently re-keyed.
-    let fingerprint = json!({
-        "harness": id,
-        "task": task,
-        "worktree": args.worktree,
-    });
-
     // Per-key state machine under the key lock (repair Phase 6B).
     let _guard = key_lock(&dir, &record_id)?;
 
@@ -827,6 +850,13 @@ fn spawn_observed(
     // once misread a retry as "already running" and silently no-opped it.
     // Terminal retries skip the pid check entirely.
     let existing = load_record(&ctx.cwd, &record_id);
+    let prior_request = existing
+        .as_ref()
+        .and_then(|(_, row)| runtime::recorded_request(row));
+    let request = caller_request.with_defaults_from(prior_request.as_ref());
+    // The request fingerprint: a same-key request that differs is a
+    // different task — rejected, never silently re-keyed.
+    let fingerprint = runtime::request_fingerprint(&id, task, args.worktree.as_deref(), &request);
     let reassigned_outcome = if let Some(prior) = reassignment {
         let identity = [
             "id",
@@ -945,6 +975,7 @@ fn spawn_observed(
             "plan_revision": existing.get("plan_revision"),
             "plan_digest": existing.get("plan_digest"),
             "intended_root": existing.get("intended_root"),
+            "runtime": existing.get("runtime").cloned().unwrap_or(Value::Null),
             "outcome": outcome,
             "exit_code": existing.get("exit_code").cloned().unwrap_or(Value::Null),
             "duration_ms": existing.get("duration_ms").cloned().unwrap_or(Value::Null),
@@ -1026,6 +1057,10 @@ fn spawn_observed(
     let log_path = dir.join(&log_name);
     let log_rel = format!(".stateroot/delegations/{log_name}");
 
+    let home = stateroot_core::harness_install::home_dir().map_err(|e| anyhow::anyhow!(e))?;
+    let skills = skill_prerequisites(ctx, &home, &args.skills)?;
+    let prepared = runtime::prepare(&id, &command, &request, &skills, Some(&home))?;
+
     let parent_peer = if automatic.is_none() {
         notifications::parent_peer(&ctx.cwd, args.parent.as_deref()).unwrap_or_else(|err| {
             tracing::warn!("delegation caller unavailable: {err:#}");
@@ -1053,6 +1088,7 @@ fn spawn_observed(
         "status": "starting",
         "attempt": attempt,
         "fingerprint": fingerprint,
+        "runtime": prepared.record,
         "log": log_rel,
         "process_namespace": stateroot_core::delegation_status::process_namespace(),
     });
@@ -1151,6 +1187,7 @@ fn spawn_observed(
     if args.ambient_skills {
         worker_args.push("--ambient-skills".to_string());
     }
+    request.push_cli_flags(&mut worker_args);
     let child = {
         let mut cmd = std::process::Command::new(
             std::env::current_exe().map_err(|e| anyhow::anyhow!("resolve own binary: {e}"))?,
@@ -1432,7 +1469,7 @@ fn worker_run(
     task: &str,
     attempt: u64,
 ) -> Result<(String, harness_cli::HarnessOutput)> {
-    let (id, _command, spec) = resolve(to)?;
+    let (id, command, spec) = resolve(to)?;
     // The launcher and its native harness represent the same agent.
     let level = Depth::read(None)?;
     let depth = level.current;
@@ -1452,6 +1489,11 @@ fn worker_run(
     let captured = load_record(record_root, record_id)
         .ok_or_else(|| anyhow::anyhow!("worker reservation unavailable before output admission"))?
         .1;
+    let request = runtime::RuntimeRequest::from_args(args)?;
+    anyhow::ensure!(
+        request.json() == captured["runtime"]["requested"],
+        "worker runtime request differs from launch reservation"
+    );
     if captured.get("worker_depth").is_some() {
         anyhow::ensure!(
             captured["worker_depth"] == depth && captured["max_depth"] == level.limit,
@@ -1507,13 +1549,15 @@ fn worker_run(
         level.summary()
     );
     let home = stateroot_core::harness_install::home_dir().map_err(|e| anyhow::anyhow!(e))?;
-    let skill_paths = args
-        .skills
+    let skills = skill_prerequisites(ctx, &home, &args.skills)?;
+    let prepared = runtime::prepare(&id, &command, &request, &skills, Some(&home))?;
+    anyhow::ensure!(
+        prepared.record["observed"]["applied"] == captured["runtime"]["observed"]["applied"],
+        "worker runtime observation differs from launch reservation"
+    );
+    let skill_paths = skills
         .iter()
-        .map(|slug| harness::canonical_skill_path(ctx, &home, slug))
-        .collect::<Result<Vec<_>>>()?
-        .iter()
-        .map(|path| path.display().to_string())
+        .map(|skill| skill.path.display().to_string())
         .collect::<Vec<_>>();
     let mut environment = vec![
         (DEPTH_ENV.to_string(), depth.to_string()),
@@ -1529,6 +1573,7 @@ fn worker_run(
     let policy = harness_cli::LaunchPolicy {
         skill_paths,
         ambient_skills: args.ambient_skills,
+        runtime_args: prepared.argv_args,
         env: environment,
     };
     // NO cap: the harness runs to its natural end. Its own internal limits
@@ -1572,6 +1617,7 @@ fn validate_worker_reservation(
         || current["plan_revision"] != captured["plan_revision"]
         || current["intended_root"] != captured["intended_root"]
         || current["execution_binding"] != captured["execution_binding"]
+        || current["runtime"]["requested"] != captured["runtime"]["requested"]
         || current["pid"]
             .as_u64()
             .is_some_and(|pid| pid != u64::from(std::process::id()))
@@ -1866,6 +1912,7 @@ fn status(ctx: &Ctx, id: &str, json_out: bool) -> Result<()> {
     let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
     let task = record.get("task").and_then(Value::as_str).unwrap_or("");
     let identity = worker::describe(&ctx.cwd, &record);
+    let runtime_inspection = runtime::inspect_record(&record);
     if json_out {
         println!(
             "{}",
@@ -1874,7 +1921,7 @@ fn status(ctx: &Ctx, id: &str, json_out: bool) -> Result<()> {
             "worker_launch":record["worker_launch"],"parent_launch":record["parent_launch"],
             "parent_harness":record["parent_harness"],"caller_fork":record["caller_fork"],
             "worker_depth":record["worker_depth"],"max_depth":record["max_depth"],"remaining":record["remaining"],"fork_id":record["fork_id"],
-            "worktree":record["worktree"],"worker":identity})
+            "worktree":record["worktree"],"worker":identity,"runtime":runtime_inspection})
         );
         return Ok(());
     }
@@ -1912,6 +1959,7 @@ fn status(ctx: &Ctx, id: &str, json_out: bool) -> Result<()> {
         );
     }
     println!("  task: {}", truncate(task, 200));
+    println!("  runtime: {}", runtime::summary_line(&runtime_inspection));
     if let Some(pid) = record.get("pid").and_then(Value::as_u64) {
         println!("  pid: {pid}");
     }

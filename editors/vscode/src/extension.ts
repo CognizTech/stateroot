@@ -11,6 +11,7 @@ import {
   type DelegateListReport,
   refreshCliProbe,
   readDelegationTargets,
+  readMergeVerificationSupport,
   readPeerSessions,
   isPeerCommandUnavailable,
   type DelegationTargets,
@@ -98,6 +99,7 @@ export function activate(context: vscode.ExtensionContext) {
   let lineageRequest = 0;
   let liveRoot: string | undefined;
   let integrationStale = false;
+  let mergeProbe: { root: string; executable: string; supported: boolean } | undefined;
   let intelligence: IntelligenceInventory = emptyInventory();
   let intelligenceRoot: string | undefined;
   let planGraph: PlanGraphView | undefined;
@@ -155,6 +157,7 @@ export function activate(context: vscode.ExtensionContext) {
       selectedForks: [...selectedForks],
       attempt,
       attemptStatusUnavailable: unavailableAttempt?.root === root && unavailableAttempt?.id === attempt?.id,
+      mergeVerificationSupported: mergeProbe?.root === root && mergeProbe.executable === cliPath() ? mergeProbe.supported : undefined,
       integrationStale,
       intelligence: intelligenceRoot === root ? intelligence : undefined,
       planGraph: planGraphRoot === root ? planGraph : undefined,
@@ -234,6 +237,20 @@ export function activate(context: vscode.ExtensionContext) {
       poll = undefined;
     }
   };
+
+  // Probe once when an actual staged attempt is visible. A setup change
+  // invalidates the result even when the binary path stays the same.
+  const refreshMergeVerification = singleFlight(async () => {
+    const root = projectRoot();
+    if (!root || !workbench.visible || (selectedTab !== "work" && selectedTab !== "crew")) return;
+    if (context.globalState.get<MergeAttempt>(attemptKey(root))?.state !== "staged") return;
+    const executable = cliPath();
+    if (mergeProbe?.root === root && mergeProbe.executable === executable) return;
+    const supported = await readMergeVerificationSupport(root);
+    if (supported === undefined || projectRoot() !== root || cliPath() !== executable) return;
+    mergeProbe = { root, executable, supported };
+    push();
+  });
 
   const refreshLive = singleFlight(async () => {
     const root = projectRoot();
@@ -462,6 +479,7 @@ export function activate(context: vscode.ExtensionContext) {
     } finally {
       if (projectRoot() === root) push();
     }
+    if (projectRoot() === root) void refreshMergeVerification();
   }));
 
   const onMessage = async (msg: Record<string, unknown>) => {
@@ -480,6 +498,7 @@ export function activate(context: vscode.ExtensionContext) {
       reconcile();
       push();
       if (selectedTab === "work" || selectedTab === "crew" || selectedTab === "lineage") void refreshLive();
+      if (workbench.visible && (selectedTab === "work" || selectedTab === "crew")) void refreshMergeVerification();
       return;
     }
     if (type === "inspectBoundary" && typeof msg.id === "string") {
@@ -513,7 +532,10 @@ export function activate(context: vscode.ExtensionContext) {
       push();
       if (tab === "intelligence") void refreshIntelligence();
       if (tab === "lineage" && (!lineage || lineageUnavailable)) void refreshLive();
-      if (tab === "work" || tab === "crew") void refreshLive();
+      if (tab === "work" || tab === "crew") {
+        void refreshLive();
+        void refreshMergeVerification();
+      }
       if (tab === "plans" || tab === "work" || tab === "crew") void refreshPlanGraph();
       return;
     }
@@ -531,7 +553,10 @@ export function activate(context: vscode.ExtensionContext) {
       push();
       if (selectedTab === "intelligence") void refreshIntelligence();
       if (selectedTab === "lineage" && (!lineage || lineageUnavailable)) void refreshLive();
-      if (selectedTab === "work" || selectedTab === "crew") void refreshLive();
+      if (selectedTab === "work" || selectedTab === "crew") {
+        void refreshLive();
+        void refreshMergeVerification();
+      }
       if (["plans", "work", "crew"].includes(selectedTab)) void refreshPlanGraph();
       return;
     }
@@ -975,6 +1000,7 @@ export function activate(context: vscode.ExtensionContext) {
         }
       }
       await refreshLive();
+      void refreshMergeVerification();
     });
   };
 
@@ -1218,7 +1244,10 @@ export function activate(context: vscode.ExtensionContext) {
       workbench.reveal(selectedTab);
       push();
       if (selectedTab === "lineage" && (!lineage || lineageUnavailable)) void refreshLive();
-      if (selectedTab === "work" || selectedTab === "crew") void refreshLive();
+      if (selectedTab === "work" || selectedTab === "crew") {
+        void refreshLive();
+        void refreshMergeVerification();
+      }
       if (selectedTab === "intelligence") void refreshIntelligence();
       if (["plans", "work", "crew"].includes(selectedTab)) void refreshPlanGraph();
     }),
@@ -1253,6 +1282,7 @@ export function activate(context: vscode.ExtensionContext) {
       reconcile(["*", "manual"]);
       void refreshLive();
       if (selectedTab === "intelligence") void refreshIntelligence();
+      if (workbench.visible && (selectedTab === "work" || selectedTab === "crew")) void refreshMergeVerification();
       if (["plans", "work", "crew"].includes(selectedTab)) void refreshPlanGraph();
     }),
     vscode.commands.registerCommand("stateroot.checkpoint", () =>
@@ -1541,7 +1571,12 @@ export function activate(context: vscode.ExtensionContext) {
           if (failures.length) throw new Error("Project initialization failed in " + failures.join(", "));
           if (folder) void maybeOfferCopilotHooks(context, folder.uri.fsPath, output);
         }
-        if (ready) { setup = ready; push(); }
+        if (ready) {
+          setup = ready;
+          mergeProbe = undefined;
+          push();
+          void refreshMergeVerification();
+        }
         if (recoveryStarted) {
           await enqueue(context.globalState, buildEvent(editorId, "setup_finished", extVersion, host, {
             profile_class: firstCohort,

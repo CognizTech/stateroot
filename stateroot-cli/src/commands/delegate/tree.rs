@@ -70,6 +70,7 @@ fn row(record: &Value) -> Value {
         "harness": record["harness"].as_str().unwrap_or("unknown"),
         "status": delegation_status::interpret(record).as_str(),
         "task": super::truncate(record["task"].as_str().unwrap_or(""), 512),
+        "runtime_status": super::runtime::inspect_record(record)["status"],
         "worker_launch": record["worker_launch"],
         "parent_launch": record["parent_launch"],
         "parent_harness": record["parent_harness"],

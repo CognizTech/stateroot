@@ -282,6 +282,24 @@ Use `stateroot plugin build --harness kimi-work --out <new-folder>` or `--harnes
 
 In hookless sessions the agent can use `stateroot resume --harness <client> --session <id> --prompt-stdin` to register its mailbox, retain the supplied prompt as assisted evidence and read pending mail. ChatGPT Work supplies the thread ID through its environment. Use `--force` after compaction. A queued message may need another turn in the desktop app.
 
+### Reading related updates
+
+Ask the coordinating agent to combine updates and identify decisions that
+still need attention. The agent can inspect exact exchanges together.
+
+```bash
+stateroot peer brief "$first" "$second" --as "$self" --follow --limit 20 --json
+stateroot peer notify "$recipient" 'Correction to the proposed field name' --as "$self" --relates-to "$first" --relation correction
+```
+
+Only explicit links expand the selection. Follow-up, correction, duplicate
+and retry links preserve the original exchange. Use `--worker-launch` and
+`--worker-attempt` together to identify an attempt. These are declared links.
+A reply remains attached to the precise question it answers. A briefing does
+not acknowledge messages, authorize work or trigger execution. Inspect
+individual receipt states and any partial coverage before drawing conclusions.
+Use `peer show` on older versions.
+
 ## `stateroot peer`
 
 To ask for a fresh conversation, tell your agent “Start a new Claude Code
@@ -503,6 +521,14 @@ update can be sent as a separate notice to the source project and address.
 
 ## `stateroot delegate` — cross-harness subagents, async-only
 
+Use `stateroot delegate targets --json` to inspect supported runtime
+options. Omitted settings keep the native defaults. Where supported, pass
+`--model`, `--provider` or `--reasoning` to select an explicit value.
+Check `stateroot delegate status <id> --json` for the request and the
+launcher arguments. The provider may select a different model. Its effective
+settings stay unknown until confirmed. A missing or present credential source
+does not prove whether an account is usable.
+
 `stateroot delegate --to <harness> --task "<bounded task>"` spawns another
 harness's CLI as a **detached** subagent inside the current project. It durably
 reserves a `stateroot.delegation.v2` record with `status: "starting"` before worker launch,
@@ -694,9 +720,12 @@ stateroot merge --abort <attempt>
 ```
 
 Use `snap --expected-tip <full-root-id>` to capture local edits against a
-specific checkpoint. A guarded `revert <target> --expected-tip <full-root-id> --yes`
-also requires a clean project tree. If either input moved, inspect the work
-and capture a fresh checkpoint before retrying.
+specific checkpoint; it refuses when the full lineage tip no longer matches.
+A guarded `revert <target> --expected-tip <full-root-id> --yes` also requires
+the current tip and eligible product files (a clean project tree) to match.
+If a checkpoint reported **snapshot pending**, the last root may omit newer
+files; run `stateroot snap` for an immediate root. If either guard refuses,
+inspect the work and capture a fresh checkpoint before retrying.
 
 After a conflicting `merge --prepare`, the next direct user prompt in the
 trunk can receive a short review across harnesses. It lists filenames and
@@ -705,10 +734,38 @@ Use `merge --abort` to discard a prepared candidate. Session starts, tool
 events and background deliveries leave the review pending.
 
 For checked publication, stage the reconciliation workspace, run `plan verify`
-there and stage again to seal its verification records. Attach each successful
-observation with `--verification <id>` on `merge --continue`. A change to the
+there and stage again to seal its verification records. `--evidence` remains
+free-form authored review text recorded in the transition; it is never
+validated as a command receipt. `--verification <id>` is optional and accepts
+only an exact successful `plan verify` observation bound to this merge attempt,
+its owning repository and frozen trunk checkpoint. The candidate's plan body
+and eligible `product_tree` must still match the observation. A change to the
 candidate's source, plan, or frozen inputs requires new validation.
-`--evidence` remains free-form review text.
+
+The staged verification flow is:
+
+```bash
+stateroot merge --stage <attempt>                       # owner: seal candidate
+# in the candidate worktree:
+stateroot plan verify <plan-id> -- <check-command>     # prints verification v_…
+# back in the owning project:
+stateroot merge --stage <attempt>                       # seal verification metadata
+stateroot merge --continue <attempt> --verification <id> --evidence "<authored review>"
+```
+
+Run the final `--stage` and `--continue` from the owning project. Restaging
+verification metadata changes the sealed `staged_tree` (which includes shared
+metadata) but not the eligible product source bound by `--verification`; a
+changed candidate fails the sealed-tree check and makes stale verification
+unusable, so restage and rerun the checks. No verification command runs
+automatically.
+
+The editor Workbench detects support from `stateroot merge --help` while the
+Work/Crew view is open. A current CLI lists `--verification <ID>` and shows
+both optional machine verification and authored-only commands. An older CLI
+keeps the authored `--evidence` workflow without displaying the unsupported
+flag; an inconclusive probe does not claim support. Agents can check
+`stateroot merge --help` the same way and update the CLI for machine receipts.
 
 Session-start and explicit resume render the same capped failed-approach and
 context-only sections. Digests name verified project-file changes since the
@@ -844,10 +901,11 @@ changes preserve the observed source identity; changed source requires new check
 4. If T moves, abort the stale attempt and prepare again. If candidate bytes
    change, reconcile, restage and rerun applicable verification. Restage
    verification metadata before publishing.
-5. Publish the checked attempt with `merge --continue <attempt> --evidence
-   "<offer, target, candidate and verification>"`. Confirm parents T and B,
-   with D absent, then write a result handoff linking the offer and receipt.
-   Eligible merged checkout cleanup preserves retained B/D and their evidence.
+5. Publish the checked attempt with `merge --continue <attempt> --verification
+   <observation-id> --evidence "<offer, target, candidate and review>"` after
+   restaging the verification metadata. Confirm parents T and B, with D absent,
+   then write a result handoff linking the offer and receipt. Eligible merged
+   checkout cleanup preserves retained B/D and their evidence.
 
 `staged_tree` identifies the entire staged candidate, including eligible
 StateRoot metadata; verification `product_tree` identifies product bytes and
@@ -1478,11 +1536,16 @@ Snapshots and checkpoints never run verification commands automatically.
 `stateroot plan done <id> --evidence "..." --verification <v_id>` optionally
 attaches an observed successful command. Wrong-project/plan/attempt, unsupported
 records, failed outcomes and mismatched source/body are rejected before closure.
+For `merge --continue <attempt> --verification <v_id>`, validation also requires
+the observation to belong to that staged attempt and frozen trunk checkpoint;
+an authored `--evidence` string alone records no command receipt. Metadata-only
+restaging may add verification records without changing verified product bytes.
 Exact unchanged inputs can reuse observations; source capture/root bookkeeping
 changes do not by themselves invalidate them. This is before/after observation,
 not execution isolation, credential/environment reproduction or proof that every
 acceptance criterion was satisfied. Omitting `--verification` retains explicit
 author-declared completion; old completions are never retroactively verified.
+Snapshots, checkpoints and merges never run verification automatically.
 
 `doctor` adds a bounded read-only authoritative-state summary to human output
 and `authoritative_state` in its JSON document. Base health remains separate
@@ -2063,3 +2126,19 @@ already-current scheduled CLI update check. It honors `[update] enabled`
 and `STATEROOT_NO_AUTO_UPDATE` on the automatic path; the explicit
 `editor reconcile` command still runs when background auto-update is off.
 It does not run from hooks or every ordinary CLI command.
+
+
+## Independent Git worktrees
+
+Ordinary linked Git worktrees have separate StateRoot tips, retained roots and
+fork references. A managed StateRoot fork stays attached to its registered
+owner. Use `stateroot log` inside the intended checkout. Never infer the current
+tip from the shared Git directory.
+
+After an upgrade, a linked checkout starts its own lineage on first capture.
+If an older primary history contains another project's snapshots, StateRoot
+keeps that history and starts an independent chain on the next capture.
+Earlier refs are retained. An export containing roots from a different
+project is refused. Upgrade every writer before relying on this isolation.
+Git still shares its object database, so use separate repositories for
+different security boundaries.

@@ -5,6 +5,7 @@ const test = require("node:test");
 const {
   MERGE_ATTEMPT_SCHEMA,
   UNSUPPORTED_ATTEMPT_ERROR,
+  helpSupportsMergeVerification,
   isStaleIntegrationCli,
   parseMergeAttempt,
 } = require("../out/mergeAttempt");
@@ -120,4 +121,26 @@ test("ordinary command failures are not a stale CLI", () => {
   for (const message of ordinary) {
     assert.equal(isStaleIntegrationCli(new Error(message)), false, message);
   }
+});
+
+test("merge help detects current --verification support without mistaking older CLIs", () => {
+  const currentHelp = [
+    "Usage: stateroot merge [OPTIONS] [FORKS]...",
+    "Options:",
+    "      --stage <ATTEMPT>          Fold into the local candidate without publishing",
+    "      --evidence <TEXT>          Record reconciliation evidence (tests run, review notes)",
+    "      --verification <ID>        Validate native command receipts from this staged merge candidate",
+    "      --json                     Emit the stable merge-result projection",
+  ].join("\n");
+  assert.equal(helpSupportsMergeVerification(currentHelp), true);
+  assert.equal(helpSupportsMergeVerification("      --verification=<ID>"), true);
+  const olderHelp = [
+    "Usage: stateroot merge [OPTIONS] [FORKS]...",
+    "Options:",
+    "      --stage <ATTEMPT>          Fold into the local candidate without publishing",
+    "      --evidence <TEXT>          Record reconciliation evidence (tests run, review notes)",
+  ].join("\n");
+  assert.equal(helpSupportsMergeVerification(olderHelp), false);
+  assert.equal(helpSupportsMergeVerification("native command receipts are not supported"), false);
+  assert.equal(helpSupportsMergeVerification("      --verificationish <ID>"), false);
 });

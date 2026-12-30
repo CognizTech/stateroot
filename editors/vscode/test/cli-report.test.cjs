@@ -14,7 +14,7 @@ Module._load = function(request, parent) {
   };
   return originalLoad.apply(this, arguments);
 };
-const { runCliReport, cliFailureMessage, readDelegationTargets, readPeerSessions, isPeerCommandUnavailable } = require('../out/cli');
+const { runCliReport, cliFailureMessage, readDelegationTargets, readMergeVerificationSupport, readPeerSessions, isPeerCommandUnavailable } = require('../out/cli');
 Module._load = originalLoad;
 
 test('peer lookup preserves exact session and fork identity and diagnoses older CLIs', async () => {
@@ -102,5 +102,28 @@ test('delegation targets use available CLI rows and fall back only for an older 
     assert.deepEqual(legacy.available.map(row => row.id), ['claude', 'codex', 'kimi']);
     error = 'No permissions';
     await assert.rejects(readDelegationTargets('/fixture'), /No permissions/);
+  } finally { cp.execFile = previous; }
+});
+
+test('merge verification support is detected from current help and older CLIs stay usable', async () => {
+  const previous = cp.execFile;
+  let stdout = 'Options:\n      --stage <ATTEMPT>\n      --verification <ID>          Validate native command receipts\n';
+  let stderr = '';
+  let failure = null;
+  cp.execFile = (_binary, args, options, callback) => {
+    assert.deepEqual(args, ['merge', '--help']);
+    assert.equal(options.cwd, '/fixture');
+    callback(failure, stdout, stderr);
+  };
+  try {
+    assert.equal(await readMergeVerificationSupport('/fixture'), true);
+    stdout = 'Options:\n      --stage <ATTEMPT>\n      --evidence <TEXT>            Record reconciliation evidence\n';
+    assert.equal(await readMergeVerificationSupport('/fixture'), false);
+    stdout = '';
+    stderr = "error: unrecognized subcommand 'merge'";
+    failure = Object.assign(new Error('CLI failed'), { code: 2 });
+    assert.equal(await readMergeVerificationSupport('/fixture'), false);
+    stderr = 'permission denied';
+    assert.equal(await readMergeVerificationSupport('/fixture'), undefined, 'probe failures do not claim an old CLI');
   } finally { cp.execFile = previous; }
 });

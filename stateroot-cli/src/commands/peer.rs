@@ -2,7 +2,7 @@ use super::{active_harness, Ctx};
 use crate::cli::{PeerAction, PeerArgs};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use stateroot_core::peers::{DeliveryMode, Kind, Mailbox, Message, Peer};
+use stateroot_core::peers::{DeliveryMode, Kind, LinkInput, Mailbox, Message, Peer};
 #[cfg(target_os = "linux")]
 use stateroot_core::{local_store, path_identity::same_directory};
 use std::io::{BufRead, Write};
@@ -10,6 +10,7 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
+mod brief;
 mod broadcast;
 mod codebuddy;
 pub(super) mod create;
@@ -98,6 +99,24 @@ pub(super) fn observed_session<'a>(harness: &str, payload: &'a Value) -> Option<
     };
     id.map(str::trim)
         .filter(|id| !id.is_empty() && *id != "unknown" && !id.starts_with("anon-"))
+}
+
+fn link_input(links: crate::cli::PeerLinks) -> Option<LinkInput> {
+    if links.relation.is_none()
+        && links.relates_to.is_none()
+        && links.worker_launch.is_none()
+        && links.worker_attempt.is_none()
+        && links.delegation.is_none()
+    {
+        return None;
+    }
+    Some(LinkInput {
+        relation: links.relation,
+        responds_to: links.relates_to,
+        worker_launch: links.worker_launch,
+        worker_attempt: links.worker_attempt,
+        delegation: links.delegation,
+    })
 }
 
 fn location(peer: &Peer) -> String {
@@ -807,6 +826,7 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                     question: text,
                     mode,
                     request_id,
+                    links,
                     ..
                 }
                 | PeerAction::Notify {
@@ -814,13 +834,19 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                     text,
                     mode,
                     request_id,
+                    links,
                     ..
                 } => {
                     let id = request_id.unwrap_or_else(uuid::Uuid::now_v7);
+                    let link_input = link_input(links);
                     let message = if destination.is_some() {
+                        ensure!(
+                            link_input.is_none(),
+                            "cross-project notices cannot declare local exchange links"
+                        );
                         delivery_mail.notify_from_project(&mail, &sender, &to, &text, id, mode)?
                     } else {
-                        mail.start(
+                        mail.start_linked(
                             &sender,
                             &mail.resolve_request_with(&sender, id, &to, || {
                                 recipient(ctx, &mail, &to)
@@ -829,6 +855,7 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                             id,
                             mode,
                             one_way,
+                            link_input,
                         )?
                     };
                     (message, if one_way { "notice" } else { "question" })
@@ -939,6 +966,19 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
                 items.push(item);
             }
             print(json!(items), notices.join("\n\n"))
+        }
+        PeerAction::Brief {
+            threads,
+            limit,
+            follow,
+        } => {
+            let viewer = if args.address.is_some() {
+                Some(own()?)
+            } else {
+                None
+            };
+            let (data, text) = brief::inspect(&mail, viewer.as_ref(), threads, limit, follow)?;
+            print(data, text)
         }
         PeerAction::Ack { thread } => {
             let recipient = own()?;

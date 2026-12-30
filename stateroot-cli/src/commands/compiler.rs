@@ -676,7 +676,14 @@ fn learning_identity(ctx: &Ctx, home: &Path) -> Result<String> {
         .flat_map(|scope| {
             stateroot_core::learnings::read_scope(&ctx.cwd, home, scope)
                 .into_iter()
-                .map(|learning| learning.statement)
+                .map(|learning| {
+                    (
+                        learning.id,
+                        learning.statement,
+                        learning.status,
+                        learning.superseded_by,
+                    )
+                })
         })
         .collect();
     digest(&statements)
@@ -752,8 +759,16 @@ fn resolve_dependencies(ctx: &Ctx, home: &Path, declared: &Value) -> Result<Valu
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("file dependency requires path"))?;
                 let path = relative_dependency(&ctx.cwd, raw)?;
-                let content = optional_text(&path)?;
-                resolved.push(json!({"reference": reference, "content": content}));
+                let (content, availability, detail) = match std::fs::read_to_string(&path) {
+                    Ok(text) => (Some(text), "available", None),
+                    Err(error) => (None, "unavailable", Some(format!("{raw}: {error}"))),
+                };
+                resolved.push(json!({
+                    "reference": reference,
+                    "content": content,
+                    "availability": availability,
+                    "detail": detail,
+                }));
             }
             "skill" => {
                 let selector = reference
@@ -785,6 +800,44 @@ fn resolve_dependencies(ctx: &Ctx, home: &Path, declared: &Value) -> Result<Valu
         }
     }
     Ok(Value::Array(resolved))
+}
+
+/// Human/machine-readable provenance entries for generated wiki pages.
+/// References, availability and content/metadata identity come from the exact
+/// resolved dependency bytes sent to the provider; nothing is inferred.
+fn dependency_sources(dependencies: &Value) -> Result<Vec<serde_yaml::Value>> {
+    let mut sources = Vec::new();
+    for dependency in dependencies.as_array().into_iter().flatten() {
+        let Some(reference) = dependency.get("reference") else {
+            continue;
+        };
+        let kind = reference
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("file");
+        let locator = reference
+            .get("path")
+            .and_then(Value::as_str)
+            .or_else(|| reference.get("selector").and_then(Value::as_str))
+            .unwrap_or("");
+        let availability = dependency
+            .get("availability")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let identity = if let Some(content) = dependency.get("content").and_then(Value::as_str) {
+            format!("sha256:{:x}", sha2::Sha256::digest(content.as_bytes()))
+        } else if let Some(metadata) = dependency.get("metadata_digest").and_then(Value::as_str) {
+            format!("metadata:{metadata}")
+        } else if let Some(detail) = dependency.get("detail").and_then(Value::as_str) {
+            format!("unavailable:{detail}")
+        } else {
+            "unavailable".to_string()
+        };
+        sources.push(serde_yaml::Value::String(format!(
+            "{kind}:{locator} [{availability}; {identity}]"
+        )));
+    }
+    Ok(sources)
 }
 
 fn ingest_payload(ctx: &Ctx, dependencies: Value) -> Result<Value> {
@@ -820,12 +873,29 @@ struct MaterializedIngest {
     copied_bytes: usize,
 }
 
+// Segment assertions are already bound by floor_sources. An unrelated
+// tool event appended while the model is running must not invalidate them.
+fn input_files_snapshot(ctx: &Ctx) -> Result<BTreeMap<String, String>> {
+    let root = local_store::root(&ctx.cwd);
+    let mut files = BTreeMap::new();
+    for rel in [
+        local_store::EPISODIC_PATH,
+        "spool/observations.jsonl",
+        "wiki/pages/_inbox.md",
+        "wiki/index.md",
+    ] {
+        files.insert(rel.to_string(), digest(&optional_text(&root.join(rel))?)?);
+    }
+    Ok(files)
+}
+
 fn prepare_ingest(
     ctx: &Ctx,
     home: &Path,
     parsed: &Value,
     actor: &str,
     versions: &BTreeMap<String, String>,
+    dependencies: &Value,
 ) -> Result<MaterializedIngest> {
     // Materialize only the proposed pages and existing mutators' fixed
     // outputs. No unrelated page bodies or episodic history are copied.
@@ -871,7 +941,7 @@ fn prepare_ingest(
         config_dir: ctx.config_dir.clone(),
         config: ctx.config.clone(),
     };
-    let summary = apply_agentic_ingest(&staged_ctx, home, parsed, Some(actor))?;
+    let summary = apply_agentic_ingest(&staged_ctx, home, parsed, Some(actor), dependencies)?;
     let after = output_snapshot(&staged_ctx)?;
     let mut writes = BTreeMap::new();
     for (rel, _) in after {
@@ -1013,6 +1083,10 @@ fn apply_prepared(
             "ingest input changed before publication"
         );
         anyhow::ensure!(
+            floor_sources(ctx, home)? == prepared.sources_sha256,
+            "ingest sources changed before publication"
+        );
+        anyhow::ensure!(
             learning_identity(ctx, home)? == prepared.learning_sha256,
             "ingest learning inputs changed before publication"
         );
@@ -1136,9 +1210,18 @@ fn apply_agentic_ingest(
     home: &std::path::Path,
     parsed: &Value,
     actor: Option<&str>,
+    dependencies: &Value,
 ) -> Result<String> {
     let mut pages = 0usize;
     let mut facts = 0usize;
+    let mut extra = serde_yaml::Mapping::new();
+    let sources = dependency_sources(dependencies)?;
+    if !sources.is_empty() {
+        extra.insert(
+            serde_yaml::Value::String("sources".into()),
+            serde_yaml::Value::Sequence(sources),
+        );
+    }
     if let Some(arr) = parsed.get("pages").and_then(|v| v.as_array()) {
         for page in arr {
             let slug = page.get("slug").and_then(|v| v.as_str()).unwrap_or("");
@@ -1158,7 +1241,9 @@ fn apply_agentic_ingest(
             // Model output is a page slug, never an arbitrary filesystem path.
             let relative = format!("{}.md", slug.trim().trim_end_matches(".md"));
             relative_dependency(&stateroot_core::wiki::pages_dir(&ctx.cwd), &relative)?;
-            let _ = stateroot_core::wiki::write_page(&ctx.cwd, slug, body, summary, kind, actor)?;
+            let _ = stateroot_core::wiki::write_page_with_extra(
+                &ctx.cwd, slug, body, summary, kind, actor, &extra,
+            )?;
             pages += 1;
         }
     }
@@ -1322,6 +1407,7 @@ pub async fn try_ingest(ctx: &Ctx, force: bool) -> Result<String> {
             let endpoint = resolved_endpoint().expect("agentic endpoint");
             let declared = stateroot_core::wiki::compile_dependencies(&ctx.cwd)?;
             same_prepared_inputs(ctx, &pending)
+                && pending.sources_sha256 == floor_sources(ctx, &home)?
                 && pending.learning_sha256 == learning_identity(ctx, &home)?
                 && pending.config_sha256 == endpoint_identity(ctx, &endpoint, INGEST_SYSTEM)?
                 && declared == pending.dependencies
@@ -1399,20 +1485,7 @@ pub async fn try_ingest(ctx: &Ctx, force: bool) -> Result<String> {
         generated
     } else {
         let output_versions = output_snapshot(ctx)?;
-        let input_files = [
-            local_store::EPISODIC_PATH,
-            "spool/observations.jsonl",
-            "wiki/pages/_inbox.md",
-            "wiki/index.md",
-        ]
-        .into_iter()
-        .map(|rel| {
-            Ok((
-                rel.to_string(),
-                digest(&optional_text(&local_store::root(&ctx.cwd).join(rel))?)?,
-            ))
-        })
-        .collect::<Result<BTreeMap<_, _>>>()?;
+        let input_files = input_files_snapshot(ctx)?;
         gov.optional_attempts += 1;
         gov.optional_status = "generating".into();
         save_ingest_gov(ctx, &gov)?;
@@ -1455,6 +1528,7 @@ pub async fn try_ingest(ctx: &Ctx, force: bool) -> Result<String> {
         &generated.parsed,
         &endpoint.model,
         &generated.output_versions,
+        &dependencies,
     ) {
         Ok(prepared) => prepared,
         Err(err) => {

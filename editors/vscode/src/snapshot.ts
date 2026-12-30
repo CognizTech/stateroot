@@ -65,6 +65,8 @@ export interface Snapshot {
   /** Last prepared merge attempt for this project, if one was stored. */
   attempt?: MergeAttempt;
   attemptStatusUnavailable?: boolean;
+  /** True/false when the installed CLI help confirms merge --verification. */
+  mergeVerificationSupported?: boolean;
   /** True when the installed CLI predates the integration contracts. */
   integrationStale?: boolean;
   rootA?: string;
@@ -100,6 +102,7 @@ export function snapshot(opts?: {
   selectedForks?: string[];
   attempt?: MergeAttempt;
   attemptStatusUnavailable?: boolean;
+  mergeVerificationSupported?: boolean;
   integrationStale?: boolean;
   intelligence?: IntelligenceInventory;
   planGraph?: PlanGraphView;
@@ -246,6 +249,7 @@ export function snapshot(opts?: {
     selectedForks: opts?.selectedForks || [],
     attempt: opts?.attempt,
     attemptStatusUnavailable: opts?.attemptStatusUnavailable,
+    mergeVerificationSupported: opts?.mergeVerificationSupported,
     integrationStale: opts?.integrationStale,
     rootA: opts?.rootA,
     rootB: opts?.rootB,

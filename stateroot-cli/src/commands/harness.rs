@@ -33,7 +33,7 @@ pub(crate) fn canonical_skill_path(ctx: &Ctx, home: &Path, slug: &str) -> Result
         }
     }
     anyhow::bail!(
-        "StateRoot skill `{slug}` is not available in this project or user store; \
+        "StateRoot skill `{slug}` is unavailable — not found in this project or user store; \
          run `stateroot skill list` to inspect available packages"
     )
 }
@@ -75,6 +75,7 @@ pub fn run(
         objective,
         &skill_paths,
         ambient_skills,
+        &[],
     )
     .ok_or_else(|| anyhow!("harness `{id}` has no local launch command"))?;
     let (command, args) = argv

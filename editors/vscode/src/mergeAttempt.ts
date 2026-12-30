@@ -70,6 +70,12 @@ export function parseMergeAttempt(text: string, expectedId?: string): MergeAttem
   return value;
 }
 
+/** True when `stateroot merge --help` advertises the optional native command
+ * receipt flag. Older CLIs keep the authored --evidence workflow. */
+export function helpSupportsMergeVerification(help: string): boolean {
+  return /(^|\s)--verification(?=\s|<|,|=|$)/m.test(help);
+}
+
 /** True when the installed CLI predates the integration contracts: either it
  * rejects the prepare invocation or explicitly identifies a known old schema. */
 export function isStaleIntegrationCli(err: unknown): boolean {

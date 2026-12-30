@@ -164,9 +164,8 @@ fn mixed_legacy_history(repo: &Repository) -> Result<bool, RootsError> {
         return Ok(false);
     };
     let cache = repo.path().join("stateroot/lineage-check");
-    if !repo.commondir().join("worktrees").try_exists()? && !cache.try_exists()? {
-        return Ok(false);
-    }
+    // An independent linked checkout may already have been pruned. Its
+    // commits can still be parents of the old shared ref.
     let tip = match repo.refname_to_id(LATEST_REF) {
         Ok(id) => id,
         Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(false),
@@ -278,7 +277,7 @@ mod tests {
         assert_eq!(lineage_refname_checked(&wt).unwrap(), right);
         std::fs::write(wt.join("file"), "private change").unwrap();
         let worker = create_root(&wt, "cli", "worker", None).unwrap().0;
-        assert_eq!(worker.parents, [private.id.clone()]);
+        assert_eq!(worker.parents, std::slice::from_ref(&private.id));
         let prepared = prepare_merge_attempt(&b, &["worker".into()], "cli").unwrap();
         let merged = continue_merge_attempt(&b, &prepared.id, &[]).unwrap().0;
         assert_eq!(merged.parents, [private.id.clone(), worker.id]);
@@ -318,5 +317,30 @@ mod tests {
             .iter()
             .all(|root| root["id"] != private.id));
         assert_eq!(get_root(&a, &first.id).unwrap().id, first.id);
+    }
+
+    #[test]
+    fn legacy_ancestry_is_checked_even_without_a_remaining_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path();
+        let repo = Repository::init(project).unwrap();
+        let tree = |id: &str| {
+            std::fs::create_dir_all(project.join(".stateroot")).unwrap();
+            std::fs::write(
+                project.join(".stateroot/manifest.json"),
+                json!({"schema_version":local_store::SCHEMA_MANIFEST_V1,"project_id":id})
+                    .to_string(),
+            )
+            .unwrap();
+            build_tree(&repo, project).unwrap().tree
+        };
+        let foreign = commit_root(&repo, tree("foreign"), &[], "old").unwrap();
+        let legacy = commit_root(&repo, tree("local"), &[foreign], "legacy").unwrap();
+        repo.reference(LATEST_REF, legacy, false, "legacy").unwrap();
+        assert_eq!(latest_root(project).unwrap(), None);
+        let current = create_root(project, "cli", "repair", None).unwrap().0;
+        assert!(current.parents.is_empty());
+        assert_eq!(repo.refname_to_id(LATEST_REF).unwrap(), legacy);
+        assert_eq!(latest_root(project).unwrap(), Some(current.id));
     }
 }

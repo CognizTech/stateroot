@@ -184,8 +184,9 @@ pub fn recall(ctx: &Ctx, query: &str, limit: usize) -> Result<()> {
         } else {
             ""
         };
+        let stale_mark = if hit.stale { " [stale]" } else { "" };
         println!(
-            "[{} | {} | score={:.3}]{priv_mark}{raw_mark}",
+            "[{} | {} | score={:.3}]{priv_mark}{raw_mark}{stale_mark}",
             hit.kind, hit.path, hit.score
         );
         if hit.kind == "transcript" {
@@ -195,6 +196,9 @@ pub fn recall(ctx: &Ctx, query: &str, limit: usize) -> Result<()> {
                 "  source: {} · `observations show {}`",
                 hit.source, hit.path
             );
+        }
+        if hit.stale {
+            println!("  freshness: stale — committed fallback; current source not verified");
         }
         // Core already bounds around the match; another prefix cap can hide it.
         println!("  {}\n", hit.text);

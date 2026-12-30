@@ -6,6 +6,7 @@ import {
   type PlatformInfo,
   detectPlatform,
 } from "./cliInstall";
+import { helpSupportsMergeVerification, isStaleIntegrationCli } from "./mergeAttempt";
 
 const DOCS_URL = "https://stateroot.dev/docs/getting-started/installation";
 const LEGACY_DELEGATION_TARGETS = ["claude", "codex", "kimi"].map(id => ({ id, display: id }));
@@ -67,6 +68,18 @@ export async function readDelegationTargets(root: string): Promise<DelegationTar
     if (target.available) available.push({ id: target.id, display: target.display });
   }
   return { available, legacy: false };
+}
+
+/** Detect optional staged-merge verification from the installed CLI's help.
+ * false = older CLI without the flag; undefined = probe failed (do not claim
+ * either capability). The extension keeps authored --evidence usable in every case. */
+export async function readMergeVerificationSupport(root: string): Promise<boolean | undefined> {
+  try {
+    const help = await runCli(["merge", "--help"], root, 10_000, cliPath());
+    return helpSupportsMergeVerification(help);
+  } catch (error) {
+    return isStaleIntegrationCli(error) ? false : undefined;
+  }
 }
 
 /** Auto-installed path for this extension-host session (never overwrites settings). */

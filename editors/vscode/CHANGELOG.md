@@ -4,6 +4,7 @@
 
 - Follow nested delegations in Work. Expand a worker to see its children, earlier attempts, activity and saved results.
 - Inspect registered sessions separately and keep unresolved parent links visible after a restart.
+- Workbench guidance for staged merges separates authored `--evidence` review text from optional `--verification` command receipts. It explains metadata restaging and stale-candidate rejection, detects flag support from `merge --help`, and keeps the authored workflow on older or unconfirmed CLIs.
 
 ## 0.2.35
 

@@ -319,6 +319,25 @@ pub struct CreatePeer {
     pub foreground: bool,
 }
 
+#[derive(Debug, Args, Clone)]
+pub struct PeerLinks {
+    /// Relationship to an earlier exchange: followup, correction, retry or duplicate
+    #[arg(long, value_name = "RELATION", requires = "relates_to")]
+    pub relation: Option<stateroot_core::peers::Relation>,
+    /// Exact exchange ID this message relates to (the original thread)
+    #[arg(long, value_name = "THREAD")]
+    pub relates_to: Option<String>,
+    /// Worker attempt launch UUID from the referenced exchange
+    #[arg(long, value_name = "UUID", requires = "worker_attempt")]
+    pub worker_launch: Option<String>,
+    /// Delegation attempt number (supply with --worker-launch)
+    #[arg(long, value_name = "N", requires = "worker_launch")]
+    pub worker_attempt: Option<u64>,
+    /// Exact delegation ID this message belongs to
+    #[arg(long, value_name = "ID")]
+    pub delegation: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum PeerAction {
     /// Start a fresh interactive conversation and send its opening question
@@ -372,6 +391,8 @@ pub enum PeerAction {
         /// Reuse this UUID when retrying the same send to this recipient.
         #[arg(long)]
         request_id: Option<uuid::Uuid>,
+        #[command(flatten)]
+        links: PeerLinks,
     },
     /// Send one message to multiple named sessions in this project and its forks
     Broadcast {
@@ -409,6 +430,8 @@ pub enum PeerAction {
         mode: stateroot_core::peers::DeliveryMode,
         #[arg(long)]
         request_id: Option<uuid::Uuid>,
+        #[command(flatten)]
+        links: PeerLinks,
     },
     /// Read pending messages for this session
     Inbox {
@@ -436,6 +459,18 @@ pub enum PeerAction {
     Ack { thread: String },
     /// Inspect the full exchange and its delivery receipts
     Show { thread: String },
+    /// Inspect a bounded group of exchanges as one owner briefing
+    Brief {
+        /// Exact exchange IDs; every item is retained even when wording matches
+        #[arg(required = true, value_name = "THREAD")]
+        threads: Vec<String>,
+        /// Maximum exchanges inspected (1..=100); explicit seeds must fit
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Include exchanges that explicitly link to a selected exchange
+        #[arg(long)]
+        follow: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -896,6 +931,15 @@ pub struct DelegateArgs {
     /// Let the subagent harness use its own ambient skill discovery.
     #[arg(long)]
     pub ambient_skills: bool,
+    /// Explicit model for the target harness (only when current adapter support is audited).
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Explicit provider for the target harness (only when current adapter support is audited).
+    #[arg(long)]
+    pub provider: Option<String>,
+    /// Explicit reasoning/effort level for the target harness (only when audited).
+    #[arg(long)]
+    pub reasoning: Option<String>,
     /// Machine-readable spawn envelope (the running delegation record).
     #[arg(long)]
     pub json: bool,

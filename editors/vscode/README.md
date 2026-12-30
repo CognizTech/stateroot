@@ -42,7 +42,7 @@ depend on the connected agent and its installed CLI.
 - **Continue:** pick up where another agent stopped, or return later with project knowledge still available.
 - **Delegate:** give a specific task to another supported agent and bring its result back for review.
 - **Fork:** use separate project copies for independent tasks while sharing useful knowledge.
-- **Merge:** ask your coordinator to review, check and combine the accepted work while preserving its history.
+- **Merge:** ask your coordinator to review, check and combine the accepted work while preserving its history. Prepared merge attempts show staged checks without running them; current CLIs can guide an exact `--verification` observation separately from authored `--evidence` review text, while older CLIs keep the authored workflow.
 
 In **Work → Broadcast**, select at least two registered conversations across the project’s forks. Send a one-way notice, ask each agent to reply, or request steering for work already in progress. Sending may wake idle agents. **Recent broadcasts** keeps the last 20 receipt references for this editor workspace. Choose a recipient to read the exchange or refresh to check for replies. After an interrupted send, use **Retry same request** to preserve the original recipients.
 

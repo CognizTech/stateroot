@@ -13,7 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use stateroot_core::skill_federation::{build_launch_argv_from_spec, DelegationSpec};
+use stateroot_core::skill_federation::{build_launch_argv_from_spec_with_runtime, DelegationSpec};
 
 /// Node-based programs on Windows commonly ship a .cmd shim next to
 /// the extensionless Unix launcher. CreateProcess only tries .exe by default.
@@ -55,6 +55,8 @@ pub struct LaunchPolicy {
     pub skill_paths: Vec<String>,
     /// Opt into the harness's own ambient skill discovery.
     pub ambient_skills: bool,
+    /// Audited runtime option arguments inserted before the prompt.
+    pub runtime_args: Vec<String>,
     /// Extra environment for the child (e.g. the delegation depth marker).
     pub env: Vec<(String, String)>,
 }
@@ -80,8 +82,10 @@ pub(super) fn launch_argv(
     prompt: Option<&str>,
     skills: &[String],
     ambient: bool,
+    runtime_args: &[String],
 ) -> Option<Vec<String>> {
-    let mut argv = build_launch_argv_from_spec(spec, prompt, skills, ambient)?;
+    let mut argv =
+        build_launch_argv_from_spec_with_runtime(spec, prompt, skills, ambient, runtime_args)?;
     if id == "kimi" && prompt.is_some() {
         let program = program(argv[0].as_ref());
         let help = super::bounded_run(program.to_str()?, &["--help"], Duration::from_secs(4), true);
@@ -204,6 +208,7 @@ fn run_capture_inner(
         Some(prompt),
         &policy.skill_paths,
         policy.ambient_skills,
+        &policy.runtime_args,
     )
     .ok_or_else(|| anyhow::anyhow!("harness `{id}` has no launch command"))?;
     let (command, args) = argv

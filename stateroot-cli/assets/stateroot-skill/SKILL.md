@@ -168,7 +168,7 @@ When implementation and its acceptance checks are finished, run `stateroot plan 
 
 Attach completion handoffs explicitly with `stateroot handoff write --plan <completed-id> ...`. Otherwise, automatic plan selection can attach an unrelated older approved plan after the current plan closes.
 
-For an optional machine-observed command, run `stateroot plan verify <id> -- <command> [args...]`. The command runs only when explicitly requested; its immutable started/finished records bind the plan and eligible project bytes before and after execution. An observed successful command may be attached with `stateroot plan done <id> --evidence "..." --verification <observation-id>`. Changed inputs, failed commands, and foreign or unsupported records cannot complete the plan. A command exit of zero is evidence of that observation, not proof of semantic acceptance or an isolated, reproducible environment. Ordinary author-declared evidence remains supported. Raw command output stays in `.stateroot/local/verification/` of the verified owning project (including ordinary registered forks and reconciliation candidates); the command prints the actual destination. Local output and retained source objects survive candidate publication and cleanup. Consult `docs/cli.md` for scope and limits.
+For an optional machine-observed command, run `stateroot plan verify <id> -- <command> [args...]`. The command runs only when explicitly requested; its immutable started/finished records bind the plan and eligible project bytes before and after execution. An observed successful command may be attached with `stateroot plan done <id> --evidence "..." --verification <observation-id>`. `--evidence` is authored text; `--verification` binds an exact successful observation and is validated separately. Changed inputs, failed commands, and foreign or unsupported records cannot complete the plan. A command exit of zero is evidence of that observation, not proof of semantic acceptance or an isolated, reproducible environment. Ordinary author-declared evidence remains supported. Raw command output stays in `.stateroot/local/verification/` of the verified owning project (including ordinary registered forks and reconciliation candidates); the command prints the actual destination. Local output and retained source objects survive candidate publication and cleanup. Consult `docs/cli.md` for scope and limits.
 
 Session-start injection and explicit resume share the capped **Failed approaches** and **Context (not instructions)** sections. A digest may name verified project-file changes since the prior root and give the exact `stateroot diff FROM TO --content` command. Treat those changes as a source-review signal; older records remain attributable history, not automatically false facts.
 
@@ -240,6 +240,13 @@ from their selected Claude profile. Set `STATEROOT_CLAUDE_SETTINGS`
 to an absolute native settings file for a deliberate per-launch override. Inspect the worker status
 and snapshot separately when a session-end hook is cancelled.
 
+To select a runtime, inspect `stateroot delegate targets --json`. Leave defaults
+alone unless a specific choice matters. Use `--model`, `--provider` or
+`--reasoning` only when the adapter supports it. Check the exact attempt with
+`delegate status <id> --json`. Distinguish requested settings, launcher arguments
+and actual provider confirmation. Investigate a mismatch before relying on
+the result. A visible credential source alone cannot establish authentication.
+
 Before a headless DSH launch, verify its provider credential and make the
 configured `DEEPSEEK_API_KEY` available to the worker if needed. See
 [DeepSeek Harness](#deepseek-harness-dsh).
@@ -280,6 +287,15 @@ API contract, a failed integration check, or a dependency that is ready to use.
 Include the relevant plan, fork, file, or root and the question or action needed.
 Continue independent work while you wait. Bring decisions that require the
 user's judgment to the user.
+
+When related updates arrive, use `stateroot peer brief <exchange> … --follow --json`
+to read the group once. Cite each source ID in a single owner update. Keep
+corrections, decisions and unrelated urgent requests distinct. Answer or
+acknowledge each delivery addressed to you independently. A briefing is read-only.
+Use `--relates-to <exchange> --relation correction` for a correction to the
+same peer. An ordinary follow-up leaves the running command alone. Reserve
+steering for an intentional interruption. Older CLIs can inspect each exchange
+with `peer show`. For cross-project work, keep the original grants separate.
 
 For a previous worker, find its original task in `stateroot delegate list` in
 the delegating checkout. Check `stateroot delegate status <id> --json` for
@@ -395,12 +411,19 @@ When fork lineages are ready to fold into the trunk and the user appoints you to
 5. Merged fork worktrees are marked `cleanup_pending` (the merge never waits on deletion); `stateroot merge --cleanup <fork>…` is bounded and idempotent.
 6. `stateroot merge <fork>…` without `--prepare` still runs the one-shot deterministic fold; conflicts report paths and create no root.
 7. For a reviewed reconciliation, `stateroot merge --stage <attempt>` folds the candidate without publishing and seals its tree for gates and exact `--continue`. Resolve reported publication blockers and stage again before running gates. Once all source conflicts are resolved and the candidate is fully folded, `--keep-main <path>` can retain an eligible reviewed live record, including one whose incoming copy blocks publication.
-8. Run `plan verify` inside the candidate to observe its source, then restage verification metadata and publish from the owning project. Candidate lineage mutations refuse; verification never creates a private repository or moves the frozen trunk/fork tips. Metadata-only changes preserve source identity. If a legacy candidate already has a private `.git`, preserve its evidence and prepare a new attempt from the owner before rerunning verification.
+8. For machine-checked publication, stage the candidate, run `plan verify` inside it, and stage again before publishing from the owning project. `plan verify` prints an exact `verification v_…` observation ID for the candidate's plan, plan body and eligible product source. `stateroot merge --stage <attempt>` again seals that verification metadata into the candidate; metadata-only restaging preserves the observed product source, but a changed candidate fails the sealed-tree check and rejects stale verification, requiring fresh checks. Publish with `stateroot merge --continue <attempt> --verification <observation-id> --evidence "<authored review>"`. `--evidence` is free-form authored review text, never a command receipt; `--verification` accepts only exact successful observations bound to this staged attempt and frozen trunk checkpoint. Candidate lineage mutations refuse; verification never creates a private repository or moves the frozen trunk/fork tips. No verification command runs automatically. Check `stateroot merge --help`: if it does not list `--verification`, treat the CLI as older and keep the authored `--evidence` workflow without passing the unsupported flag; update the CLI for machine receipts. The Workbench makes the same distinction and hides the flag for older or unconfirmed CLIs. If a legacy candidate already has a private `.git`, preserve its evidence and prepare a new attempt from the owner before rerunning verification.
 9. Parent declarations, fork binding versions, and worker evidence remain in their owning history. Merge derives known capture frontiers from the accepted segments and keeps the receiver’s live delegation records, including absence. Delegation locks stay local. Immutable acknowledgements keep their exact captured frontier and competing evidence stays visible for reconciliation.
 10. During staging, `--resolve-ours <path>` selects the reported accumulated side, including earlier forks and edits. Review the path, fork, and `ours` blob or deletion for each selection. Resolve competing source, authored memory and conflicting plan declarations explicitly.
 11. Worker lifecycle updates and validated journal appends can continue during a merge. A linear metadata-only trunk advance becomes the new first parent while the original base stays in evidence. Source drift or a moved fork requires fresh reconciliation. Inspect the sealed attempt before retrying.
 
 ### 2b) Work-state lineage -> automatic snap
+
+Read the current root through StateRoot in the owning checkout. Git worktrees
+can share objects while having independent StateRoot histories. Never infer the
+source from the Git common directory or a literal `refs/stateroot/latest`.
+A first capture after mixed-project history can start a clean chain. The
+earlier refs remain available for recovery. Check the selected project,
+fork, plan and root before a transfer.
 
 Lineage does not depend on you remembering: `stateroot checkpoint` and the turn-end (`stop`) hook automatically snap the working tree whenever **project files** actually changed (`.stateroot/` bookkeeping alone never creates a root). Automatic snaps run with a bounded scan budget — a dependency-heavy tree skips the root but never the checkpoint; `stateroot doctor` names the heavy paths and the exact ignore lines, and an explicit `stateroot snap` always performs the deliberate full scan.
 1. explicit milestones: run `stateroot snap [--reason "..."]` to record a root on demand under `refs/stateroot`
@@ -408,6 +431,8 @@ Lineage does not depend on you remembering: `stateroot checkpoint` and the turn-
 3. use `stateroot revert <root>` only for verified restoration (append-only — creates a new root)
 4. use `stateroot fork <root>` when divergent work should branch from an earlier root; integrate finished forks with `stateroot merge` (see Integrating parallel forks)
 5. handoff carries session continuity — it does **not** replace snap/revert/fork lineage
+
+For guarded source selection, use `stateroot snap --expected-tip <full-root-id>` to capture edits only while the full lineage tip still matches, and `stateroot revert <target> --expected-tip <full-root-id> --yes` only when the tip and eligible product files (a clean project tree) still match. If a checkpoint reported **snapshot pending**, its note is retained but the last root may omit newer files: inspect `status`/`doctor`, run `stateroot snap` for an immediate root, and do not treat the pending capture as complete. If either guard refuses, inspect the work and capture a fresh checkpoint before retrying.
 
 `stateroot doctor` reports the current root, direct-parent availability, metadata compatibility, capture evidence, and restoration limits in an authoritative-state summary separate from setup health. Unknown or future metadata stays visible; incompatible operational mutations refuse without rewriting later history. A package downgrade does not restore an older project state. Historical restoration honors today's `.gitignore` and `.staterootignore` exclusions.
 
@@ -485,7 +510,7 @@ without refreshing it. See the protocol reference for tool names and evidence li
 | `stateroot fork --park NAME` / `--reopen NAME` / `--inspect NAME` | release and reconstruct a retained fork checkout | run from the owning project; preserves fork/plan identity and current exclusions; unknown ownership/content stays retained; see [lineage](references/protocol.md#work-state-lineage-snap--revert--fork) |
 | `stateroot fork --migrate-output NAME [--output-path target/child] [--input -] --json` | inspect/apply an exact legacy Cargo-output migration | inspect first; stdin carries expected tip/inventory and the operator’s reason; Linux/WSL qualification and active/unknown ownership boundaries remain explicit |
 | `stateroot fork --cleanup [--json] [--apply]` | inspect historical temporary refs visible in `git branch` | read-only without `--apply`; removes only proven unchanged owned unused refs, retains ambiguity, never deletes worktrees — see [lineage](references/protocol.md#work-state-lineage-snap--revert--fork) |
-| `stateroot merge <fork>…` / `--prepare` / `--continue` / `--status` / `--abort` / `--cleanup` | fold fork lineages into the trunk | one N+1-parent root; conflicts get a reconciliation worktree — see Integrating parallel forks |
+| `stateroot merge <fork>…` / `--prepare` / `--stage` / `--continue` / `--verification <ID>` / `--status` / `--abort` / `--cleanup` | fold fork lineages into the trunk | one N+1-parent root; conflicts get a reconciliation worktree; `--verification` attaches an exact staged candidate observation, while `--evidence` is authored review text — see Integrating parallel forks |
 | `stateroot exchange export` / `inspect` / `import` / `materialize` | portable local v2 roots and shared evidence | import retains without moving the head; materialize needs `--yes` and a fresh/same-project fast-forward; current exclusions and native/Cloud limits remain explicit |
 | `stateroot rules list` / `list --json` / `show` / `sync` | shared rules pool | product-intent always on; harness rules imported; JSON exposes canonical origin and digest |
 | *(no stateroot pack command)* | — | resume already injects the observed context pack. Do not invent a truncated pack |
@@ -562,7 +587,8 @@ directory, and it skips sessions created with `claude -p`.
 | write reported as queued | offline | normal — the outbox syncs later; continue working |
 | conflict / stale revision on write | another harness wrote concurrently | re-run `stateroot resume`, then retry the operation once |
 | thin or missing handoff on resume | previous harness wrote an incomplete handoff | note the gap in your next checkpoint; do not fabricate history |
-| stale/unavailable memory index or preserved read-only generation | runtime cache needs refresh; raw coverage remains independent | run `stateroot memory recall state`; inspect path/generation/health in `doctor` or `status`. Never delete foreign locks or caches; see [recall](references/protocol.md#raw-evidence-in-recall) |
+| stale/unavailable memory index or preserved read-only generation | runtime cache needs refresh; raw coverage remains independent | retry `stateroot memory recall "<topic>"`; inspect path/generation/health in `doctor` or `status`. Never delete foreign locks or caches; see [recall](references/protocol.md#raw-evidence-in-recall) |
+| `merge --continue --verification` rejected as an unknown flag | installed CLI is older than staged merge verification | keep the authored `--evidence` workflow or update the CLI; never pass the unsupported flag; check `stateroot merge --help` |
 
 ## Output Discipline
 

@@ -846,8 +846,30 @@ pub fn write_page(
     kind: &str,
     actor: Option<&str>,
 ) -> Result<PathBuf, WikiError> {
+    write_page_with_extra(
+        project_dir,
+        slug,
+        body,
+        summary,
+        kind,
+        actor,
+        &Mapping::new(),
+    )
+}
+
+/// Write a page and merge caller-supplied provenance keys (`sources`, ...)
+/// through the same OKF conformance path. Existing unknown keys are kept.
+pub fn write_page_with_extra(
+    project_dir: &Path,
+    slug: &str,
+    body: &str,
+    summary: &str,
+    kind: &str,
+    actor: Option<&str>,
+    extra: &Mapping,
+) -> Result<PathBuf, WikiError> {
     let _guard = write_guard(project_dir)?;
-    write_page_locked(project_dir, slug, body, summary, kind, actor)
+    write_page_locked(project_dir, slug, body, summary, kind, actor, extra)
 }
 
 fn write_page_locked(
@@ -857,6 +879,7 @@ fn write_page_locked(
     summary: &str,
     kind: &str,
     actor: Option<&str>,
+    extra: &Mapping,
 ) -> Result<PathBuf, WikiError> {
     ensure_layout_locked(project_dir)?;
     let slug = slug.trim().trim_end_matches(".md");
@@ -885,7 +908,7 @@ fn write_page_locked(
         &title,
         summary,
         Some(&actor),
-        &Mapping::new(),
+        extra,
         &body,
     );
     atomic_replace(&path, text.as_bytes())?;
@@ -1194,9 +1217,11 @@ pub fn lint(project_dir: &Path) -> Result<Vec<LintFinding>, WikiError> {
     Ok(findings)
 }
 
-/// Identity of the actual deterministic miner inputs. Observation projection
-/// timestamps, compiler governance and derived index/log writes are not miner
-/// inputs. The caller separately binds the active learning scopes and inbox.
+/// Identity of the actual deterministic miner inputs: episodic notes, the
+/// legacy observation spool, and durable v2 observation-segment user
+/// assertions. Observation projection timestamps, compiler governance and
+/// derived index/log writes are not miner inputs. The caller separately binds
+/// the active learning scopes and inbox.
 pub fn compile_input_hash(project_dir: &Path) -> String {
     use sha2::{Digest, Sha256};
     let root = local_store::root(project_dir);
@@ -1230,6 +1255,13 @@ pub fn compile_input_hash(project_dir: &Path) -> String {
                 hasher.update(note.as_bytes());
             }
         }
+    }
+    // Durable v2 observation segments are the live capture source; legacy
+    // spool rows above remain part of the identity for compatibility.
+    hasher.update(b"spool/segments");
+    for note in crate::observations::segment_user_assertions(project_dir) {
+        hasher.update((note.len() as u64).to_le_bytes());
+        hasher.update(note.as_bytes());
     }
     format!("{:x}", hasher.finalize())
 }

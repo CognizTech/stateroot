@@ -164,7 +164,45 @@ test("staged candidate offers final checks without claiming verified publication
   assert.ok(html.includes("not evidence that source checks passed"));
   assert.ok(html.includes('data-cmd="stateroot merge --stage ma-ready-1"'));
   assert.ok(html.includes("restage any new verification records"));
+  assert.ok(html.includes('data-cmd="stateroot merge --continue ma-ready-1 --evidence &quot;&lt;checks and review&gt;&quot;"'));
   assert.ok(!html.includes("No conflicts —"));
+  assert.ok(!html.includes("--verification"), "unconfirmed CLI support keeps the older workflow");
+});
+
+test("staged candidate preserves older CLI guidance without unsupported flags", () => {
+  const { push } = loadWorkbench();
+  const attempt = { ...READY_ATTEMPT, state: "staged", staged_tree: "d".repeat(40), worktree: "/tmp/candidate" };
+  for (const mergeVerificationSupported of [false, undefined]) {
+    const html = push({ ...BASE, attempt, mergeVerificationSupported });
+    assert.ok(html.includes('data-cmd="stateroot merge --stage ma-ready-1"'));
+    assert.ok(html.includes('data-cmd="stateroot merge --continue ma-ready-1 --evidence &quot;&lt;checks and review&gt;&quot;"'));
+    assert.ok(html.includes("restage any new verification records"));
+    assert.ok(html.includes("does not attach a command receipt"));
+    assert.ok(!html.includes("--verification"));
+    assert.ok(html.includes(mergeVerificationSupported === false ? "does not support" : "could not be confirmed"));
+  }
+});
+
+test("current CLI separates authored evidence from optional staged machine verification", () => {
+  const { push } = loadWorkbench();
+  const attempt = { ...READY_ATTEMPT, state: "staged", staged_tree: "d".repeat(40), worktree: "/tmp/candidate" };
+  const html = push({ ...BASE, attempt, mergeVerificationSupported: true });
+  assert.ok(html.includes("Optional machine verification"));
+  assert.ok(html.includes("stateroot plan verify"));
+  assert.ok(html.includes("Stage again to seal the verification metadata"));
+  assert.ok(html.includes("Keep the <code>v_…</code> ID"));
+  assert.ok(html.includes("Run checks again if source changes"));
+  assert.ok(html.includes("--evidence</code> records your review separately"));
+  assert.ok(
+    html.includes('data-cmd="stateroot merge --continue ma-ready-1 --verification &lt;ID&gt; --evidence &quot;&lt;checks and review&gt;&quot;"'),
+    "machine verification command keeps the exact observation placeholder"
+  );
+  assert.ok(
+    html.includes('data-cmd="stateroot merge --continue ma-ready-1 --evidence &quot;&lt;checks and review&gt;&quot;"'),
+    "authored-only merge remains available"
+  );
+  assert.equal(html.includes("merge --continue ma-ready-1 --stage"), false);
+  assert.ok(!html.includes('data-act="verify"'), "the workbench never runs verification itself");
 });
 
 test("publication blockers name the exact paths and withhold continue", () => {

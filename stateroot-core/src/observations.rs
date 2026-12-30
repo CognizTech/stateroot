@@ -424,6 +424,65 @@ pub fn segments_dir(project_dir: &Path) -> PathBuf {
     spool_dir(project_dir).join("segments")
 }
 
+/// Sorted durable `.jsonl` segment files (never projections, frontiers, or seals).
+fn segment_files(project_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(segments_dir(project_dir)) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "jsonl"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Durable user-authored assertions from v2 segments, in stable file/line
+/// order. Replays carry no body; local-excluded and injected context are not
+/// user assertions and never enter deterministic mining or compile identities.
+pub(crate) fn segment_user_assertions(project_dir: &Path) -> Vec<String> {
+    let mut notes = Vec::new();
+    for path in segment_files(project_dir) {
+        use std::io::BufRead;
+        let Ok(file) = std::fs::File::open(path) else {
+            continue;
+        };
+        let mut reader = std::io::BufReader::new(file);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if !matches!(reader.read_line(&mut line),Ok(n) if n>0) {
+                break;
+            }
+            // Segment rows use canonical event names. Parse only possible
+            // user rows, avoiding expansion of arbitrary tool payloads.
+            if !line.contains("user_prompt_submit") {
+                continue;
+            }
+            let Ok(record) = serde_json::from_str::<ObservationRecord>(&line) else {
+                continue;
+            };
+            if record.schema != OBSERVATION_SCHEMA_V2
+                || record.capture.status == "replay"
+                || record.event != "user_prompt_submit"
+                || record.capture.source_status == "local_excluded"
+                || record.text.trim().is_empty()
+                || record.text == LOCAL_EXCLUDED_TEXT
+            {
+                continue;
+            }
+            let Some(assertion) = crate::transcripts::codex::user_assertion(&record.text) else {
+                continue;
+            };
+            if !crate::transcripts::codex::is_injected(assertion) {
+                notes.push(assertion.to_string());
+            }
+        }
+    }
+    notes
+}
+
 /// The small current projection (`spool/current.json`).
 pub fn projection_path(project_dir: &Path) -> PathBuf {
     spool_dir(project_dir).join("current.json")

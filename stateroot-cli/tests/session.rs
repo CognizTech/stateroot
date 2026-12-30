@@ -2731,3 +2731,138 @@ fn broadcast_freezes_distinct_sessions_and_tracks_independent_replies() {
         .any(|r| r["address"] == ui.address && r["status"] == "queued"));
     assert_eq!(mail.inbox(&sender, 5).unwrap().len(), 1);
 }
+
+#[test]
+fn peer_brief_preserves_results_and_independent_receipts_across_restart() {
+    use serde_json::Value;
+    use stateroot_core::peers::{DeliveryMode, Mailbox};
+    let (config, user) = homes();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    init_project(config.path(), user.path(), dir);
+    let mail = Mailbox::open(dir).unwrap();
+    let lead = mail.join("codex", "lead").unwrap();
+    let worker = mail.join("cursor", "worker").unwrap();
+    let other = mail.join("codex", "parallel-chat").unwrap();
+    let run = |args: &[&str]| {
+        let out = stateroot(config.path(), user.path(), dir)
+            .arg("peer")
+            .args(args)
+            .arg("--json")
+            .assert()
+            .success();
+        serde_json::from_slice::<Value>(&out.get_output().stdout).unwrap()
+    };
+    let launch = uuid::Uuid::now_v7().to_string();
+    let request = uuid::Uuid::now_v7().to_string();
+    let send = || {
+        run(&[
+            "ask",
+            &worker.address,
+            "report the result",
+            "--as",
+            &lead.address,
+            "--request-id",
+            &request,
+            "--worker-launch",
+            &launch,
+            "--worker-attempt",
+            "2",
+            "--delegation",
+            "worker-1",
+        ])
+    };
+    let first = send();
+    let thread = first["thread"].as_str().unwrap();
+    let mut correction = None;
+    for relation in ["followup", "correction", "duplicate", "retry"] {
+        let sent = run(&[
+            "notify",
+            &worker.address,
+            "inspect the same source",
+            "--as",
+            &lead.address,
+            "--relates-to",
+            thread,
+            "--relation",
+            relation,
+        ]);
+        if relation == "correction" {
+            correction = Some(sent["thread"].as_str().unwrap().to_owned());
+        }
+    }
+    let urgent = mail
+        .start(
+            &other,
+            &worker.address,
+            "unrelated urgent request",
+            uuid::Uuid::now_v7(),
+            DeliveryMode::Steer,
+            false,
+        )
+        .unwrap();
+    let reopened = Mailbox::open(dir).unwrap();
+    reopened.reply(&worker, thread, "original result").unwrap();
+    assert_eq!(send()["thread"], thread);
+    let group = run(&["brief", thread, "--follow", "--as", &lead.address]);
+    assert_eq!(group["exchange_count"], 5);
+    assert_eq!(group["message_count"], 6);
+    assert_eq!(group["truncated"], false);
+    let items = group["items"].as_array().unwrap();
+    assert!(items
+        .iter()
+        .all(|i| i["links"]["worker_launch"] == launch && i["links"]["worker_attempt"] == 2));
+    assert!(items
+        .iter()
+        .any(|i| i["role"] == "reply" && i["delivery"]["message"]["text"] == "original result"));
+    assert!(items.iter().all(|i| i["thread"] != urgent.thread));
+    assert_eq!(
+        run(&["brief", thread, "--follow", "--limit", "2"])["truncated"],
+        true
+    );
+    assert_eq!(
+        run(&["brief", &correction.unwrap(), "--follow"])["exchange_count"],
+        5
+    );
+    assert_eq!(reopened.inbox(&worker, 10).unwrap().len(), 5);
+    assert_eq!(reopened.inbox(&lead, 10).unwrap().len(), 1);
+    assert!(reopened.reply(&other, thread, "foreign result").is_err());
+    assert!(reopened.reply(&worker, thread, "replacement").is_err());
+    stateroot(config.path(), user.path(), dir)
+        .args(["peer", "brief", thread, "--as", &other.address])
+        .assert()
+        .failure();
+    // Same text and different origins remain two independently addressable notices.
+    let mut ids = Vec::new();
+    for sender in [&worker, &other] {
+        ids.push(
+            reopened
+                .start(
+                    sender,
+                    &lead.address,
+                    "same announcement",
+                    uuid::Uuid::now_v7(),
+                    DeliveryMode::Followup,
+                    true,
+                )
+                .unwrap()
+                .thread,
+        );
+    }
+    reopened.acknowledge(&lead, &ids[0]).unwrap();
+    let briefing = run(&["brief", &ids[0], &ids[1]]);
+    assert_eq!(briefing["message_count"], 2);
+    assert_eq!(
+        briefing["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["requires_ack"] == true)
+            .count(),
+        1
+    );
+    assert!(briefing["outstanding_decisions"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}

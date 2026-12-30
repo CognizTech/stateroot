@@ -2030,3 +2030,537 @@ esac
         assert_eq!(record["max_depth"], 2);
     }
 }
+
+#[cfg(unix)]
+fn argv_logging_harness(exit: &str, conclusion: &str) -> String {
+    format!(
+        "#!/bin/sh\n{{\n  printf 'argv:'\n  for a in \"$@\"; do printf ' [%s]' \"$a\"; done\n  printf '\\n'\n}} >> .delegate-launcher\necho '{conclusion}'\n{exit}\n"
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_supported_runtime_selection_is_applied_and_inspected() {
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    std::fs::create_dir_all(project.path().join(".stateroot/skills/demo")).unwrap();
+    std::fs::write(
+        project.path().join(".stateroot/skills/demo/SKILL.md"),
+        "---\nname: demo\ndescription: demo skill\n---\n# Demo\n",
+    )
+    .unwrap();
+    let (_bin, path) = fake_isolated_bin(&[(
+        "claude",
+        &argv_logging_harness("", "conclusion: runtime applied"),
+    )]);
+    let cli = || stateroot(config.path(), user.path(), project.path());
+    let out = cli()
+        .env("PATH", &path)
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("ANTHROPIC_API_KEY")
+        .args([
+            "delegate",
+            "--to",
+            "claude",
+            "--task",
+            "runtime task",
+            "--key",
+            "runtime-supported",
+            "--model",
+            "claude-sonnet-4-5",
+            "--reasoning",
+            "high",
+            "--skill",
+            "demo",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let envelope: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    let runtime = &envelope["runtime"];
+    assert_eq!(runtime["schema_version"], "stateroot.delegation-runtime.v1");
+    assert_eq!(runtime["requested"]["model"], "claude-sonnet-4-5");
+    assert_eq!(runtime["requested"]["reasoning"], "high");
+    assert_eq!(runtime["requested"]["provider"], serde_json::Value::Null);
+    assert_eq!(runtime["observed"]["applied"][0]["option"], "model");
+    assert_eq!(
+        runtime["observed"]["applied"][0]["argv"],
+        serde_json::json!(["--model", "claude-sonnet-4-5"])
+    );
+    assert_eq!(
+        runtime["observed"]["applied"][1]["argv"],
+        serde_json::json!(["--effort", "high"])
+    );
+    assert_eq!(runtime["observed"]["effective"]["model"], "unknown");
+    assert_eq!(runtime["adapter"]["audit_status"], "verified");
+    assert_eq!(runtime["adapter"]["evidence_id"], "claude/2.1.337");
+    assert_eq!(runtime["prerequisites"]["executable"]["status"], "verified");
+    assert_eq!(runtime["prerequisites"]["skills"][0]["slug"], "demo");
+    assert_eq!(runtime["prerequisites"]["skills"][0]["status"], "verified");
+    assert_eq!(runtime["prerequisites"]["credentials"]["status"], "unknown");
+    assert_eq!(runtime["prerequisites"]["credentials"]["retained"], false);
+
+    let record = wait_for_outcome(project.path(), 40);
+    assert_eq!(record["outcome"], "completed");
+    let launcher = std::fs::read_to_string(project.path().join(".delegate-launcher")).unwrap();
+    assert!(
+        launcher.contains(
+            "[--print] [--permission-mode] [bypassPermissions] [--model] [claude-sonnet-4-5] [--effort] [high] [You are a subagent"
+        ),
+        "launcher argv: {launcher}"
+    );
+
+    let status = cli()
+        .args(["delegate", "status", "runtime-supported", "--json"])
+        .assert()
+        .success();
+    let data: serde_json::Value = serde_json::from_slice(&status.get_output().stdout).unwrap();
+    assert_eq!(data["runtime"]["status"], "matched");
+    assert_eq!(data["runtime"]["evidence_current"], true);
+    assert_eq!(data["runtime"]["requested"]["model"], "claude-sonnet-4-5");
+    assert_eq!(
+        data["runtime"]["observed"]["applied"][0]["value"],
+        "claude-sonnet-4-5"
+    );
+
+    let text = cli()
+        .args(["delegate", "status", "runtime-supported"])
+        .assert()
+        .success();
+    let text = String::from_utf8(text.get_output().stdout.clone()).unwrap();
+    assert!(text.contains("runtime: matched"), "status text: {text}");
+
+    let list = cli()
+        .args(["delegate", "list", "--json"])
+        .assert()
+        .success();
+    let list: serde_json::Value = serde_json::from_slice(&list.get_output().stdout).unwrap();
+    let row = list["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "runtime-supported")
+        .unwrap();
+    assert_eq!(row["runtime_status"], "matched");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_key_retry_preserves_opt_in_runtime_values_and_history() {
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let (_bin, path) = fake_isolated_bin(&[(
+        "claude",
+        &argv_logging_harness("exit 1", "concern: shutting down"),
+    )]);
+    let cli = || stateroot(config.path(), user.path(), project.path());
+    let launch = |model: Option<&str>, key: &str| {
+        let mut cmd = cli();
+        cmd.env("PATH", &path).args([
+            "delegate",
+            "--to",
+            "claude",
+            "--task",
+            "retry runtime",
+            "--key",
+            key,
+        ]);
+        if let Some(model) = model {
+            cmd.args(["--model", model, "--reasoning", "low"]);
+        }
+        cmd
+    };
+    launch(Some("retry-model"), "retry-runtime")
+        .assert()
+        .success();
+    let first = wait_for_outcome(project.path(), 40);
+    assert_eq!(first["outcome"], "failed");
+    assert_eq!(first["runtime"]["requested"]["model"], "retry-model");
+    assert_eq!(first["runtime"]["requested"]["reasoning"], "low");
+
+    launch(Some("different-model"), "retry-runtime")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("different request"));
+    let launcher_before =
+        std::fs::read_to_string(project.path().join(".delegate-launcher")).unwrap();
+    assert_eq!(
+        launcher_before.matches("[--model] [retry-model]").count(),
+        1,
+        "rejected request must not spawn: {launcher_before}"
+    );
+
+    launch(None, "retry-runtime").assert().success();
+    let retried = wait_for_outcome(project.path(), 40);
+    assert_eq!(retried["attempt"], 2);
+    assert_eq!(retried["outcome"], "failed");
+    assert_eq!(retried["runtime"]["requested"]["model"], "retry-model");
+    assert_eq!(retried["runtime"]["requested"]["reasoning"], "low");
+    assert_eq!(
+        retried["runtime"]["observed"]["applied"][0]["value"],
+        "retry-model"
+    );
+    assert_eq!(
+        retried["retries"][0]["runtime"]["requested"]["model"],
+        "retry-model"
+    );
+    assert_eq!(
+        retried["retries"][0]["runtime"]["requested"]["reasoning"],
+        "low"
+    );
+    let launcher = std::fs::read_to_string(project.path().join(".delegate-launcher")).unwrap();
+    assert_eq!(
+        launcher
+            .matches("[--model] [retry-model] [--effort] [low]")
+            .count(),
+        2,
+        "both attempts must preserve the opt-in runtime: {launcher}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unavailable_dependency_is_refused_before_reservation() {
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let (_bin, path) = fake_isolated_bin(&[(
+        "claude",
+        &argv_logging_harness("", "conclusion: should not run"),
+    )]);
+    stateroot(config.path(), user.path(), project.path())
+        .env("PATH", &path)
+        .args([
+            "delegate",
+            "--to",
+            "claude",
+            "--task",
+            "missing skill",
+            "--key",
+            "missing-skill",
+            "--skill",
+            "no-such-skill",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("unavailable"))
+        .stderr(predicates::str::contains("no-such-skill"));
+    assert!(
+        read_records(project.path()).is_empty(),
+        "missing prerequisite must not reserve a delegation"
+    );
+    assert!(
+        !project.path().join(".delegate-launcher").exists(),
+        "missing prerequisite must not launch the harness"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_model_names_follow_the_installed_provider_catalog() {
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let (_bin, path) = fake_isolated_bin(&[(
+        "codebuddy",
+        &argv_logging_harness("", "conclusion: codebuddy ran"),
+    )]);
+    let cli = || stateroot(config.path(), user.path(), project.path());
+    cli()
+        .env("PATH", &path)
+        .args([
+            "delegate",
+            "--to",
+            "codebuddy",
+            "--task",
+            "supported model",
+            "--key",
+            "model-supported",
+            "--model",
+            "future-model",
+            "--reasoning",
+            "high",
+        ])
+        .assert()
+        .success();
+    let record = wait_for_outcome(project.path(), 40);
+    assert_eq!(record["outcome"], "completed");
+    assert_eq!(record["runtime"]["requested"]["model"], "future-model");
+    assert_eq!(record["runtime"]["requested"]["reasoning"], "high");
+    let launcher = std::fs::read_to_string(project.path().join(".delegate-launcher")).unwrap();
+    assert!(
+        launcher.contains(
+            "[--print] [--permission-mode] [bypassPermissions] [--model] [future-model] [--effort] [high] [You are a subagent"
+        ),
+        "launcher argv: {launcher}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unknown_runtime_is_reported_and_refuses_invented_flags() {
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let (_bin, path) =
+        fake_isolated_bin(&[("devin", &argv_logging_harness("", "conclusion: devin ran"))]);
+    let cli = || stateroot(config.path(), user.path(), project.path());
+    let targets = cli()
+        .env("PATH", &path)
+        .args(["delegate", "targets", "--json"])
+        .assert()
+        .success();
+    let report: serde_json::Value = serde_json::from_slice(&targets.get_output().stdout).unwrap();
+    let devin = report["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "devin")
+        .unwrap();
+    assert_eq!(devin["available"], true);
+    assert_eq!(devin["runtime"]["status"], "unknown");
+    assert_eq!(devin["runtime"]["options"]["model"]["status"], "unknown");
+    assert_eq!(devin["runtime"]["evidence_id"], "devin/unknown");
+
+    cli()
+        .env("PATH", &path)
+        .args([
+            "delegate",
+            "--to",
+            "devin",
+            "--task",
+            "unknown option",
+            "--key",
+            "unknown-option",
+            "--model",
+            "some-model",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("unknown"))
+        .stderr(predicates::str::contains("refusing to invent a flag"));
+    assert!(read_records(project.path()).is_empty());
+    assert!(!project.path().join(".delegate-launcher").exists());
+
+    cli()
+        .env("PATH", &path)
+        .args([
+            "delegate",
+            "--to",
+            "devin",
+            "--task",
+            "default runtime",
+            "--key",
+            "default-runtime",
+        ])
+        .assert()
+        .success();
+    let record = wait_for_outcome(project.path(), 40);
+    assert_eq!(record["outcome"], "completed");
+    assert_eq!(
+        record["runtime"]["requested"]["model"],
+        serde_json::Value::Null
+    );
+    assert_eq!(record["runtime"]["adapter"]["audit_status"], "unknown");
+    assert!(record["runtime"]["unknowns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|note| note.as_str().unwrap_or("").contains("unknown")));
+    let status = cli()
+        .args(["delegate", "status", "default-runtime", "--json"])
+        .assert()
+        .success();
+    let data: serde_json::Value = serde_json::from_slice(&status.get_output().stdout).unwrap();
+    assert_eq!(data["runtime"]["status"], "default");
+}
+
+#[cfg(unix)]
+#[test]
+fn status_surfaces_recorded_model_mismatch_and_rejects_stale_runtime_evidence() {
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let dir = delegations(project.path());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("runtime-mismatch.json"),
+        serde_json::to_string(&serde_json::json!({
+            "schema_version": "stateroot.delegation.v2",
+            "id": "runtime-mismatch",
+            "harness": "claude",
+            "task": "tampered observed model",
+            "attempt": 1,
+            "status": "running",
+            "runtime": {
+                "schema_version": "stateroot.delegation-runtime.v1",
+                "requested": {"model": "requested-model", "provider": null, "reasoning": null},
+                "observed": {
+                    "applied": [{"option": "model", "value": "observed-model", "argv": [], "confirmation": "unknown"}],
+                    "effective": {"model": "unknown", "provider": "unknown", "reasoning": "unknown"}
+                },
+                "adapter": {"harness": "claude", "evidence_id": "claude/2.1.337", "audit_status": "verified"},
+                "unknowns": []
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("runtime-stale.json"),
+        serde_json::to_string(&serde_json::json!({
+            "schema_version": "stateroot.delegation.v2",
+            "id": "runtime-stale",
+            "harness": "claude",
+            "task": "prior schema",
+            "attempt": 1,
+            "status": "running",
+            "runtime": {
+                "schema_version": "stateroot.delegation-runtime.v0",
+                "requested": {"model": "old-model"}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("runtime-old.json"),
+        serde_json::to_string(&serde_json::json!({
+            "schema_version": "stateroot.delegation.v2",
+            "id": "runtime-old",
+            "harness": "claude",
+            "task": "older record without runtime",
+            "attempt": 1,
+            "status": "running"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cli = || stateroot(config.path(), user.path(), project.path());
+    let mismatch = cli()
+        .args(["delegate", "status", "runtime-mismatch", "--json"])
+        .assert()
+        .success();
+    let data: serde_json::Value = serde_json::from_slice(&mismatch.get_output().stdout).unwrap();
+    assert_eq!(data["runtime"]["status"], "mismatch");
+    assert_eq!(data["runtime"]["mismatches"][0]["option"], "model");
+    assert_eq!(
+        data["runtime"]["mismatches"][0]["requested"],
+        "requested-model"
+    );
+    assert_eq!(
+        data["runtime"]["mismatches"][0]["observed"],
+        "observed-model"
+    );
+    let text = cli()
+        .args(["delegate", "status", "runtime-mismatch"])
+        .assert()
+        .success();
+    let text = String::from_utf8(text.get_output().stdout.clone()).unwrap();
+    assert!(text.contains("runtime: mismatch"), "status text: {text}");
+    assert!(text.contains("do not rely"), "status text: {text}");
+
+    let stale = cli()
+        .args(["delegate", "status", "runtime-stale", "--json"])
+        .assert()
+        .success();
+    let data: serde_json::Value = serde_json::from_slice(&stale.get_output().stdout).unwrap();
+    assert_eq!(data["runtime"]["status"], "unknown");
+    assert_eq!(data["runtime"]["evidence_current"], false);
+    assert!(data["runtime"]["reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("not current"));
+    let old = cli()
+        .args(["delegate", "status", "runtime-old", "--json"])
+        .assert()
+        .success();
+    let data: serde_json::Value = serde_json::from_slice(&old.get_output().stdout).unwrap();
+    assert_eq!(data["runtime"]["status"], "unknown");
+    assert!(data["runtime"]["reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("older record"));
+}
+
+#[cfg(unix)]
+#[test]
+fn credential_presence_is_reported_without_retaining_secrets() {
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let (_bin, path) =
+        fake_isolated_bin(&[("codex", &argv_logging_harness("", "conclusion: codex ran"))]);
+    let secret = "sk-test-secret-do-not-retain-12345";
+    let cli = || stateroot(config.path(), user.path(), project.path());
+    let present = cli()
+        .env("PATH", &path)
+        .env("OPENAI_API_KEY", secret)
+        .env_remove("CODEX_HOME")
+        .args([
+            "delegate",
+            "--to",
+            "codex",
+            "--task",
+            "credential presence",
+            "--key",
+            "cred-present",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let envelope = String::from_utf8(present.get_output().stdout.clone()).unwrap();
+    assert!(!envelope.contains(secret), "record must not retain secret");
+    let envelope: serde_json::Value = serde_json::from_str(&envelope).unwrap();
+    assert_eq!(
+        envelope["runtime"]["prerequisites"]["credentials"]["status"],
+        "verified"
+    );
+    assert_eq!(
+        envelope["runtime"]["prerequisites"]["credentials"]["sources"][0]["name"],
+        "OPENAI_API_KEY"
+    );
+    assert_eq!(
+        envelope["runtime"]["prerequisites"]["credentials"]["sources"][0]["present"],
+        true
+    );
+    assert_eq!(
+        envelope["runtime"]["prerequisites"]["credentials"]["retained"],
+        false
+    );
+    let record = wait_for_outcome(project.path(), 40);
+    assert_eq!(record["outcome"], "completed");
+    let log =
+        std::fs::read_to_string(project.path().join(record["log"].as_str().expect("log"))).unwrap();
+    assert!(!log.contains(secret), "log must not retain secret");
+
+    let unavailable = cli()
+        .env("PATH", &path)
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("CODEX_HOME")
+        .args([
+            "delegate",
+            "--to",
+            "codex",
+            "--task",
+            "credential absence",
+            "--key",
+            "cred-unavailable",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&unavailable.get_output().stdout).unwrap();
+    assert_eq!(
+        envelope["runtime"]["prerequisites"]["credentials"]["status"],
+        "unavailable"
+    );
+    assert_eq!(
+        envelope["runtime"]["prerequisites"]["credentials"]["sources"][0]["present"],
+        false
+    );
+    assert_eq!(wait_for_outcome(project.path(), 40)["outcome"], "completed");
+}
