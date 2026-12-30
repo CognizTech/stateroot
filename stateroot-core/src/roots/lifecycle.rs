@@ -27,7 +27,7 @@ fn record(owner: &Path, name: &str) -> Result<Value, RootsError> {
         .is_some_and(|lifecycle| !lifecycle.is_null() && !lifecycle.is_object())
         || value["schema_version"] != "stateroot.fork.local.v1"
         || value["name"] != name
-        || value["ref"] != format!("{FORKS_REF_PREFIX}{name}")
+        || value["ref"] != lineage_refs(&ensure_repo(owner)?)?.fork(name)
     {
         return Err(RootsError::Merge(
             "fork identity unavailable; checkout retained".into(),
@@ -166,8 +166,9 @@ fn closure(
 
 pub fn fork_lifecycle(owner: &Path, name: &str) -> Result<Value, RootsError> {
     let value = record(owner, name)?;
-    let root = ensure_repo(owner)?
-        .refname_to_id(&format!("{FORKS_REF_PREFIX}{name}"))?
+    let repo = ensure_repo(owner)?;
+    let root = repo
+        .refname_to_id(&lineage_refs(&repo)?.fork(name))?
         .to_string();
     let retained = if value["lifecycle"]["closure"].is_string() {
         let (dir, manifest) = closure(owner, name, &value, false)?;
@@ -448,7 +449,7 @@ fn finalize_retirement(
         .as_str()
         .ok_or_else(|| RootsError::Merge("closure root unavailable".into()))?;
     if repo
-        .refname_to_id(&format!("{FORKS_REF_PREFIX}{name}"))?
+        .refname_to_id(&lineage_refs(repo)?.fork(name))?
         .to_string()
         != root
     {
@@ -550,14 +551,14 @@ fn retire_locked(
                 "Git worktree exists without a verified local locator; retained".into(),
             ));
         }
-        let tip = repo.refname_to_id(&format!("{FORKS_REF_PREFIX}{name}"))?;
+        let tip = repo.refname_to_id(&lineage_refs(&repo)?.fork(name))?;
         if !park {
             let integrated = previous["lifecycle"]["merged_tip"]
                 .as_str()
                 .filter(|_| previous["lifecycle"]["root"] == tip.to_string())
                 .and_then(|id| git2::Oid::from_str(id).ok())
                 .unwrap_or(tip);
-            let main = repo.refname_to_id(LATEST_REF)?;
+            let main = repo.refname_to_id(&lineage_refs(&repo)?.latest)?;
             if main != integrated && !repo.graph_descendant_of(main, integrated)? {
                 return Err(RootsError::Merge(
                     "retained fork is unmerged; use explicit park for unfinished work".into(),
@@ -601,8 +602,8 @@ fn retire_locked(
     }
     if !path.exists() {
         worker_idle(owner, &path, name, &path)?;
-        let tip = repo.refname_to_id(&format!("{FORKS_REF_PREFIX}{name}"))?;
-        let main = repo.refname_to_id(LATEST_REF)?;
+        let tip = repo.refname_to_id(&lineage_refs(&repo)?.fork(name))?;
+        let main = repo.refname_to_id(&lineage_refs(&repo)?.latest)?;
         if !park && main != tip && !repo.graph_descendant_of(main, tip)? {
             return Err(RootsError::Merge(
                 "missing fork is unmerged; retained source remains available".into(),
@@ -679,7 +680,7 @@ fn retire_locked(
     }
     no_unretained_project_bytes(&path, &capture_locks)?;
     idle(owner, &path, name, &path)?;
-    let tip = repo.refname_to_id(&format!("{FORKS_REF_PREFIX}{name}"))?;
+    let tip = repo.refname_to_id(&lineage_refs(&repo)?.fork(name))?;
     // Automatic terminal closure must still match its captured source after
     // all cooperating writers have released ownership. Manual parking has no
     // expected terminal tip and intentionally seals unfinished current work.
@@ -699,7 +700,7 @@ fn retire_locked(
         .and_then(|id| git2::Oid::from_str(id).ok())
         .unwrap_or(tip);
     if !park {
-        let main = repo.refname_to_id(LATEST_REF)?;
+        let main = repo.refname_to_id(&lineage_refs(&repo)?.latest)?;
         if main != integrated && !repo.graph_descendant_of(main, integrated)? {
             return Err(RootsError::Merge(
                 "fork is not merged into the current trunk; use explicit park for unfinished work"
@@ -738,11 +739,11 @@ fn retire_locked(
     }
     let _lineage = ResourceLock::acquire(crate::safe_io::ref_lock_path(
         &local_store::root(&path).join("local/locks"),
-        &format!("{FORKS_REF_PREFIX}{name}"),
+        &lineage_refs(&repo)?.fork(name),
     ))
     .map_err(crate::safe_io::RefCasError::from)?;
     if repo
-        .refname_to_id(&format!("{FORKS_REF_PREFIX}{name}"))?
+        .refname_to_id(&lineage_refs(&repo)?.fork(name))?
         .to_string()
         != sealed.id
     {
@@ -928,13 +929,11 @@ pub fn retirement_candidates(owner: &Path) -> Result<Vec<(String, bool)>, RootsE
     };
     let workers = crate::delegation_status::read_entries(owner);
     let mut candidates = Vec::new();
-    for reference in repo
-        .references_glob(&format!("{FORKS_REF_PREFIX}*"))?
-        .flatten()
-    {
+    let refs = lineage_refs(&repo)?;
+    for reference in repo.references_glob(&format!("{}*", refs.forks))?.flatten() {
         let Some(name) = reference
             .name()
-            .and_then(|name| name.strip_prefix(FORKS_REF_PREFIX))
+            .and_then(|name| name.strip_prefix(&refs.forks))
         else {
             continue;
         };
@@ -1026,7 +1025,7 @@ pub fn retire_eligible_fork(owner: &Path, name: &str) -> Result<ForkCleanup, Roo
                     }
                 }
             }
-            let tip = repo.refname_to_id(&format!("{FORKS_REF_PREFIX}{name}"))?;
+            let tip = repo.refname_to_id(&lineage_refs(&repo)?.fork(name))?;
             if park
                 && state_fingerprint(&repo, &path)?
                     != retained_fingerprint(&repo, &repo.find_commit(tip)?.tree()?)?
@@ -1075,10 +1074,8 @@ pub fn storage_lifecycle_report(project: &Path) -> Result<Value, RootsError> {
     let owner = retained_storage_owner(project)?;
     let repo = ensure_repo(&owner)?;
     let mut forks = Vec::new();
-    for reference in repo
-        .references_glob(&format!("{FORKS_REF_PREFIX}*"))?
-        .flatten()
-    {
+    let refs = lineage_refs(&repo)?;
+    for reference in repo.references_glob(&format!("{}*", refs.forks))?.flatten() {
         if forks.len() >= 4096 {
             return Err(RootsError::Merge(
                 "fork diagnostic budget exceeded; history retained".into(),
@@ -1086,7 +1083,7 @@ pub fn storage_lifecycle_report(project: &Path) -> Result<Value, RootsError> {
         }
         let Some(name) = reference
             .name()
-            .and_then(|name| name.strip_prefix(FORKS_REF_PREFIX))
+            .and_then(|name| name.strip_prefix(&refs.forks))
         else {
             continue;
         };
@@ -1237,7 +1234,7 @@ pub fn reopen_fork(
             }
         }
         let repo = ensure_repo(owner)?;
-        let before = repo.refname_to_id(&format!("{FORKS_REF_PREFIX}{name}"))?;
+        let before = repo.refname_to_id(&lineage_refs(&repo)?.fork(name))?;
         if project_files_changed(&repo, before, build_tree(&repo, &path)?.tree)? {
             create_root(&path, "cli", "reopen with current exclusions", None)?;
         }

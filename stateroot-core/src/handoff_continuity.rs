@@ -69,13 +69,14 @@ fn initial_sequence_floor(
         }
     }
     let mut seen = std::collections::HashSet::new();
+    let refs = roots::lineage_refs(repo).map_err(|error| error.to_string())?;
     for reference in repo
-        .references_glob("refs/stateroot/*")
+        .references_glob(&refs.glob())
         .map_err(|error| error.to_string())?
     {
         let reference = reference.map_err(|error| error.to_string())?;
         let name = reference.name().unwrap_or_default();
-        if name != roots::LATEST_REF && !name.starts_with(roots::FORKS_REF_PREFIX) {
+        if name != refs.latest && !name.starts_with(&refs.forks) {
             continue;
         }
         let tree = reference

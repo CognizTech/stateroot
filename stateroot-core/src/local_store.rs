@@ -416,6 +416,9 @@ pub struct ForkContext {
     pub schema: String,
     /// Fork name (`refs/stateroot/forks/<fork>`).
     pub fork: String,
+    /// Git administrative name when the owning trunk is a linked worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_worktree: Option<String>,
     /// Root the fork branched from.
     pub parent_root: String,
     /// Plan claimed by this fork, if any.

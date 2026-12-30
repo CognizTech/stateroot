@@ -320,7 +320,7 @@ fn observed_materialized_tree(
     }) {
         let recovery = commit_root(repo, actual, &[parent], "materialization recovery")?;
         repo.reference(
-            &format!("{ROOTS_REF_PREFIX}{recovery}"),
+            &format!("{}{recovery}", lineage_refs(repo)?.roots),
             recovery,
             true,
             "materialization recovery",
@@ -463,6 +463,9 @@ pub fn ensure_repo(dir: &Path) -> Result<Repository, RootsError> {
 
 use git2::Repository;
 
+mod scope;
+pub(crate) use scope::recorded_project;
+pub use scope::{lineage_refs, LineageRefs};
 mod lifecycle;
 mod local_merge;
 pub use lifecycle::{
@@ -1063,20 +1066,13 @@ fn read_validated(
     ))
 }
 
-/// The ref this checkout's lineage hangs on (WS5): the fork ref inside a
-/// fork worktree (machine-local fork-context.json), else
-/// `refs/stateroot/latest`. Worktrees share the git dir, so the fork ref is
-/// readable and writable from inside the worktree — but everything else on
-/// the trunk keeps following `latest`.
-///
-/// Fail closed (repair Phase 4): a worktree stamped as a fork checkout
-/// whose context is unreadable, or whose fork ref is missing, is an ERROR
-/// for lineage WRITES — never a silent fallback to the trunk.
+/// Informational only. Never label an unreadable checkout as the primary trunk.
 pub fn lineage_refname(project_dir: &Path) -> String {
-    lineage_refname_checked(project_dir).unwrap_or_else(|_| LATEST_REF.to_string())
+    lineage_refname_checked(project_dir).unwrap_or_else(|_| "unavailable".to_owned())
 }
 
-/// The checked form of [`lineage_refname`] for lineage writes.
+/// Compute the checkout's exact publication ref. A linked Git worktree can
+/// be an independent StateRoot trunk or a registered StateRoot fork.
 pub fn lineage_refname_checked(project_dir: &Path) -> Result<String, RootsError> {
     if reconciliation_owner(project_dir)?.is_some() {
         return Err(RootsError::Merge(
@@ -1084,23 +1080,44 @@ pub fn lineage_refname_checked(project_dir: &Path) -> Result<String, RootsError>
         ));
     }
     let context_path = local_store::root(project_dir).join("local/fork-context.json");
-    if !context_path.is_file() {
-        return Ok(LATEST_REF.to_string());
+    let context = if context_path.try_exists()? {
+        Some(local_store::fork_context(project_dir).ok_or_else(|| {
+            RootsError::Merge(format!(
+                "fork context at {} is unreadable — refusing to fall back to the trunk",
+                context_path.display()
+            ))
+        })?)
+    } else {
+        None
+    };
+    if !project_dir.join(".git").try_exists()? {
+        return Ok(context
+            .map(|c| format!("{FORKS_REF_PREFIX}{}", c.fork))
+            .unwrap_or_else(|| LATEST_REF.to_owned()));
     }
-    let context = local_store::fork_context(project_dir).ok_or_else(|| {
-        RootsError::Merge(format!(
-            "fork context at {} is unreadable — refusing to fall back to the trunk",
-            context_path.display()
-        ))
-    })?;
-    Ok(format!("{FORKS_REF_PREFIX}{}", context.fork))
+    let repo = Repository::open(project_dir)?;
+    let refs = lineage_refs(&repo)?;
+    match context {
+        Some(context) => {
+            validate_fork_name(&context.fork)?;
+            Ok(refs.fork(&context.fork))
+        }
+        None => Ok(refs.latest),
+    }
 }
 
 fn latest_oid_for(repo: &Repository, project_dir: &Path) -> Result<Option<git2::Oid>, RootsError> {
     let refname = lineage_refname_checked(project_dir)?;
     match repo.refname_to_id(&refname) {
-        Ok(oid) => Ok(Some(oid)),
-        Err(_) if refname == LATEST_REF => Ok(None),
+        Ok(oid) => {
+            validate_root_project(repo, project_dir, &repo.find_commit(oid)?)?;
+            Ok(Some(oid))
+        }
+        Err(e)
+            if e.code() == git2::ErrorCode::NotFound && refname == lineage_refs(repo)?.latest =>
+        {
+            Ok(None)
+        }
         Err(err) => Err(RootsError::Merge(format!(
             "fork lineage ref {refname} is missing ({err}) — refusing to fall back to the trunk"
         ))),
@@ -1170,7 +1187,7 @@ fn persist_root(
         .first()
         .and_then(|h| git2::Oid::from_str(h).ok());
     let lock_dir = local_store::root(project_dir).join("local/locks");
-    let lineage = lineage_refname(project_dir);
+    let lineage = lineage_refname_checked(project_dir)?;
     let _lock = if lineage_guard.is_none() {
         Some(
             crate::safe_io::ResourceLock::acquire(crate::safe_io::ref_lock_path(
@@ -1199,7 +1216,7 @@ fn persist_root(
     // Retain the immutable candidate even when a later metadata/tip write
     // fails. Its receipt readout distinguishes retention from publication.
     repo.reference(
-        &format!("{ROOTS_REF_PREFIX}{hash}"),
+        &format!("{}{hash}", lineage_refs(repo)?.roots),
         oid,
         true,
         "retained root",
@@ -1944,21 +1961,23 @@ fn get_root_with_repo(
 /// Resolve retained StateRoot refs/ancestry; sidecars are enrichment only.
 pub fn resolve_hash(project_dir: &Path, hash_prefix: &str) -> Result<String, RootsError> {
     let repo = ensure_repo(project_dir)?;
+    let refs = lineage_refs(&repo)?;
     if hash_prefix.len() == 40 {
         if let Ok(oid) = git2::Oid::from_str(hash_prefix) {
             if repo.find_commit(oid).is_ok()
                 && repo
-                    .refname_to_id(&format!("{ROOTS_REF_PREFIX}{hash_prefix}"))
+                    .refname_to_id(&format!("{}{hash_prefix}", refs.roots))
                     .ok()
                     == Some(oid)
             {
+                validate_root_project(&repo, project_dir, &repo.find_commit(oid)?)?;
                 return Ok(oid.to_string());
             }
         }
     }
     let mut entries: Vec<String> = Vec::new();
     let mut walk = repo.revwalk()?;
-    for reference in repo.references_glob("refs/stateroot/*")?.flatten() {
+    for reference in repo.references_glob(&refs.glob())?.flatten() {
         if let Some(oid) = reference.target() {
             if repo.find_commit(oid).is_ok() {
                 walk.push(oid)?;
@@ -1966,24 +1985,20 @@ pub fn resolve_hash(project_dir: &Path, hash_prefix: &str) -> Result<String, Roo
         }
     }
     for oid in walk.flatten() {
-        entries.push(oid.to_string());
+        if oid.to_string().starts_with(hash_prefix)
+            && validate_root_project(&repo, project_dir, &repo.find_commit(oid)?).is_ok()
+        {
+            entries.push(oid.to_string());
+        }
     }
     entries.sort();
     entries.dedup();
-    entries.retain(|id| {
-        git2::Oid::from_str(id)
-            .ok()
-            .is_some_and(|oid| repo.find_commit(oid).is_ok())
-    });
-    let mut matches: Vec<&String> = entries
-        .iter()
-        .filter(|id| id.starts_with(hash_prefix))
-        .collect();
+    let mut matches = entries;
     match matches.len() {
         0 => Err(RootsError::NotFound(format!(
             "no root matching '{hash_prefix}'"
         ))),
-        1 => Ok(matches.remove(0).clone()),
+        1 => Ok(matches.remove(0)),
         _ => Err(RootsError::NotFound(format!(
             "ambiguous hash prefix '{hash_prefix}' ({} matches)",
             matches.len()
@@ -2011,13 +2026,7 @@ fn validate_root_project(
 ) -> Result<(), RootsError> {
     let expected = local_store::read_manifest(project)?
         .and_then(|value| value["project_id"].as_str().map(str::to_owned));
-    let recorded = commit
-        .tree()?
-        .get_path(Path::new(".stateroot/manifest.json"))
-        .ok()
-        .and_then(|entry| repo.find_blob(entry.id()).ok())
-        .and_then(|blob| serde_json::from_slice::<Value>(blob.content()).ok())
-        .and_then(|value| value["project_id"].as_str().map(str::to_owned));
+    let recorded = scope::recorded_project(repo, commit)?;
     if matches!((&expected,&recorded),(Some(expected),Some(recorded)) if expected!=recorded) {
         return Err(RootsError::NotFound(
             "retained root belongs to a different declared project identity".into(),
@@ -2066,13 +2075,28 @@ fn lineage_index(
     let mainline_set: std::collections::BTreeSet<String> = mainline.iter().cloned().collect();
     // All root refs not on the mainline are side branches.
     let mut side: Vec<String> = Vec::new();
-    for reference in repo
-        .references_glob(&format!("{ROOTS_REF_PREFIX}*"))?
-        .flatten()
-    {
+    let refs = lineage_refs(repo)?;
+    let expected = if refs.legacy_shared() {
+        repo.workdir()
+            .map(local_store::read_manifest)
+            .transpose()?
+            .flatten()
+            .and_then(|manifest| manifest["project_id"].as_str().map(str::to_owned))
+    } else {
+        None
+    };
+    for reference in repo.references_glob(&format!("{}*", refs.roots))?.flatten() {
         if let Some(oid) = reference.target() {
             let id = oid.to_string();
             if !mainline_set.contains(&id) {
+                if let Some(expected) = &expected {
+                    if recorded_project(repo, &repo.find_commit(oid)?)?
+                        .as_ref()
+                        .is_some_and(|id| id != expected)
+                    {
+                        continue;
+                    }
+                }
                 side.push(id);
             }
         }
@@ -2080,9 +2104,14 @@ fn lineage_index(
     side.sort();
     // Fork points: a side branch's first-parent chain credits one child edge
     // to each ancestor it crosses (bounded walk until the mainline or genesis).
+    let mut visited = std::collections::HashSet::new();
     for tip in &side {
         let mut current = repo.find_commit(git2::Oid::from_str(tip)?).ok();
         while let Some(commit) = current {
+            // Shared prefixes of side histories contribute their edges once.
+            if !visited.insert(commit.id()) {
+                break;
+            }
             match commit.parent(0).ok() {
                 Some(parent) => {
                     *children.entry(parent.id().to_string()).or_insert(0) += 1;
@@ -2167,6 +2196,7 @@ fn lineage_projection_window(
     let repo = ensure_repo(project_dir)?;
     let tip = latest_oid_for(&repo, project_dir)?;
     let trunk_tip = tip.map(|oid| oid.to_string());
+    let refs = lineage_refs(&repo)?;
     let index = lineage_index(&repo, tip)?;
     let total = index.len();
     let topology = if page.is_some() {
@@ -2192,7 +2222,7 @@ fn lineage_projection_window(
             let manifest = entry.manifest;
             json!({
                 "id": manifest.id,
-                "ref": format!("{ROOTS_REF_PREFIX}{}", manifest.id),
+                "ref": format!("{}{}",refs.roots, manifest.id),
                 "parents": manifest.parents,
                 "created_at": manifest.created_at,
                 "created_by_harness": manifest.created_by_harness,
@@ -2225,13 +2255,16 @@ fn lineage_projection_window(
             }
         }
     }
-    for reference in repo
-        .references_glob(&format!("{FORKS_REF_PREFIX}*"))?
-        .flatten()
-    {
+    for reference in repo.references_glob(&format!("{}*", refs.forks))?.flatten() {
+        if refs.legacy_shared() {
+            let tip = reference.peel_to_commit()?;
+            if validate_root_project(&repo, project_dir, &tip).is_err() {
+                continue;
+            }
+        }
         if let Some(name) = reference
             .name()
-            .and_then(|name| name.strip_prefix(FORKS_REF_PREFIX))
+            .and_then(|name| name.strip_prefix(&refs.forks))
         {
             records
                 .entry(name.to_string())
@@ -2242,7 +2275,7 @@ fn lineage_projection_window(
     let forks = records
         .into_iter()
         .map(|(name, record)| {
-            let reference = format!("{FORKS_REF_PREFIX}{name}");
+            let reference = refs.fork(&name);
             let tip = repo.refname_to_id(&reference).ok().map(|oid| oid.to_string());
             let contained = match (trunk_tip.as_deref(), tip.as_deref()) {
                 (Some(trunk), Some(fork_tip)) if trunk == fork_tip => true,
@@ -2285,7 +2318,7 @@ fn lineage_projection_window(
 
     let mut projection = json!({
         "schema_version": "stateroot.lineage.v1",
-        "trunk": {"ref": LATEST_REF, "tip": trunk_tip},
+        "trunk": {"ref": refs.latest, "tip": trunk_tip},
         "forks": forks,
         "roots": roots,
     });
@@ -2513,7 +2546,7 @@ pub fn revert_to_root_expected(
     }
     let recovery = commit_root(&repo, rollback_tree, &recovery_parents, "restore recovery")?;
     repo.reference(
-        &format!("{ROOTS_REF_PREFIX}{recovery}"),
+        &format!("{}{recovery}", lineage_refs(&repo)?.roots),
         recovery,
         true,
         "restore recovery",
@@ -2671,7 +2704,7 @@ pub fn fork_root(
         // independent workers created in the same instant get distinct IDs.
         .unwrap_or_else(|| format!("f-{}", uuid::Uuid::now_v7().simple()));
     validate_fork_name(&name)?;
-    let refname = format!("{FORKS_REF_PREFIX}{name}");
+    let refname = lineage_refs(&repo)?.fork(&name);
     if fork_record_path(project_dir, &name).exists() {
         return Err(RootsError::Merge(format!("fork {name} already exists")));
     }
@@ -2791,7 +2824,7 @@ fn materialize_fork_bound(
     lineage_refname_checked(project_dir)?;
     validate_fork_name(name)?;
     let repo = ensure_repo(project_dir)?;
-    let refname = format!("{FORKS_REF_PREFIX}{name}");
+    let refname = lineage_refs(&repo)?.fork(name);
     let _path_guard = fork_worktree_path_guard(&repo, worktree_path)?;
 
     // -- Validation (before ANY mutation) ----------------------------------
@@ -2904,6 +2937,9 @@ fn materialize_fork_bound(
         }
         let wt_repo = git2::Repository::open(worktree_path)?;
         wt_repo.set_head_detached(tip)?;
+        // A lost local context must never reclassify a managed fork as
+        // an independent project, including forks owned by linked trunks.
+        crate::safe_io::atomic_replace(&wt_repo.path().join("stateroot-managed"), name.as_bytes())?;
         // `worktree add` honors the host's autocrlf (smudge filters), which
         // would leave CRLF bytes on Windows and make every untouched file
         // differ from its root blob at the next snap. Rewrite the tip tree
@@ -2925,6 +2961,16 @@ fn materialize_fork_bound(
         let context = local_store::ForkContext {
             schema: "stateroot.fork-context.v1".into(),
             fork: name.to_string(),
+            owner_worktree: if repo.is_worktree() {
+                Some(
+                    git2::Worktree::open_from_repository(&repo)?
+                        .name()
+                        .ok_or_else(|| RootsError::Merge("missing Git worktree name".into()))?
+                        .to_owned(),
+                )
+            } else {
+                None
+            },
             parent_root: tip.to_string(),
             plan: plan.map(str::to_string),
         };
@@ -3170,6 +3216,7 @@ pub fn cleanup_temporary_fork_refs(
 ) -> Result<Vec<TemporaryForkRefCleanup>, RootsError> {
     lineage_refname_checked(project)?;
     let repo = Repository::open(project)?;
+    let refs = lineage_refs(&repo)?;
     let mut results = Vec::new();
     for reference in repo.references_glob("refs/heads/stateroot-forktmp-*")? {
         let reference = reference?;
@@ -3190,14 +3237,9 @@ pub fn cleanup_temporary_fork_refs(
             if record["schema_version"] != "stateroot.fork.local.v1"
                 || record["name"] != name
                 || record["root"] != target.to_string()
-                || record["ref"] != format!("{FORKS_REF_PREFIX}{name}")
-                || repo
-                    .find_reference(&format!("{FORKS_REF_PREFIX}{name}"))
-                    .is_err()
-                || repo
-                    .refname_to_id(&format!("{ROOTS_REF_PREFIX}{target}"))
-                    .ok()
-                    != Some(target)
+                || record["ref"] != refs.fork(name)
+                || repo.find_reference(&refs.fork(name)).is_err()
+                || repo.refname_to_id(&format!("{}{target}", refs.roots)).ok() != Some(target)
             {
                 return Err(RootsError::Merge(
                     "fork ownership or retained original root is unverified; retained".into(),
@@ -3799,7 +3841,10 @@ pub fn retained_storage_owner(project: &Path) -> Result<PathBuf, RootsError> {
     }
     let project = project.canonicalize()?;
     let repo = Repository::open(&project)?;
-    let common = Repository::open(repo.commondir())?;
+    let common = match local_store::fork_context(&project) {
+        Some(ctx) => scope::owner_repo(&repo, &ctx)?,
+        None => Repository::open(repo.commondir())?,
+    };
     let owner = common
         .workdir()
         .ok_or_else(|| RootsError::Merge("retained storage owner has no checkout".into()))?
@@ -3838,7 +3883,7 @@ pub fn retained_storage_owner(project: &Path) -> Result<PathBuf, RootsError> {
     let actual = git2::Worktree::open_from_repository(&repo)?;
     let record: Value =
         serde_json::from_slice(&std::fs::read(fork_record_path(&owner, &context.fork))?)?;
-    let reference = format!("{FORKS_REF_PREFIX}{}", context.fork);
+    let reference = scope::owner_refs(&common)?.fork(&context.fork);
     if context.schema != "stateroot.fork-context.v1"
         || actual.name() != Some(context.fork.as_str())
         || !crate::path_identity::same_directory(&registered, &project)?
@@ -3883,7 +3928,7 @@ pub fn prepare_merge_attempt(
     }
     let repo = ensure_repo(project_dir)?;
     let trunk_tip = repo
-        .refname_to_id(LATEST_REF)
+        .refname_to_id(&lineage_refs(&repo)?.latest)
         .map_err(|_| RootsError::NotFound("no roots yet — nothing to merge into".into()))?;
     require_supported_root_metadata(project_dir, &trunk_tip.to_string())?;
     let mut seen_names = BTreeSet::new();
@@ -3896,7 +3941,7 @@ pub fn prepare_merge_attempt(
             )));
         }
         let tip = repo
-            .refname_to_id(&format!("{FORKS_REF_PREFIX}{name}"))
+            .refname_to_id(&lineage_refs(&repo)?.fork(name))
             .map_err(|_| RootsError::NotFound(format!("no fork named {name}")))?;
         require_supported_root_metadata(project_dir, &tip.to_string())?;
         if !seen_tips.insert(tip) {
@@ -4363,8 +4408,9 @@ fn metadata_successor(
 }
 
 fn verify_attempt_inputs(repo: &Repository, attempt: &MergeAttempt) -> Result<(), RootsError> {
+    let refs = lineage_refs(repo)?;
     let actual_trunk = repo
-        .refname_to_id(LATEST_REF)
+        .refname_to_id(&refs.latest)
         .map_err(|_| RootsError::NotFound("no roots yet — nothing to merge into".into()))?;
     if !metadata_successor(repo, attempt.trunk_tip.parse()?, actual_trunk)? {
         return Err(RootsError::Merge(format!(
@@ -4374,7 +4420,7 @@ fn verify_attempt_inputs(repo: &Repository, attempt: &MergeAttempt) -> Result<()
     }
     for fork in &attempt.forks {
         let actual = repo
-            .refname_to_id(&format!("{FORKS_REF_PREFIX}{}", fork.name))
+            .refname_to_id(&refs.fork(&fork.name))
             .map_err(|_| RootsError::NotFound(format!("fork `{}` no longer exists", fork.name)))?;
         if actual.to_string() != fork.tip {
             return Err(RootsError::Merge(format!(
@@ -4446,13 +4492,9 @@ pub fn stage_merge_attempt_retaining_main(
         ));
     }
     let repo = ensure_repo(project)?;
-    let mut refs = vec![LATEST_REF.to_string()];
-    refs.extend(
-        attempt
-            .forks
-            .iter()
-            .map(|f| format!("{FORKS_REF_PREFIX}{}", f.name)),
-    );
+    let names = lineage_refs(&repo)?;
+    let mut refs = vec![names.latest.clone()];
+    refs.extend(attempt.forks.iter().map(|f| names.fork(&f.name)));
     refs.sort();
     refs.dedup();
     let lock_dir = local_store::root(project).join("local/locks");
@@ -5146,7 +5188,7 @@ fn merge_forks_once(
 ) -> Result<(RootManifest, Transition, Vec<MergedFork>), RootsError> {
     let repo = ensure_repo(project_dir)?;
     let base_oid = repo
-        .refname_to_id(LATEST_REF)
+        .refname_to_id(&lineage_refs(&repo)?.latest)
         .map_err(|_| RootsError::NotFound("no roots yet — nothing to merge into".into()))?;
     require_supported_root_metadata(project_dir, &base_oid.to_string())?;
     if let Some(attempt) = prepared {
@@ -5170,7 +5212,7 @@ fn merge_forks_once(
     let mut unresolved_trunk_paths: BTreeSet<String> = keep_trunk_paths.iter().cloned().collect();
 
     for name in forks {
-        let refname = format!("{FORKS_REF_PREFIX}{name}");
+        let refname = lineage_refs(&repo)?.fork(name);
         let tip = repo
             .refname_to_id(&refname)
             .map_err(|_| RootsError::NotFound(format!("no fork named {name}")))?;
@@ -5421,9 +5463,10 @@ fn publish_merge(
     let lock_dir = local_store::root(project_dir).join("local/locks");
     let lineage = lineage_refname_checked(project_dir)?;
     let lock_start = Instant::now();
+    let names = lineage_refs(repo)?;
     let mut fork_refs = merged
         .iter()
-        .map(|fork| (format!("{FORKS_REF_PREFIX}{}", fork.name), &fork.tip))
+        .map(|fork| (names.fork(&fork.name), &fork.tip))
         .collect::<Vec<_>>();
     fork_refs.sort_unstable();
     let mut fork_guards = Vec::new();
@@ -5985,7 +6028,7 @@ pub fn cleanup_merged_forks(
     let repo = ensure_repo(project_dir)?;
     let mut results = Vec::new();
     for name in forks {
-        let refname = format!("{FORKS_REF_PREFIX}{name}");
+        let refname = lineage_refs(&repo)?.fork(name);
         if repo.refname_to_id(&refname).is_err() && !fork_record_path(project_dir, name).exists() {
             return Err(RootsError::NotFound(format!("no fork named {name}")));
         }
@@ -6466,7 +6509,7 @@ fn tracked_excluded_disk_paths(
     target_tree: Option<&git2::Tree>,
 ) -> Result<Vec<PathBuf>, RootsError> {
     let current_root_tree = repo
-        .refname_to_id(&lineage_refname(project_dir))
+        .refname_to_id(&lineage_refname_checked(project_dir)?)
         .and_then(|oid| repo.find_commit(oid))
         .and_then(|commit| commit.tree())
         .ok();
@@ -7476,13 +7519,14 @@ pub fn receipt_projection(project_dir: &Path, id_prefix: &str) -> Result<Value, 
     let destination = get_root(project_dir, &transition.to_root)?;
     let repo = ensure_repo(project_dir)?;
     let target = git2::Oid::from_str(&destination.id)?;
+    let refs = lineage_refs(&repo)?;
     let published = repo
         .references()?
         .flatten()
         .filter(|reference| {
             reference
                 .name()
-                .is_some_and(|name| name == LATEST_REF || name.starts_with(FORKS_REF_PREFIX))
+                .is_some_and(|name| name == refs.latest || name.starts_with(&refs.forks))
         })
         .filter_map(|reference| reference.target())
         .any(|tip| tip == target || repo.graph_descendant_of(tip, target).unwrap_or(false));

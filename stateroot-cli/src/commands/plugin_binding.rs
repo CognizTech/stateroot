@@ -47,13 +47,14 @@ fn binding(project: &Path) -> Result<String> {
     if project.join(".git").try_exists()? {
         let owner = roots::retained_storage_owner(project)?;
         let trunk = path_identity::same_directory(project, &owner)?;
+        let refs = roots::lineage_refs(&git2::Repository::open(&owner)?)?;
         ensure!(
-            trunk == (lineage == roots::LATEST_REF),
+            trunk == (lineage == refs.latest),
             "checkout and fork context disagree"
         );
         if !trunk {
             let fork = lineage
-                .strip_prefix(roots::FORKS_REF_PREFIX)
+                .strip_prefix(&refs.forks)
                 .context("unknown checkout lineage")?;
             roots::validate_fork_execution(&owner, fork, project)?;
         }

@@ -37,8 +37,6 @@ pub(super) fn run_before_existing_write(project: &Path, path: &Path) {
     });
 }
 
-const LATEST_REF: &str = "refs/stateroot/latest";
-
 #[derive(Debug)]
 pub struct DestinationOutcome {
     pub previous_root: Option<String>,
@@ -136,8 +134,9 @@ fn validate_fresh_directory(destination: &Path) -> Result<(), ExchangeError> {
 }
 
 fn preflight_refs(staged: &StagedBundle, repo: &Repository) -> Result<(), ExchangeError> {
+    let refs = roots::lineage_refs(repo)?;
     for oid in &staged.closure.commits {
-        let reference = format!("refs/stateroot/roots/{oid}");
+        let reference = format!("{}{oid}", refs.roots);
         if repo
             .refname_to_id(&reference)
             .ok()
@@ -151,7 +150,7 @@ fn preflight_refs(staged: &StagedBundle, repo: &Repository) -> Result<(), Exchan
     for auxiliary in &staged.manifest.auxiliary_refs {
         let oid = parse_oid(&auxiliary.oid)?;
         if repo
-            .refname_to_id(&auxiliary.reference)
+            .refname_to_id(&refs.local(&auxiliary.reference))
             .ok()
             .is_some_and(|current| current != oid)
         {
@@ -425,7 +424,9 @@ fn publish_refs(
                 parse_oid(&reference.oid).expect("validated auxiliary OID"),
             )
         }));
+    let refs = roots::lineage_refs(repo)?;
     for (reference, oid) in references {
+        let reference = refs.local(&reference);
         match repo.refname_to_id(&reference) {
             Ok(current) if current == oid => {}
             Ok(_) => {
@@ -571,11 +572,7 @@ fn prepare(
     }
     std::fs::create_dir_all(destination)?;
     let repo = roots::ensure_repo(destination)?;
-    let lineage = if identity.is_some() {
-        roots::lineage_refname_checked(destination)?
-    } else {
-        LATEST_REF.into()
-    };
+    let lineage = roots::lineage_refname_checked(destination)?;
     let current = repo.refname_to_id(&lineage).ok();
     if materialize {
         if let Some(current) = current {

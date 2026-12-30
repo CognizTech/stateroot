@@ -265,7 +265,7 @@ pub(super) fn collect_verification_refs(
             continue;
         }
         if repo
-            .refname_to_id(&reference)
+            .refname_to_id(&roots::lineage_refs(repo)?.local(&reference))
             .ok()
             .is_some_and(|oid| oid.to_string() != product_tree)
         {
@@ -414,6 +414,21 @@ pub fn export_closure(
     let closure = enumerate(&repo, selected, &auxiliary_refs)?;
     validate_tree_paths(&repo, &closure.commits)?;
     let project_id = project_id_at_root(&repo, selected)?;
+    if crate::local_store::read_manifest(project)?
+        .and_then(|v| v["project_id"].as_str().map(str::to_owned))
+        .is_some_and(|expected| expected != project_id)
+    {
+        return Err(invalid("selected root belongs to another project"));
+    }
+    for oid in &closure.commits {
+        if roots::recorded_project(&repo, &repo.find_commit(*oid)?)?
+            .is_some_and(|id| id != project_id)
+        {
+            return Err(invalid(
+                "mixed project ancestry; capture a fresh isolated root before exchange",
+            ));
+        }
+    }
     let (manifest_roots, artifacts) = export_artifacts(project, &closure.commits)?;
     Ok((
         project_id,

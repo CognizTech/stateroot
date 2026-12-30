@@ -315,6 +315,9 @@ fn claimed_fork(project: &Path, id: &str) -> Option<String> {
 pub fn automatic_dispatch_owner(project: &Path) -> Result<PathBuf, String> {
     let project = project.canonicalize().map_err(|e| e.to_string())?;
     let repository = git2::Repository::open(&project).map_err(|e| e.to_string())?;
+    if local_store::fork_context(&project).is_some_and(|ctx| ctx.owner_worktree.is_some()) {
+        return crate::roots::retained_storage_owner(&project).map_err(|e| e.to_string());
+    }
     let common = git2::Repository::open(repository.commondir()).map_err(|e| e.to_string())?;
     let owner = common
         .workdir()
@@ -460,9 +463,7 @@ fn current_output(project: &Path, path: &str) -> Option<String> {
 
 fn published_tip(project: &Path) -> Option<String> {
     let repo = repo(project).ok()?;
-    let reference = local_store::fork_context(project)
-        .map(|c| format!("refs/stateroot/forks/{}", c.fork))
-        .unwrap_or_else(|| "refs/stateroot/latest".into());
+    let reference = crate::roots::lineage_refname_checked(project).ok()?;
     repo.refname_to_id(&reference).ok().map(|id| id.to_string())
 }
 

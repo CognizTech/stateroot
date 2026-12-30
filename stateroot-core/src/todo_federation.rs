@@ -290,10 +290,9 @@ fn binding_checkout(project: &Path) -> Result<String, String> {
             "unsupported fork context; current session routing cannot be established".into(),
         );
     }
-    let lineage =
-        crate::roots::lineage_refname_checked(project).map_err(|error| error.to_string())?;
-    if let Some(fork) = lineage.strip_prefix(crate::roots::FORKS_REF_PREFIX) {
-        return Ok(fork.into());
+    crate::roots::lineage_refname_checked(project).map_err(|error| error.to_string())?;
+    if let Some(ctx) = local_store::fork_context(project) {
+        return Ok(ctx.fork);
     }
     if let Ok(repo) = git2::Repository::open(project) {
         if repo.is_worktree()

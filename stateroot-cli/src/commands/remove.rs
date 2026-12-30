@@ -155,11 +155,21 @@ fn collect_stateroot_refs(project_dir: &Path) -> Vec<String> {
     let Ok(repo) = git2::Repository::open(project_dir) else {
         return Vec::new();
     };
+    let Ok(scope) = stateroot_core::roots::lineage_refs(&repo) else {
+        return Vec::new();
+    };
+    // A fork borrows the owner's refs. Removing its configuration must
+    // never delete the owner's lineage. Keep legacy mixed refs for recovery.
+    if stateroot_core::local_store::fork_context(project_dir).is_some() {
+        return Vec::new();
+    }
     let mut refs = Vec::new();
-    for prefix in [
-        stateroot_core::roots::ROOTS_REF_PREFIX,
-        stateroot_core::roots::FORKS_REF_PREFIX,
-    ] {
+    let prefixes = if scope.legacy_shared() {
+        Vec::new()
+    } else {
+        vec![scope.roots, scope.forks]
+    };
+    for prefix in prefixes {
         if let Ok(iter) = repo.references_glob(&format!("{prefix}*")) {
             for reference in iter.flatten() {
                 if let Some(name) = reference.name() {
@@ -168,11 +178,8 @@ fn collect_stateroot_refs(project_dir: &Path) -> Vec<String> {
             }
         }
     }
-    if repo
-        .refname_to_id(stateroot_core::roots::LATEST_REF)
-        .is_ok()
-    {
-        refs.push(stateroot_core::roots::LATEST_REF.to_string());
+    if repo.refname_to_id(&scope.latest).is_ok() {
+        refs.push(scope.latest);
     }
     refs.sort();
     refs
@@ -413,7 +420,7 @@ fn print_plan(plan: &Plan) {
     }
     if !plan.stateroot_refs.is_empty() {
         println!(
-            "  - delete {} git ref(s) under refs/stateroot/ (roots, forks, latest — your branches are never touched)",
+            "  - delete {} StateRoot Git ref(s) (roots, forks, latest — your branches are never touched)",
             plan.stateroot_refs.len()
         );
     }
@@ -510,7 +517,7 @@ pub async fn run(ctx: &Ctx, yes: bool, dry_run: bool, full: bool) -> anyhow::Res
                     }
                 }
             }
-            println!("  deleted {} git ref(s) under refs/stateroot/", removed);
+            println!("  deleted {} StateRoot Git ref(s)", removed);
         }
     }
 

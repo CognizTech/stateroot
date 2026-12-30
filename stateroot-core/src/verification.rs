@@ -53,7 +53,9 @@ fn retain_product_tree(project: &Path, record: &CommandObservation) -> Result<()
     // Tree refs retain all source objects through GC even when the same
     // source-only top-level tree never appears in a rich root snapshot.
     repo.reference(
-        &format!("refs/stateroot/verification/{}", record.id),
+        &roots::lineage_refs(&repo)
+            .map_err(|e| e.to_string())?
+            .local(&format!("refs/stateroot/verification/{}", record.id)),
         tree,
         false,
         "retain command observation source",

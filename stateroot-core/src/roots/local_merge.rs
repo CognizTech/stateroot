@@ -41,7 +41,10 @@ fn review(project: &Path) -> Option<(MergeAttempt, String, String)> {
     }
     ids.sort_unstable();
     let repo = Repository::open(project).ok()?;
-    let trunk = repo.refname_to_id(LATEST_REF).ok()?.to_string();
+    let trunk = repo
+        .refname_to_id(&lineage_refs(&repo).ok()?.latest)
+        .ok()?
+        .to_string();
     for id in ids.into_iter().rev() {
         let Ok(attempt) = read_merge_attempt(project, &id) else {
             continue;
