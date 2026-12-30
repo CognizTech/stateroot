@@ -253,6 +253,13 @@ pub fn inputs_match(project: &Path, plan: &str, record: &CommandObservation) -> 
     Ok(())
 }
 
+pub fn operation_candidate(project: &Path) -> Option<String> {
+    roots::reconciliation_owner(project)
+        .ok()
+        .flatten()
+        .map(|(_, attempt)| attempt.id)
+}
+
 pub fn finish(
     project: &Path,
     mut record: CommandObservation,
@@ -260,6 +267,14 @@ pub fn finish(
     error: Option<String>,
     output_digests: Vec<String>,
 ) -> Result<CommandObservation, String> {
+    if record.finished_at.is_some()
+        || record.exit_code.is_some()
+        || record.error.is_some()
+        || record.status != STARTED
+        || !record.output_digests.is_empty()
+    {
+        return Err("verification attempt is already settled; replay refused".into());
+    }
     check_started(project, &record)?;
     record.finished_at = Some(local_store::now_rfc3339());
     record.exit_code = exit_code;
@@ -662,6 +677,44 @@ mod tests {
                 .status,
             "stale inputs"
         );
+    }
+
+    #[test]
+    fn failed_or_stale_verification_cannot_be_replayed_as_success() {
+        let (dir, plan) = fixture();
+        let failed = start(dir.path(), &plan.id, "codex", &["fixture".into()]).unwrap();
+        let failed = finish(dir.path(), failed, Some(1), None, Vec::new()).unwrap();
+        assert!(validate(dir.path(), &plan.id, &failed.id).is_err());
+        let failed_path = directory(dir.path()).join(format!("{}.finished.json", failed.id));
+        let original_failed = std::fs::read(&failed_path).unwrap();
+        assert!(finish(dir.path(), failed.clone(), Some(0), None, Vec::new()).is_err());
+        assert_eq!(std::fs::read(&failed_path).unwrap(), original_failed);
+        assert!(start_reserved(
+            dir.path(),
+            &plan.id,
+            "codex",
+            &["fixture".into()],
+            &failed.id
+        )
+        .is_err());
+
+        let stale = start(dir.path(), &plan.id, "codex", &["fixture".into()]).unwrap();
+        std::fs::write(dir.path().join("code.txt"), "changed candidate").unwrap();
+        let stale = finish(dir.path(), stale, Some(0), None, Vec::new()).unwrap();
+        assert_eq!(stale.status, "stale inputs");
+        assert!(validate(dir.path(), &plan.id, &stale.id).is_err());
+        let stale_path = directory(dir.path()).join(format!("{}.finished.json", stale.id));
+        let original_stale = std::fs::read(&stale_path).unwrap();
+        assert!(finish(dir.path(), stale.clone(), Some(0), None, Vec::new()).is_err());
+        assert_eq!(std::fs::read(&stale_path).unwrap(), original_stale);
+        assert!(start_reserved(
+            dir.path(),
+            &plan.id,
+            "codex",
+            &["fixture".into()],
+            &stale.id
+        )
+        .is_err());
     }
 
     #[test]

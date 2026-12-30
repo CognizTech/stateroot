@@ -2728,6 +2728,28 @@ pub fn fork_materialize(
     materialize_fork(project_dir, name, worktree_path, plan, false)
 }
 
+/// Materialize a fork whose claimed plan body must still be the exact
+/// approved digest. Validation and the copied bytes are rechecked under the
+/// materialization span, so a concurrent plan edit is refused before launch.
+pub fn fork_materialize_bound(
+    project_dir: &Path,
+    name: &str,
+    worktree_path: &Path,
+    plan: Option<&str>,
+    expected_plan_digest: Option<&str>,
+) -> Result<(), RootsError> {
+    lineage_refname_checked(project_dir)?;
+    let _operation = lifecycle::operation_guard(&ensure_repo(project_dir)?, name)?;
+    materialize_fork_bound(
+        project_dir,
+        name,
+        worktree_path,
+        plan,
+        false,
+        expected_plan_digest,
+    )
+}
+
 /// Serialize fork admission/lifecycle publication, not execution authority.
 /// Existing authorization remains required; release after publishing the
 /// worker/command and output scopes, before long-running work.
@@ -2754,6 +2776,17 @@ fn materialize_fork(
     worktree_path: &Path,
     plan: Option<&str>,
     reopening: bool,
+) -> Result<(), RootsError> {
+    materialize_fork_bound(project_dir, name, worktree_path, plan, reopening, None)
+}
+
+fn materialize_fork_bound(
+    project_dir: &Path,
+    name: &str,
+    worktree_path: &Path,
+    plan: Option<&str>,
+    reopening: bool,
+    expected_plan_digest: Option<&str>,
 ) -> Result<(), RootsError> {
     lineage_refname_checked(project_dir)?;
     validate_fork_name(name)?;
@@ -2792,6 +2825,15 @@ fn materialize_fork(
     if let Some(plan_id) = plan {
         crate::plans::load(project_dir, plan_id)
             .ok_or_else(|| RootsError::NotFound(format!("no plan named {plan_id}")))?;
+        if let Some(expected) = expected_plan_digest {
+            let actual = crate::plans::body_digest(&crate::plans::body_path(project_dir, plan_id))
+                .ok_or_else(|| RootsError::NotFound(format!("plan body unavailable: {plan_id}")))?;
+            if actual != expected {
+                return Err(RootsError::Merge(format!(
+                    "plan {plan_id} body changed before fork materialization; requested version was not copied"
+                )));
+            }
+        }
         // Duplicate-claim rejection: another fork already holds this plan.
         if let Some(holder) = fork_holding_plan(project_dir, plan_id) {
             if !reopening || holder != name {
@@ -2872,11 +2914,12 @@ fn materialize_fork(
         }
         delete_temporary_fork_ref(project_dir, &repo, &tmp_branch, tip, &log_message)?;
         if let Some(plan_id) = plan {
-            owned_files.extend(copy_plan_to_worktree(
+            owned_files.extend(copy_plan_to_worktree_bound(
                 project_dir,
                 worktree_path,
                 plan_id,
                 reopening,
+                expected_plan_digest,
             )?);
         }
         let context = local_store::ForkContext {
@@ -3230,6 +3273,16 @@ fn copy_plan_to_worktree(
     plan_id: &str,
     reopening: bool,
 ) -> Result<Vec<(PathBuf, Vec<u8>)>, RootsError> {
+    copy_plan_to_worktree_bound(project_dir, worktree_path, plan_id, reopening, None)
+}
+
+fn copy_plan_to_worktree_bound(
+    project_dir: &Path,
+    worktree_path: &Path,
+    plan_id: &str,
+    reopening: bool,
+    expected_plan_digest: Option<&str>,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, RootsError> {
     let (_meta, body_path) = crate::plans::load(project_dir, plan_id)
         .ok_or_else(|| RootsError::NotFound(format!("no plan named {plan_id}")))?;
     if reopening
@@ -3243,6 +3296,15 @@ fn copy_plan_to_worktree(
         return Ok(Vec::new());
     }
     let body = std::fs::read(&body_path)?;
+    if let Some(expected) = expected_plan_digest {
+        use sha2::Digest as _;
+        let actual = format!("{:x}", sha2::Sha256::digest(&body));
+        if actual != expected {
+            return Err(RootsError::Merge(format!(
+                "plan {plan_id} body changed during fork materialization; requested version was not copied"
+            )));
+        }
+    }
     let mut meta: Value = serde_json::from_slice(&std::fs::read(
         local_store::root(project_dir)
             .join("plans")

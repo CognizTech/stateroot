@@ -49,6 +49,134 @@ pub(crate) fn observe(mail: &Mailbox, project: &Path, peer: &Peer) -> Result<()>
     Ok(())
 }
 
+fn find_launch_record(project: &Path, launch: &str) -> Option<Value> {
+    let mut dirs = vec![project.to_path_buf()];
+    if let Ok(owner) = roots::retained_storage_owner(project) {
+        if !same_directory(project, &owner).unwrap_or(false) {
+            dirs.push(owner);
+        }
+    }
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(local_store::root(&dir).join("delegations")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if bytes.len() > 1024 * 1024 {
+                continue;
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if record.get("worker_launch").and_then(Value::as_str) == Some(launch) {
+                return Some(record);
+            }
+        }
+    }
+    None
+}
+
+fn plan_revision_value(record: &Value) -> Value {
+    match record.get("plan_revision") {
+        Some(Value::String(text)) if !text.is_empty() => json!(text),
+        Some(Value::Number(number)) => json!(number),
+        _ => Value::Null,
+    }
+}
+
+pub(crate) fn operation_context(project: &Path) -> Value {
+    let empty = || {
+        json!({
+            "worker_launch":null,"delegation_id":null,"delegation_attempt":null,
+            "native_session":null,"plan_id":null,"plan_revision":null,
+            "plan_digest":null,"intended_root":null,"live_plan_digest":null,
+            "plan_digest_drift":null,"fork_id":null
+        })
+    };
+    let Ok(value) = std::env::var(ENV) else {
+        return empty();
+    };
+    let Ok((launch, _harness, checkout)) =
+        serde_json::from_str::<(String, String, PathBuf)>(&value)
+    else {
+        return empty();
+    };
+    if !same_directory(project, &checkout).unwrap_or(false) {
+        return empty();
+    }
+    let Ok(uuid) = Uuid::parse_str(&launch) else {
+        return empty();
+    };
+    let record = find_launch_record(project, &launch);
+    let native_session = Mailbox::open(project)
+        .ok()
+        .and_then(|mail| fs::read(mail.worker_path(uuid)).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| value.as_str().map(str::to_owned));
+    let plan_id = record
+        .as_ref()
+        .and_then(|record| record.get("plan_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let live_plan_digest = plan_id.as_deref().and_then(|id| {
+        stateroot_core::plans::body_digest(&stateroot_core::plans::body_path(project, id))
+    });
+    let pinned_digest = record
+        .as_ref()
+        .and_then(|record| record.get("plan_digest"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let plan_digest = pinned_digest.clone().or_else(|| live_plan_digest.clone());
+    let plan_digest_drift = match (&pinned_digest, &live_plan_digest) {
+        (Some(pinned), Some(live)) => json!(pinned != live),
+        _ => Value::Null,
+    };
+    let plan_revision = record
+        .as_ref()
+        .map(plan_revision_value)
+        .unwrap_or(Value::Null);
+    let intended_root = record
+        .as_ref()
+        .and_then(|record| record.get("intended_root"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let fork_id = record
+        .as_ref()
+        .and_then(|record| record.get("fork_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let delegation_id = record
+        .as_ref()
+        .and_then(|record| record.get("id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let delegation_attempt = record
+        .as_ref()
+        .and_then(|record| record.get("attempt"))
+        .and_then(Value::as_u64);
+    json!({
+        "worker_launch": launch,
+        "delegation_id": delegation_id,
+        "delegation_attempt": delegation_attempt,
+        "native_session": native_session,
+        "plan_id": plan_id,
+        "plan_revision": plan_revision,
+        "plan_digest": plan_digest,
+        "intended_root": intended_root,
+        "live_plan_digest": live_plan_digest,
+        "plan_digest_drift": plan_digest_drift,
+        "fork_id": fork_id
+    })
+}
+
 pub(crate) fn resolve(project: &Path, mail: &Mailbox, key: &str) -> Result<Peer> {
     validate_key(key)?;
     let owner = roots::retained_storage_owner(project)?;

@@ -238,6 +238,104 @@ fn eight_concurrent_duplicate_deliveries_yield_one_event() {
 }
 
 #[test]
+fn eight_concurrent_distinct_event_identities_survive_new_directory_and_replay() {
+    let (config_home, user_home) = homes();
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+
+    // First burst: the fresh project has no segments directory yet. Every
+    // distinct native identity must survive concurrent first publication.
+    let burst = |round: usize| {
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let config = config_home.path().to_path_buf();
+            let user = user_home.path().to_path_buf();
+            let proj = project.path().to_path_buf();
+            let payload = capture_payload(
+                "s-distinct",
+                Some(&format!("tu-{idx}")),
+                &format!("body-{idx}-round-{round}"),
+            );
+            handles.push(std::thread::spawn(move || {
+                hook(&config, &user, &proj, "PostToolUse", payload).success();
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("no panic");
+        }
+    };
+    burst(0);
+    let records = segment_records(project.path());
+    assert_eq!(
+        records.len(),
+        8,
+        "eight distinct identities survive on a new directory: {records:?}"
+    );
+    assert_eq!(replay_sightings(project.path()), 0);
+    let ids: std::collections::BTreeSet<_> = records
+        .iter()
+        .filter_map(|r| r["event_identity"]["value"].as_str())
+        .collect();
+    assert_eq!(ids.len(), 8, "one durable event per identity: {ids:?}");
+
+    // Replaying the exact same identities concurrently adds sightings only.
+    burst(0);
+    let records = segment_records(project.path());
+    assert_eq!(records.len(), 8, "replays never duplicate events");
+    assert_eq!(
+        replay_sightings(project.path()),
+        8,
+        "each replay is retained as a sighting"
+    );
+    let out = stateroot(config_home.path(), user_home.path(), project.path())
+        .args(["observations", "health"])
+        .assert()
+        .success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).expect("utf8");
+    assert!(stdout.contains("8 captured/conflict"), "{stdout}");
+    assert!(stdout.contains("8 replay sighting(s)"), "{stdout}");
+    assert!(stdout.contains("corrupt/torn lines: none"), "{stdout}");
+}
+
+#[test]
+fn a_real_storage_error_remains_visible_never_a_false_capture_success() {
+    let (config_home, user_home) = homes();
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+
+    // A regular file where the segments directory must be is a permanent
+    // filesystem error, not lock contention: the hook must fail honestly.
+    let segments = segments_dir(project.path());
+    std::fs::create_dir_all(segments.parent().expect("spool parent")).expect("spool");
+    std::fs::write(&segments, b"not a directory").expect("blocking file");
+    let out = hook(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        "PostToolUse",
+        capture_payload(
+            "s-storage-error",
+            Some("tu-storage-error"),
+            "must not publish",
+        ),
+    )
+    .failure();
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).expect("utf8");
+    assert!(
+        stderr.contains("observation segment") || stderr.contains("segments"),
+        "storage failure remains visible: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&segments).expect("blocking file intact"),
+        b"not a directory"
+    );
+    assert!(
+        stateroot_core::observations::health(project.path()).records == 0,
+        "no phantom event on a failed capture"
+    );
+}
+
+#[test]
 fn eight_independent_same_text_events_yield_eight() {
     let (config_home, user_home) = homes();
     let project = tempfile::tempdir().expect("project");

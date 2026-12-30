@@ -1202,6 +1202,325 @@ fn plan_delegation_provisions_one_claimed_fork_worktree() {
     assert!(!project.path().join("delegated.txt").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn plan_delegation_captures_pending_source_and_binds_exact_plan_version() {
+    use stateroot_core::{plans, roots};
+    let (config_home, user_home) = homes();
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+    std::fs::write(project.path().join("api.txt"), "base\n").expect("base api");
+    let (base_root, _) =
+        roots::create_root(project.path(), "codex", "base", None).expect("base root");
+    // A current edit exists only on disk with a pending automatic snapshot.
+    std::fs::write(project.path().join("api.txt"), "pending-edit\n").expect("pending edit");
+    let pending = project
+        .path()
+        .join(".stateroot/local/automatic-snapshot-skip.json");
+    std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+    std::fs::write(
+        &pending,
+        serde_json::json!({
+            "schema_version": "stateroot.automatic-snapshot-skip.v1",
+            "generation": "fixture",
+            "at": "2026-12-30T00:00:00Z",
+            "detail": "fixture budget skip after API edit"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let external = tempfile::tempdir().expect("external fixture");
+    std::fs::write(external.path().join("ref.txt"), "external-sentinel\n").unwrap();
+
+    let approved_body = format!(
+        "# Exact launch\n\nRead and edit {}/api.txt.\n\nDeliberate external reference: {}/ref.txt\nLiteral fixture path: /literal/path/kept.txt\nVERSION-SENTINEL-APPROVED\n",
+        project.path().display(),
+        external.path().display()
+    );
+    let plan_file = external.path().join("plan.md");
+    std::fs::write(&plan_file, &approved_body).unwrap();
+    let out = stateroot(config_home.path(), user_home.path(), project.path())
+        .args(["plan", "record", "--file", &plan_file.to_string_lossy()])
+        .assert()
+        .success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let plan_id = stdout
+        .split_whitespace()
+        .nth(2)
+        .expect("plan id")
+        .to_string();
+    stateroot(config_home.path(), user_home.path(), project.path())
+        .args(["plan", "approve", &plan_id])
+        .assert()
+        .success();
+    let approved_bytes = std::fs::read(plans::body_path(project.path(), &plan_id)).unwrap();
+    assert_eq!(approved_bytes, approved_body.as_bytes());
+
+    let project_display = project.path().display().to_string();
+    let external_display = external.path().display().to_string();
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$PWD" > worker-pwd.txt
+last=""
+for arg in "$@"; do last="$arg"; done
+printf '%s\n' "$last" > worker-prompt.txt
+while [ ! -f .go ]; do sleep 0.05; done
+test -f ".stateroot/plans/{plan_id}.md"
+grep -q "VERSION-SENTINEL-APPROVED" ".stateroot/plans/{plan_id}.md"
+if grep -q "MUTATED-TRUNK" ".stateroot/plans/{plan_id}.md"; then exit 21; fi
+grep -q "{project_display}/api.txt" ".stateroot/plans/{plan_id}.md"
+grep -q "{external_display}/ref.txt" ".stateroot/plans/{plan_id}.md"
+grep -q "/literal/path/kept.txt" ".stateroot/plans/{plan_id}.md"
+grep -q "pending-edit" api.txt
+test "$(cat "{project_display}/api.txt")" = "pending-edit"
+grep -q "Execution checkout" worker-prompt.txt
+grep -q "{project_display}" worker-prompt.txt
+printf 'fork-edited\n' > api.txt
+printf 'fork-test-output\n' > worker-output.txt
+printf 'external=%s\n' "$(cat "{external_display}/ref.txt")" > external-read.txt
+printf 'conclusion: exact binding fixture\n'
+"#
+    );
+    let (_bin, path) = fake_isolated_bin(&[("claude", &script)]);
+    let out = stateroot(config_home.path(), user_home.path(), project.path())
+        .env("PATH", &path)
+        .args(["delegate", "--plan", &plan_id, "--to", "claude", "--json"])
+        .assert()
+        .success();
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&out.get_output().stdout).expect("envelope");
+    let plan_digest = plans::body_digest(&plans::body_path(project.path(), &plan_id)).unwrap();
+    let launch_revision = plans::revision(project.path(), &plan_id).unwrap();
+    let graph_revision = plans::graph(project.path())
+        .nodes
+        .into_iter()
+        .find(|node| node.id == plan_id)
+        .expect("plan graph node")
+        .revision;
+    assert_eq!(
+        launch_revision, graph_revision,
+        "string PlanReadiness.revision"
+    );
+    assert_eq!(envelope["plan_id"], plan_id);
+    assert_eq!(envelope["plan_digest"], plan_digest);
+    assert_eq!(envelope["plan_revision"], launch_revision);
+    assert_eq!(
+        envelope["execution_binding"]["schema_version"],
+        "stateroot.plan-execution-binding.v1"
+    );
+    assert_eq!(
+        envelope["execution_binding"]["plan_revision"],
+        launch_revision
+    );
+    assert_eq!(envelope["execution_binding"]["attempt"], 1);
+
+    let worktree = loop {
+        if let Some(record) = read_records(project.path())
+            .into_iter()
+            .find(|record| record["worktree"].is_string())
+        {
+            break record["worktree"].as_str().unwrap().to_string();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    // Change the trunk plan after the fork copy was bound and before the
+    // worker runs: the requested approved version must remain in the fork.
+    let trunk_plan = plans::body_path(project.path(), &plan_id);
+    let mut mutated = std::fs::read(&trunk_plan).unwrap();
+    mutated.extend_from_slice(b"\nMUTATED-TRUNK\n");
+    std::fs::write(&trunk_plan, mutated).unwrap();
+    std::fs::write(std::path::Path::new(&worktree).join(".go"), b"go").unwrap();
+
+    let record = wait_for_outcome(project.path(), 60);
+    let log = std::fs::read_to_string(project.path().join(record["log"].as_str().unwrap()))
+        .unwrap_or_default();
+    assert_eq!(record["outcome"], "completed", "worker log: {log}");
+    assert_eq!(
+        read_records(project.path()).len(),
+        1,
+        "one worker reservation"
+    );
+    let intended_root = record["intended_root"].as_str().expect("intended root");
+    assert_ne!(
+        intended_root, base_root.id,
+        "pending API edit was captured into a fresh intended root"
+    );
+    assert_eq!(record["plan_id"], plan_id);
+    assert_eq!(record["plan_digest"], plan_digest);
+    assert_eq!(record["plan_revision"], launch_revision);
+    assert_eq!(
+        record["fork_binding"]["parent_root"].as_str(),
+        Some(intended_root),
+        "fork materialization bound to the intended root"
+    );
+    assert_eq!(record["fork_binding"]["plan"], plan_id);
+    assert_eq!(record["execution_binding"]["plan_digest"], plan_digest);
+    assert_eq!(
+        record["execution_binding"]["plan_revision"],
+        launch_revision
+    );
+    assert_eq!(record["execution_binding"]["intended_root"], intended_root);
+    assert_eq!(record["execution_binding"]["target_checkout"], worktree);
+    assert_eq!(record["execution_binding"]["fork"], record["fork_id"]);
+    assert_eq!(
+        record["execution_binding"]["fork_parent_root"],
+        intended_root
+    );
+    assert_eq!(
+        roots::latest_root(project.path()).unwrap().as_deref(),
+        Some(intended_root),
+        "trunk retains the captured intended root"
+    );
+    assert!(
+        !pending.exists(),
+        "the pending snapshot was resolved at launch"
+    );
+
+    let wt = std::path::Path::new(&worktree);
+    assert_eq!(
+        std::fs::read(wt.join(".stateroot/plans").join(format!("{plan_id}.md"))).unwrap(),
+        approved_bytes
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("api.txt")).unwrap(),
+        "fork-edited\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("worker-output.txt")).unwrap(),
+        "fork-test-output\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt.join("external-read.txt")).unwrap(),
+        "external=external-sentinel\n"
+    );
+    let prompt = std::fs::read_to_string(wt.join("worker-prompt.txt")).unwrap();
+    assert!(
+        prompt.contains(&worktree),
+        "prompt names checkout: {prompt}"
+    );
+    assert!(
+        prompt.contains(&project_display),
+        "prompt names source checkout: {prompt}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("api.txt")).unwrap(),
+        "pending-edit\n",
+        "trunk source stayed clean"
+    );
+    assert!(!project.path().join("worker-output.txt").exists());
+    assert!(!project.path().join("worker-prompt.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(&trunk_plan).unwrap(),
+        format!("{approved_body}\nMUTATED-TRUNK\n"),
+        "the concurrent trunk mutation remains local to the trunk"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_delegation_refuses_body_drifted_since_approval() {
+    let (config_home, user_home) = homes();
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+    let plan_file = project.path().join("plan.md");
+    std::fs::write(&plan_file, "# Drift\n\napproved version\n").unwrap();
+    let out = stateroot(config_home.path(), user_home.path(), project.path())
+        .args(["plan", "record", "--file", &plan_file.to_string_lossy()])
+        .assert()
+        .success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let plan_id = stdout
+        .split_whitespace()
+        .nth(2)
+        .expect("plan id")
+        .to_string();
+    stateroot(config_home.path(), user_home.path(), project.path())
+        .args(["plan", "approve", &plan_id])
+        .assert()
+        .success();
+    std::fs::write(
+        project
+            .path()
+            .join(format!(".stateroot/plans/{plan_id}.md")),
+        "# Drift\n\nunapproved replacement\n",
+    )
+    .unwrap();
+    let out = stateroot(config_home.path(), user_home.path(), project.path())
+        .args(["delegate", "--plan", &plan_id, "--to", "claude"])
+        .assert()
+        .failure();
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+    assert!(stderr.contains("changed since approval"), "{stderr}");
+    assert!(read_records(project.path()).is_empty());
+    assert!(!project.path().join(".stateroot/forks").exists());
+    assert!(!project.path().join(".stateroot/local/worktrees").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_delegation_from_a_symlinked_project_uses_the_physical_fork_checkout() {
+    use stateroot_core::{plans, roots};
+    let (config_home, user_home) = homes();
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+    std::fs::write(project.path().join("seed.txt"), "base\n").unwrap();
+    let (base, _) = roots::create_root(project.path(), "codex", "base", None).unwrap();
+    let plan_dir = tempfile::tempdir().unwrap();
+    let plan_file = plan_dir.path().join("alias-plan.md");
+    std::fs::write(&plan_file, "# Alias plan\n\nEdit seed.txt.\n").unwrap();
+    let out = stateroot(config_home.path(), user_home.path(), project.path())
+        .args(["plan", "record", "--file", &plan_file.to_string_lossy()])
+        .assert()
+        .success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let plan_id = stdout
+        .split_whitespace()
+        .nth(2)
+        .expect("plan id")
+        .to_string();
+    stateroot(config_home.path(), user_home.path(), project.path())
+        .args(["plan", "approve", &plan_id])
+        .assert()
+        .success();
+    let alias_dir = tempfile::tempdir().unwrap();
+    let alias = alias_dir.path().join("project-alias");
+    std::os::unix::fs::symlink(project.path(), &alias).unwrap();
+    let (_bin, path) = fake_isolated_bin(&[(
+        "claude",
+        "#!/bin/sh\nprintf 'fork-ran\\n' > worker-file.txt\n",
+    )]);
+    stateroot(config_home.path(), user_home.path(), &alias)
+        .env("PATH", &path)
+        .args(["delegate", "--plan", &plan_id, "--to", "claude"])
+        .assert()
+        .success();
+    let record = wait_for_outcome(project.path(), 60);
+    assert_eq!(record["outcome"], "completed", "{record}");
+    let intended_root = record["intended_root"].as_str().expect("intended root");
+    assert_eq!(
+        intended_root, base.id,
+        "unchanged work reuses the intended root"
+    );
+    let worktree = std::path::Path::new(record["worktree"].as_str().expect("worktree"));
+    assert_eq!(
+        worktree,
+        project
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(".stateroot/local/worktrees")
+            .join(record["fork_id"].as_str().unwrap()),
+        "managed checkout resolves the symlink to the physical project tree"
+    );
+    assert!(worktree.join("worker-file.txt").is_file());
+    assert!(!project.path().join("worker-file.txt").exists());
+    assert_eq!(
+        record["plan_digest"],
+        plans::body_digest(&plans::body_path(worktree, &plan_id)).unwrap()
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn managed_build_lanes_propagate_exclusively_and_cancelled_consumers_stay_owned() {

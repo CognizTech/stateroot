@@ -88,6 +88,139 @@ impl Depth {
     }
 }
 
+/// Exact plan/source identity captured before a plan-bound launch. It is
+/// recorded on the reservation and revalidated under the key/fork guards.
+#[derive(Clone, Debug)]
+struct PlanLaunchBinding {
+    plan_id: String,
+    plan_digest: String,
+    plan_revision: String,
+    intended_root: Option<String>,
+}
+
+fn plan_body_digest(root: &Path, plan_id: &str) -> Result<String> {
+    stateroot_core::plans::body_digest(&stateroot_core::plans::body_path(root, plan_id))
+        .ok_or_else(|| anyhow::anyhow!("plan {plan_id} body is unreadable in {}", root.display()))
+}
+
+/// Verify an approved plan is still exactly the body that was approved.
+fn approved_plan_digest(project: &Path, plan_id: &str) -> Result<String> {
+    let (meta, body_path) = stateroot_core::plans::load(project, plan_id)
+        .ok_or_else(|| anyhow::anyhow!("unknown plan `{plan_id}` — run `stateroot plan list`"))?;
+    let digest = stateroot_core::plans::body_digest(&body_path)
+        .ok_or_else(|| anyhow::anyhow!("plan {plan_id} body is unreadable"))?;
+    if let Some(approved) = &meta.approved_digest {
+        if approved != &digest {
+            anyhow::bail!(
+                "plan {plan_id} body changed since approval — review and re-approve or restore the approved body"
+            );
+        }
+    }
+    Ok(digest)
+}
+
+fn validate_plan_launch_binding(
+    work_dir: &Path,
+    binding: &PlanLaunchBinding,
+    allow_descendant_root: bool,
+) -> Result<()> {
+    let body_digest = plan_body_digest(work_dir, &binding.plan_id).map_err(|_| {
+        anyhow::anyhow!(
+            "bound plan {} is unavailable in execution checkout {}",
+            binding.plan_id,
+            work_dir.display()
+        )
+    })?;
+    if body_digest != binding.plan_digest {
+        anyhow::bail!(
+            "bound plan {} body changed in the execution checkout before launch",
+            binding.plan_id
+        );
+    }
+    if let Some(fork) = local_store::fork_context(work_dir) {
+        anyhow::ensure!(
+            fork.plan.as_deref() == Some(binding.plan_id.as_str()),
+            "execution fork `{}` is not bound to plan {}; reconcile before launch",
+            fork.fork,
+            binding.plan_id
+        );
+    }
+    if let Some(expected_root) = &binding.intended_root {
+        let actual = stateroot_core::roots::latest_root(work_dir)?
+            .ok_or_else(|| anyhow::anyhow!("execution checkout has no published intended root"))?;
+        if &actual != expected_root
+            && !(allow_descendant_root
+                && stateroot_core::roots::lineage_contains(work_dir, &actual, expected_root)?)
+        {
+            anyhow::bail!(
+                "intended root changed before launch: expected {expected_root}, found {actual}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_existing_plan_binding(
+    record: &Value,
+    binding: Option<&PlanLaunchBinding>,
+    allow_revision_drift: bool,
+) -> Result<()> {
+    let Some(binding) = binding else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        record.get("plan_id").and_then(Value::as_str) == Some(binding.plan_id.as_str()),
+        "delegation key belongs to a different or unbound plan; reconcile the original attempt before retrying"
+    );
+    if let Some(digest) = record.get("plan_digest").and_then(Value::as_str) {
+        anyhow::ensure!(
+            digest == binding.plan_digest,
+            "delegation key belongs to a different plan digest; reconcile the original attempt before retrying"
+        );
+    }
+    if !allow_revision_drift {
+        if let Some(revision) = record.get("plan_revision").and_then(Value::as_str) {
+            anyhow::ensure!(
+                revision == binding.plan_revision,
+                "delegation key belongs to a different plan revision; reconcile the original attempt before retrying"
+            );
+        }
+    }
+    if let Some(root) = record.get("intended_root").and_then(Value::as_str) {
+        anyhow::ensure!(
+            binding.intended_root.as_deref() == Some(root),
+            "delegation key belongs to a different intended root; reconcile the original attempt before retrying"
+        );
+    }
+    Ok(())
+}
+
+fn plan_binding_from_record(record: &Value, work_dir: &Path) -> Result<Option<PlanLaunchBinding>> {
+    let Some(plan_id) = record.get("plan_id").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let plan_digest = match record.get("plan_digest").and_then(Value::as_str) {
+        Some(digest) => digest.to_string(),
+        None => plan_body_digest(work_dir, plan_id)?,
+    };
+    let plan_revision = record
+        .get("plan_revision")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| stateroot_core::plans::revision(work_dir, plan_id).unwrap_or_default());
+    let intended_root = record
+        .get("intended_root")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| local_store::fork_context(work_dir).map(|context| context.parent_root));
+    Ok(Some(PlanLaunchBinding {
+        plan_id: plan_id.to_string(),
+        plan_digest,
+        plan_revision,
+        intended_root,
+    }))
+}
+
 /// Last `max` chars of `text` — the bounded tail shown to observers.
 fn tail(text: &str, max: usize) -> String {
     let len = text.chars().count();
@@ -212,6 +345,7 @@ fn spawn_plan(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
             plan.status
         );
     }
+    let plan_digest = approved_plan_digest(&ctx.cwd, &plan.id)?;
     let to = args
         .to
         .as_deref()
@@ -227,6 +361,8 @@ fn spawn_plan(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
     );
     if let Some((_path, existing)) = load_record(&ctx.cwd, &key) {
         let mut retry = args.clone();
+        // Keep the original approved binding on retry; a mutated body or
+        // different root is a reconciliation decision, never a silent swap.
         retry.key = Some(key.clone());
         retry.task = existing
             .get("task")
@@ -236,19 +372,107 @@ fn spawn_plan(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
             .get("worktree")
             .and_then(Value::as_str)
             .map(str::to_string);
-        if retry.task.is_none() || retry.worktree.is_none() {
+        let worktree = retry.worktree.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "parallel delegation {key} is incomplete — inspect its record before retrying"
+            )
+        })?;
+        if retry.task.is_none() {
             anyhow::bail!(
                 "parallel delegation {key} is incomplete — inspect its record before retrying"
             );
         }
-        return spawn(ctx, &retry);
+        let intended_root = existing
+            .get("intended_root")
+            .and_then(Value::as_str)
+            .or_else(|| existing.pointer("/fork_binding/parent_root").and_then(Value::as_str))
+            .map(str::to_string)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "parallel delegation {key} has no bound intended root — reconcile its original attempt"
+                )
+            })?;
+        let current_revision =
+            stateroot_core::plans::revision(&ctx.cwd, &plan.id).map_err(anyhow::Error::msg)?;
+        let plan_revision = match existing.get("plan_revision").and_then(Value::as_str) {
+            Some(revision) if revision != current_revision => {
+                anyhow::bail!(
+                    "parallel delegation {key} plan revision changed since reservation — reconcile before retrying"
+                );
+            }
+            Some(revision) => revision.to_string(),
+            None => current_revision,
+        };
+        let binding = PlanLaunchBinding {
+            plan_id: plan.id.clone(),
+            plan_digest: plan_digest.clone(),
+            plan_revision,
+            intended_root: Some(intended_root),
+        };
+        validate_existing_plan_binding(&existing, Some(&binding), false)?;
+        let path = Path::new(&worktree);
+        if plan_body_digest(path, &plan.id).ok().as_deref() != Some(plan_digest.as_str()) {
+            anyhow::bail!(
+                "parallel delegation {key} checkout plan body differs from the approved version — reconcile before retrying"
+            );
+        }
+        return spawn_observed(ctx, &retry, None, None, Some(binding));
     }
-    let base = stateroot_core::roots::latest_root(&ctx.cwd)?.ok_or_else(|| {
-        anyhow::anyhow!("no trunk root yet — run `stateroot snap` before parallel work")
-    })?;
+    let base = match stateroot_core::roots::snap_if_changed_explicit(
+        &ctx.cwd,
+        "cli",
+        "delegate plan launch source",
+        None,
+    )
+    .map_err(anyhow::Error::msg)?
+    {
+        stateroot_core::roots::SnapOutcome::Created(manifest, _) => manifest.id,
+        stateroot_core::roots::SnapOutcome::Unchanged { root } => root,
+    };
+    let (plan, _) = stateroot_core::plans::load(&ctx.cwd, &plan.id)
+        .ok_or_else(|| anyhow::anyhow!("plan {} disappeared during launch preparation", plan.id))?;
+    if plan.status != "approved" {
+        anyhow::bail!(
+            "plan {} is {} — approve it before running in parallel",
+            plan.id,
+            plan.status
+        );
+    }
+    if approved_plan_digest(&ctx.cwd, &plan.id)? != plan_digest {
+        anyhow::bail!(
+            "plan {} body changed during launch preparation; nothing launched",
+            plan.id
+        );
+    }
     let (fork_id, _) = stateroot_core::roots::fork_root(&ctx.cwd, &base, None, "cli")?;
     let worktree = stateroot_core::roots::managed_worktree_path(&ctx.cwd, &fork_id)?;
-    stateroot_core::roots::fork_materialize(&ctx.cwd, &fork_id, &worktree, Some(&plan.id))?;
+    stateroot_core::roots::fork_materialize_bound(
+        &ctx.cwd,
+        &fork_id,
+        &worktree,
+        Some(&plan.id),
+        Some(&plan_digest),
+    )
+    .map_err(anyhow::Error::msg)?;
+    let context = local_store::fork_context(&worktree).ok_or_else(|| {
+        anyhow::anyhow!("materialized fork context is unavailable after checkout")
+    })?;
+    if context.plan.as_deref() != Some(plan.id.as_str()) || context.parent_root != base {
+        anyhow::bail!(
+            "materialized fork does not match the bound plan/source (fork {}, root {})",
+            context.fork,
+            context.parent_root
+        );
+    }
+    let plan_revision =
+        stateroot_core::plans::revision(&ctx.cwd, &plan.id).map_err(anyhow::Error::msg)?;
+    let binding = PlanLaunchBinding {
+        plan_id: plan.id.clone(),
+        plan_digest: plan_digest.clone(),
+        plan_revision,
+        intended_root: Some(base),
+    };
+    validate_plan_launch_binding(&worktree, &binding, false)?;
     stateroot_core::plans::transition(
         &worktree,
         &plan.id,
@@ -263,7 +487,7 @@ fn spawn_plan(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
         "Execute the plan at .stateroot/plans/{}.md. Read it first. Do not re-plan.",
         plan.id
     ));
-    spawn(ctx, &launch)
+    spawn_observed(ctx, &launch, None, None, Some(binding))
 }
 
 pub fn targets(json_out: bool) -> Result<()> {
@@ -316,7 +540,14 @@ fn reassign(ctx: &Ctx, args: &DelegateArgs, id: &str, to: &str, json_out: bool) 
         prior_fork.is_none() || launch.worktree.is_some(),
         "delegation's execution checkout is unavailable; inspect its original fork"
     );
-    spawn_observed(ctx, &launch, None, Some(&record))
+    let work_dir = launch
+        .worktree
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctx.cwd.clone());
+    let plan_binding = plan_binding_from_record(&record, &work_dir)?;
+    validate_existing_plan_binding(&record, plan_binding.as_ref(), false)?;
+    spawn_observed(ctx, &launch, None, Some(&record), plan_binding)
 }
 
 /// Resolve the named harness to (id, command, delegation spec) or a loud
@@ -394,7 +625,7 @@ fn key_lock(dir: &Path, record_id: &str) -> Result<stateroot_core::safe_io::Reso
 /// The spawn path: reserve `starting` with the request fingerprint under
 /// the key lock, launch the detached worker, transition to `running`.
 fn spawn(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
-    spawn_observed(ctx, args, None, None)
+    spawn_observed(ctx, args, None, None, None)
 }
 
 /// Automatic observations use the SAME key reservation as manual delegation.
@@ -416,6 +647,17 @@ pub(crate) fn spawn_ready(
     // Equivalent trunk/fork entrypoints must fingerprint the same execution
     // directory and reserve under the same existing delegation key lock.
     launch.worktree = (target != owner_ctx.cwd).then(|| target.to_string_lossy().into_owned());
+    let plan_binding = PlanLaunchBinding {
+        plan_id: observed.id.clone(),
+        plan_digest: observed.body_digest.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "plan {} body digest is unavailable for automatic launch",
+                observed.id
+            )
+        })?,
+        plan_revision: observed.revision.clone(),
+        intended_root: observed.target_root.clone(),
+    };
     spawn_observed(
         &owner_ctx,
         &launch,
@@ -424,6 +666,7 @@ pub(crate) fn spawn_ready(
             observed,
         }),
         None,
+        Some(plan_binding),
     )
 }
 
@@ -508,6 +751,7 @@ fn spawn_observed(
     args: &DelegateArgs,
     automatic: Option<AutomaticLaunch<'_>>,
     reassignment: Option<&Value>,
+    plan_binding: Option<PlanLaunchBinding>,
 ) -> Result<i32> {
     ctx.require_project()?;
     let to = args
@@ -613,6 +857,7 @@ fn spawn_observed(
     } else {
         None
     };
+    let had_existing = existing.is_some();
     if existing.is_none() && dir.join(format!("{record_id}.json")).exists() {
         anyhow::bail!("delegation {record_id} has unreadable or unsupported evidence; preserve and reconcile it before launch");
     }
@@ -647,9 +892,13 @@ fn spawn_observed(
             );
         }
         validate_request_fork_binding(&existing, expected_fork.as_ref())?;
+        validate_existing_plan_binding(&existing, plan_binding.as_ref(), automatic.is_some())?;
         if automatic.is_some() {
             // Includes failed/lost, starting and unknown: a periodic observation
             // never authorizes another attempt, even after service restart.
+            if let Some(binding) = &plan_binding {
+                validate_plan_launch_binding(&work_dir, binding, true)?;
+            }
             return Ok(0);
         }
         if let Some(outcome) = reassigned_outcome
@@ -676,6 +925,8 @@ fn spawn_observed(
                 "command": existing.get("command"),
                 "readiness_observation": existing.get("readiness_observation"),
                 "plan_revision": existing.get("plan_revision"),
+                "plan_digest": existing.get("plan_digest"),
+                "intended_root": existing.get("intended_root"),
                 "outcome": outcome,
                 "exit_code": existing.get("exit_code").cloned().unwrap_or(Value::Null),
                 "duration_ms": existing.get("duration_ms").cloned().unwrap_or(Value::Null),
@@ -731,6 +982,9 @@ fn spawn_observed(
             !closed,
             "plan {plan} is closed; its delegation cannot be reassigned"
         );
+    }
+    if let Some(binding) = &plan_binding {
+        validate_plan_launch_binding(&work_dir, binding, had_existing)?;
     }
 
     // Recheck the exact graph/source/assignment observation while owning the
@@ -810,6 +1064,25 @@ fn spawn_observed(
     }
     if let Some(plan) = prior_plan.or(args.plan.as_deref()) {
         record["plan_id"] = json!(plan);
+    }
+    if let Some(binding) = &plan_binding {
+        record["plan_id"] = json!(binding.plan_id);
+        record["plan_digest"] = json!(binding.plan_digest);
+        record["plan_revision"] = json!(binding.plan_revision);
+        if let Some(root) = &binding.intended_root {
+            record["intended_root"] = json!(root);
+        }
+        record["execution_binding"] = json!({
+            "schema_version": "stateroot.plan-execution-binding.v1",
+            "plan_id": binding.plan_id,
+            "plan_digest": binding.plan_digest,
+            "plan_revision": binding.plan_revision,
+            "intended_root": binding.intended_root,
+            "target_checkout": work_dir.to_string_lossy(),
+            "fork": expected_fork.as_ref().map(|fork| fork.context.fork.clone()),
+            "fork_parent_root": expected_fork.as_ref().map(|fork| fork.context.parent_root.clone()),
+            "attempt": attempt,
+        });
     }
     if !retries.is_empty() {
         record["retries"] = Value::Array(retries);
@@ -979,6 +1252,7 @@ fn worker(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
         .map(|fork| fork.acquire(&ctx.cwd))
         .transpose()?;
     validate_worker_checkout(&record_root, &ctx.cwd, final_admission.as_ref())?;
+    validate_worker_plan_binding(&record_root, &ctx.cwd, captured)?;
     match result {
         Ok((id, output)) => {
             let outcome = if output.status.success() {
@@ -1179,6 +1453,7 @@ fn worker_run(
             .map(|fork| fork.acquire(&ctx.cwd))
             .transpose()?;
         let owner = validate_worker_checkout(record_root, &ctx.cwd, admission.as_ref())?;
+        validate_worker_plan_binding(record_root, &ctx.cwd, &captured)?;
         let storage = stateroot_core::build_storage::prepare_delegate_execution(
             &owner,
             &ctx.cwd,
@@ -1197,8 +1472,24 @@ fn worker_run(
     } else {
         "You can delegate independent subtasks within this limit. Verify their results before finishing."
     };
+    let checkout = stateroot_core::path_identity::native_launch_directory(
+        &stateroot_core::path_identity::resolve_existing_dir(&ctx.cwd)
+            .unwrap_or_else(|| ctx.cwd.clone()),
+    );
+    let workspace_note = if local_store::fork_context(&ctx.cwd).is_some() {
+        format!(
+            "\nExecution checkout (read, edit, and validate here): {}.\nInterpret project-relative paths and absolute paths under the plan's source checkout ({}) as belonging to this execution checkout; deliberate external references and literal fixture paths stay as written.\n",
+            checkout.display(),
+            record_root.display()
+        )
+    } else {
+        format!(
+            "\nExecution checkout (read, edit, and validate here): {}.\n",
+            checkout.display()
+        )
+    };
     let prompt = format!(
-        "{SUBAGENT_CONTRACT}{build_contract}\n{} {guidance}\n\n{task}",
+        "{SUBAGENT_CONTRACT}{build_contract}\n{} {guidance}{workspace_note}\n{task}",
         level.summary()
     );
     let home = stateroot_core::harness_install::home_dir().map_err(|e| anyhow::anyhow!(e))?;
@@ -1238,6 +1529,7 @@ fn worker_run(
             .map(|fork| fork.acquire(&ctx.cwd))
             .transpose()?;
         validate_worker_checkout(record_root, &ctx.cwd, admission.as_ref())?;
+        validate_worker_plan_binding(record_root, &ctx.cwd, &captured)?;
         attach_build_storage_locked(record_root, record_id, attempt, &disposition)
     })();
     if let Err(error) = attached {
@@ -1261,6 +1553,11 @@ fn validate_worker_reservation(
         || current["harness"].as_str() != args.to.as_deref().map(normalize_harness).as_deref()
         || current["task"].as_str() != args.task.as_deref()
         || current["fork_binding"] != captured["fork_binding"]
+        || current["plan_id"] != captured["plan_id"]
+        || current["plan_digest"] != captured["plan_digest"]
+        || current["plan_revision"] != captured["plan_revision"]
+        || current["intended_root"] != captured["intended_root"]
+        || current["execution_binding"] != captured["execution_binding"]
         || current["pid"]
             .as_u64()
             .is_some_and(|pid| pid != u64::from(std::process::id()))
@@ -1284,6 +1581,83 @@ fn validate_worker_checkout(
         anyhow::bail!("worker checkout no longer belongs to its calling project");
     }
     Ok(owner)
+}
+
+fn validate_worker_plan_binding(record_root: &Path, checkout: &Path, record: &Value) -> Result<()> {
+    if let Some(worktree) = record["worktree"].as_str() {
+        let recorded = Path::new(worktree);
+        let recorded = if recorded.is_absolute() {
+            recorded.to_path_buf()
+        } else {
+            record_root.join(recorded)
+        };
+        anyhow::ensure!(
+            stateroot_core::path_identity::same_directory(&recorded, checkout)?,
+            "worker execution checkout differs from its bound target checkout"
+        );
+    }
+    let Some(plan_id) = record["plan_id"].as_str() else {
+        return Ok(());
+    };
+    let expected_digest = record["plan_digest"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("worker plan reservation has no bound plan digest"))?;
+    let actual_digest = plan_body_digest(checkout, plan_id).map_err(|_| {
+        anyhow::anyhow!(
+            "bound plan {plan_id} is unavailable in worker checkout {}",
+            checkout.display()
+        )
+    })?;
+    anyhow::ensure!(
+        actual_digest == expected_digest,
+        "worker plan body no longer matches its reservation"
+    );
+    if let Some(fork) = local_store::fork_context(checkout) {
+        anyhow::ensure!(
+            fork.plan.as_deref() == Some(plan_id),
+            "worker fork `{}` is not bound to plan {plan_id}",
+            fork.fork
+        );
+    }
+    if let Some(expected_root) = record["intended_root"].as_str() {
+        let actual_root = stateroot_core::roots::latest_root(checkout)?
+            .ok_or_else(|| anyhow::anyhow!("worker checkout has no bound intended root"))?;
+        if actual_root != expected_root {
+            anyhow::ensure!(
+                stateroot_core::roots::lineage_contains(checkout, &actual_root, expected_root)?,
+                "worker intended root changed since reservation"
+            );
+        }
+    }
+    if let Some(binding) = record.get("execution_binding") {
+        anyhow::ensure!(
+            binding["schema_version"] == "stateroot.plan-execution-binding.v1"
+                && binding["plan_id"] == record["plan_id"]
+                && binding["plan_digest"] == record["plan_digest"]
+                && binding["plan_revision"] == record["plan_revision"]
+                && record["plan_revision"].is_string()
+                && !record["plan_revision"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .is_empty()
+                && binding["intended_root"] == record["intended_root"]
+                && binding["attempt"] == record["attempt"],
+            "worker execution binding differs from its reservation"
+        );
+        if let Some(target) = binding["target_checkout"].as_str() {
+            let target = Path::new(target);
+            let target = if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                record_root.join(target)
+            };
+            anyhow::ensure!(
+                stateroot_core::path_identity::same_directory(&target, checkout)?,
+                "worker checkout differs from its execution binding target"
+            );
+        }
+    }
+    Ok(())
 }
 
 // Caller owns the existing delegation key and, for forks, operation guard.

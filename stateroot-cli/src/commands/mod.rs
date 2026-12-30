@@ -41,6 +41,7 @@ pub mod mcp;
 mod mcp_catalog;
 mod mcp_client;
 pub mod mcp_code;
+mod mcp_operation;
 pub mod mcp_proxy;
 pub mod mcp_stdio;
 mod mcp_usage;

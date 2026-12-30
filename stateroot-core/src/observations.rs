@@ -515,7 +515,14 @@ fn retain_local_payload(project_dir: &Path, payload: &Value) -> Result<SourceRef
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&dir)?;
+                safe_io::create_dir_all_retrying(&dir)?;
+                let metadata = std::fs::symlink_metadata(&dir)?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(CaptureError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "local capture directory is not a real directory",
+                    )));
+                }
             }
             Err(error) => return Err(CaptureError::Io(error)),
         }
@@ -603,7 +610,15 @@ fn acquire_segment_lock(segment: &Path) -> Result<safe_io::ResourceLock, Capture
 /// never acknowledged before its record is durable.
 pub fn capture(project_dir: &Path, req: CaptureRequest) -> Result<CaptureOutcome, CaptureError> {
     let dir = segments_dir(project_dir);
-    std::fs::create_dir_all(&dir)?;
+    safe_io::create_dir_all_retrying(&dir).map_err(|error| {
+        CaptureError::Io(std::io::Error::new(
+            error.kind(),
+            format!(
+                "prepare observation segment directory {}: {error}",
+                dir.display()
+            ),
+        ))
+    })?;
     let file = segment_file(&req.harness, req.session_id.as_deref());
     let segment = dir.join(&file);
     let _lock = acquire_segment_lock(&segment)?;

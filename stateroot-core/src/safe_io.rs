@@ -43,6 +43,45 @@ fn is_transient_sharing(err: &std::io::Error) -> bool {
     }
 }
 
+/// Windows can briefly surface PATH_NOT_FOUND / sharing failures while a
+/// competing writer or scanner holds a freshly created lock/temp path. Retry
+/// only these bounded classes, and name the operation/path if they persist so
+/// a real permission or missing-path error is never hidden as contention.
+#[cfg(windows)]
+fn is_transient_lock_fs(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(3 | 5 | 32 | 33))
+}
+
+#[cfg(not(windows))]
+fn is_transient_lock_fs(_: &std::io::Error) -> bool {
+    false
+}
+
+fn lock_fs_retry<T>(
+    operation: &str,
+    path: &Path,
+    mut action: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut attempt = 0u32;
+    loop {
+        match action() {
+            Ok(value) => return Ok(value),
+            Err(err) if is_transient_lock_fs(&err) => {
+                if attempt < 4 {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt) * 10));
+                } else {
+                    return Err(std::io::Error::new(
+                        err.kind(),
+                        format!("{operation} {}: {err}", path.display()),
+                    ));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Replace `path` with `bytes` atomically (checked): temp in the same
 /// directory, flush+sync, replace, sync the parent directory. On failure the
 /// temp is removed best-effort and the error propagates — a reader never
@@ -103,6 +142,12 @@ pub fn atomic_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Create a directory while riding out bounded Windows directory-creation
+/// races; permanent errors are returned with the operation and path named.
+pub(crate) fn create_dir_all_retrying(path: &Path) -> std::io::Result<()> {
+    lock_fs_retry("create directory", path, || fs::create_dir_all(path))
 }
 
 /// Recognize the sibling filenames used while atomic_replace publishes a file.
@@ -654,7 +699,7 @@ impl ResourceLock {
     ) -> Result<Self, LockError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            lock_fs_retry("create lock parent", parent, || fs::create_dir_all(parent))?;
         }
         let mut last_owner: Option<LockOwner> = None;
         // Platform identity initialization may invoke a native registry query;
@@ -671,25 +716,29 @@ impl ResourceLock {
             temp
         };
         for attempt in 0..tries.max(1) {
-            let Some(guard) = MutationGuard::acquire(&path, false)? else {
+            let Some(guard) = lock_fs_retry("open lock guard", &path, || {
+                MutationGuard::acquire(&path, false)
+            })?
+            else {
                 std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
                 continue;
             };
-            let exists = match fs::symlink_metadata(&path) {
-                // On Windows, opening a directory for an exclusive file
-                // creation was a permission error, not lock contention.
-                #[cfg(windows)]
-                Ok(metadata) if metadata.is_dir() => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "lock path is a directory",
-                    )
-                    .into());
-                }
-                Ok(_) => true,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-                Err(err) => return Err(err.into()),
-            };
+            let exists =
+                match lock_fs_retry("inspect lock path", &path, || fs::symlink_metadata(&path)) {
+                    // On Windows, opening a directory for an exclusive file
+                    // creation was a permission error, not lock contention.
+                    #[cfg(windows)]
+                    Ok(metadata) if metadata.is_dir() => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "lock path is a directory",
+                        )
+                        .into());
+                    }
+                    Ok(_) => true,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(err) => return Err(err.into()),
+                };
             let reclaim = if exists && attempt % 8 == 0 {
                 last_owner = read_lock_owner(&path);
                 last_owner.as_ref().is_some_and(|prior| {
@@ -699,14 +748,14 @@ impl ResourceLock {
                 false
             };
             if reclaim {
-                match fs::remove_file(&path) {
+                match lock_fs_retry("remove stale lock", &path, || fs::remove_file(&path)) {
                     Ok(()) => {}
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                     Err(err) => return Err(err.into()),
                 }
             }
             if !exists || reclaim {
-                match publish_new(&path, &body, &temp) {
+                match lock_fs_retry("publish lock", &path, || publish_new(&path, &body, &temp)) {
                     Ok(()) => {
                         return Ok(Self {
                             path,
@@ -1032,6 +1081,73 @@ mod tests {
             Err(LockError::Io(_))
         ));
         assert_eq!(fs::read(parent).unwrap(), b"intact");
+    }
+
+    #[test]
+    fn lock_fs_retry_does_not_retry_non_transient_failures() {
+        let path = Path::new("lock-path");
+        let mut attempts = 0;
+        let err = lock_fs_retry::<()>("publish lock", path, || {
+            attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "exists",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lock_path_race_retries_are_bounded_and_persistent_errors_visible() {
+        let path = Path::new(r"C:\lock\path");
+        let mut attempts = 0;
+        lock_fs_retry("open lock guard", path, || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::from_raw_os_error(3))
+            } else {
+                Ok(())
+            }
+        })
+        .expect("transient path race recovers");
+        assert_eq!(attempts, 3);
+
+        let mut attempts = 0;
+        let err = lock_fs_retry::<()>("open lock guard", path, || {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(3))
+        })
+        .expect_err("persistent path error remains visible");
+        assert_eq!(attempts, 5, "one attempt plus four bounded retries");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        let message = err.to_string();
+        assert!(
+            message.contains("open lock guard")
+                && message.contains(r"C:\lock\path")
+                && message.contains("os error 3"),
+            "{message}"
+        );
+
+        let mut attempts = 0;
+        let err = lock_fs_retry::<()>("create lock parent", path, || {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(5))
+        })
+        .expect_err("persistent permission error remains visible");
+        assert_eq!(attempts, 5, "permission errors are bounded, never hidden");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("os error 5"), "{err}");
+
+        let mut attempts = 0;
+        lock_fs_retry::<()>("publish lock", path, || {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(183))
+        })
+        .expect_err("AlreadyExists is publication contention, not a path race");
+        assert_eq!(attempts, 1);
     }
 
     #[test]

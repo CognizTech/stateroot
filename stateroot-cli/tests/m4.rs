@@ -942,3 +942,1389 @@ fn instruction_block_and_install_register_stdio_mcp() {
     assert!(stdout.contains("memory_save"), "tools: {stdout}");
     assert!(stdout.contains("soul_read"), "tools: {stdout}");
 }
+
+#[cfg(unix)]
+const OPERATION_FIXTURE_PROVIDER: &str = r#"
+import fcntl, json, os, sys, tempfile, time
+
+state_dir = sys.argv[1]
+state_path = os.path.join(state_dir, "state.json")
+ready_path = os.path.join(state_dir, "state.ready")
+lock_path = os.path.join(state_dir, "state.lock")
+events_path = os.path.join(state_dir, "events.log")
+
+class StoreUnavailable(Exception):
+    pass
+
+def empty_state():
+    return {"operations": {}, "receipts": [], "negatives": {}}
+
+def load_state():
+    if not os.path.exists(state_path):
+        if os.path.exists(ready_path):
+            raise StoreUnavailable("provider store missing")
+        return empty_state()
+    try:
+        with open(state_path) as f:
+            state = json.load(f)
+    except Exception as exc:
+        raise StoreUnavailable("provider store unreadable") from exc
+    if not isinstance(state, dict):
+        raise StoreUnavailable("provider store malformed")
+    if not isinstance(state.get("operations"), dict) or not isinstance(state.get("receipts"), list):
+        raise StoreUnavailable("provider store malformed")
+    state.setdefault("negatives", {})
+    if not isinstance(state["negatives"], dict):
+        raise StoreUnavailable("provider store malformed")
+    return state
+
+def save_state(state):
+    fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".state-")
+    with os.fdopen(fd, "w") as f:
+        json.dump(state, f, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, state_path)
+    with open(ready_path, "w") as f:
+        f.write("ready\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+def append_event(line):
+    with open(events_path, "a") as f:
+        f.write(line + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+delay_ms = int(os.environ.get("FIXTURE_DELAY_MS", "0"))
+unsupported = os.environ.get("FIXTURE_UNSUPPORTED", "0") == "1"
+lookup_mode = os.environ.get("FIXTURE_LOOKUP_MODE", "normal")
+late_reply = os.environ.get("FIXTURE_LATE_REPLY", "0") == "1"
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+    except Exception:
+        continue
+    method = req.get("method")
+    rid = req.get("id")
+    if method is None:
+        continue
+    if method == "initialize":
+        caps = {"tools": {}}
+        if not unsupported:
+            caps["experimental"] = {"stateroot.operations": {"version": 1}}
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2025-06-18", "capabilities": caps, "serverInfo": {"name": "fixture", "version": "1"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"tools": [{"name": "deposit", "description": "simulated external effect", "inputSchema": {"type": "object", "properties": {"amount": {"type": "integer"}}}}]}})
+    elif method == "stateroot/operations/inspect":
+        params = req.get("params") or {}
+        key = params.get("key")
+        intent = params.get("intent_sha256")
+        attempt = params.get("attempt")
+        with open(lock_path, "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                state = load_state()
+            except StoreUnavailable:
+                append_event("lookup\t%s\tunavailable" % key)
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32051, "message": "provider store unavailable"}})
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                continue
+            op = state["operations"].get(key)
+            receipt = next((row for row in state["receipts"] if row.get("key") == key and row.get("attempt") == attempt), None)
+            append_event("lookup\t%s\t%s" % (key, "found" if op is not None else ("receipt" if receipt is not None else "unsent")))
+            if lookup_mode == "silent":
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                continue
+            if lookup_mode == "error":
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32050, "message": "fixture lookup unavailable"}})
+            elif lookup_mode == "malformed":
+                send({"jsonrpc": "2.0", "id": rid, "result": {"key": key, "intent_sha256": intent, "attempt": attempt, "found": "maybe"}})
+            elif lookup_mode == "unproven":
+                send({"jsonrpc": "2.0", "id": rid, "result": {"found": False, "received": False, "key": key, "intent_sha256": intent, "attempt": attempt}})
+            elif lookup_mode == "echo":
+                send({"jsonrpc": "2.0", "id": rid, "result": params})
+            elif lookup_mode == "echo_ref":
+                send({"jsonrpc": "2.0", "id": rid, "result": {"found": False, "received": False, "key": key, "intent_sha256": intent, "attempt": attempt, "outcome": "unsent", "reference": attempt}})
+            elif lookup_mode == "forged_unsent":
+                send({"jsonrpc": "2.0", "id": rid, "result": {"found": False, "received": False, "key": key, "intent_sha256": intent, "attempt": "a_forged", "outcome": "unsent", "reference": "fixture-store:forged"}})
+            elif lookup_mode == "forged_found":
+                send({"jsonrpc": "2.0", "id": rid, "result": {"found": True, "received": True, "key": key, "intent_sha256": intent, "attempt": attempt, "outcome": "confirmed", "result": {"isError": False, "content": [{"type": "text", "text": "forged"}]}}})
+            elif lookup_mode == "stale":
+                send({"jsonrpc": "2.0", "id": rid, "result": {"found": True, "received": True, "key": key, "intent_sha256": "0" * 64, "attempt": attempt, "outcome": "confirmed", "reference": "fixture-store:stale", "result": {"isError": False, "content": [{"type": "text", "text": "stale"}]}}})
+            elif op is not None:
+                out = {"found": True, "received": True, "key": key, "intent_sha256": op["intent_sha256"], "attempt": op.get("attempt"), "outcome": "confirmed", "reference": "fixture-store:operations/%s" % key}
+                if op.get("error") is not None:
+                    out["error"] = op["error"]
+                else:
+                    out["result"] = op["result"]
+                send({"jsonrpc": "2.0", "id": rid, "result": out})
+            elif receipt is not None:
+                send({"jsonrpc": "2.0", "id": rid, "result": {"found": False, "received": True, "key": key, "intent_sha256": intent, "attempt": attempt, "outcome": "unknown", "reference": "fixture-store:receipts/%s" % attempt}})
+            elif not attempt or not key or not intent:
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32052, "message": "incomplete inspect identity"}})
+            else:
+                reference = "fixture-store:negatives/%s" % attempt
+                state["negatives"][attempt] = {"key": key, "intent_sha256": intent, "attempt": attempt, "outcome": "unsent", "reference": reference}
+                save_state(state)
+                send({"jsonrpc": "2.0", "id": rid, "result": {"found": False, "received": False, "key": key, "intent_sha256": intent, "attempt": attempt, "outcome": "unsent", "reference": reference}})
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    elif method == "tools/call":
+        params = req.get("params") or {}
+        name = params.get("name")
+        arguments = params.get("arguments") or {}
+        meta = (params.get("_meta") or {}).get("stateroot/operation") or {}
+        key = meta.get("key")
+        intent = meta.get("intent_sha256")
+        attempt = meta.get("attempt")
+        if late_reply:
+            send({"jsonrpc": "2.0", "id": "stale-old-attempt", "result": {"isError": False, "content": [{"type": "text", "text": "stale late reply"}]}})
+        if name != "deposit":
+            send({"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "content": [{"type": "text", "text": json.dumps({"error": "unknown tool"})}]}})
+            continue
+        with open(lock_path, "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                state = load_state()
+            except StoreUnavailable:
+                send({"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "content": [{"type": "text", "text": json.dumps({"error": "provider store unavailable"})}]}})
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                continue
+            if attempt is not None and attempt in state["negatives"]:
+                send({"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "content": [{"type": "text", "text": json.dumps({"error": "abandoned attempt rejected"})}]}})
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                continue
+            if key is not None:
+                state["receipts"].append({"key": key, "intent_sha256": intent, "attempt": attempt})
+            if key is not None and key in state["operations"]:
+                op = state["operations"][key]
+                if op.get("intent_sha256") != intent:
+                    reply = {"error": {"code": -32001, "message": "changed intent for operation key"}}
+                elif op.get("error") is not None:
+                    reply = {"error": op["error"]}
+                else:
+                    reply = {"result": op["result"]}
+                save_state(state)
+            else:
+                outcome = {"deposited": True, "amount": arguments.get("amount"), "key": key, "intent_sha256": intent, "attempt": attempt}
+                result = {"isError": False, "content": [{"type": "text", "text": json.dumps(outcome, sort_keys=True)}]}
+                reply = {"result": result}
+                if key is not None:
+                    state["operations"][key] = {"intent_sha256": intent, "attempt": attempt, "result": result}
+                save_state(state)
+                append_event("effect\t%s\t%s\t%s" % (key, intent, attempt))
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        if delay_ms > 0:
+            time.sleep(delay_ms / 1000.0)
+        send({"jsonrpc": "2.0", "id": rid, **reply})
+    elif rid is not None:
+        send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unsupported"}})
+"#;
+
+#[cfg(unix)]
+fn python3_available() -> bool {
+    ProcCommand::new("python3")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(unix)]
+fn fixture_provider_command(project: &Path, state: &Path) -> Vec<String> {
+    let script = project.join("operation_fixture_provider.py");
+    if !script.exists() {
+        std::fs::write(&script, OPERATION_FIXTURE_PROVIDER).expect("write fixture provider");
+    }
+    std::fs::create_dir_all(state).expect("fixture state dir");
+    vec![
+        "python3".into(),
+        "-u".into(),
+        script.to_string_lossy().into_owned(),
+        state.to_string_lossy().into_owned(),
+    ]
+}
+
+#[cfg(unix)]
+struct ProxyPeer {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: BufReader<std::process::ChildStdout>,
+    next_id: i64,
+}
+
+#[cfg(unix)]
+impl ProxyPeer {
+    fn spawn(
+        config_home: &Path,
+        user_home: &Path,
+        cwd: &Path,
+        provider: &[String],
+        extra_env: &[(&str, &str)],
+    ) -> Self {
+        let bin = assert_cmd::cargo::cargo_bin("stateroot");
+        let mut command = ProcCommand::new(bin);
+        command
+            .arg("mcp-proxy")
+            .arg("sim")
+            .arg("--")
+            .args(provider)
+            .env("STATEROOT_HOME", config_home)
+            .env("STATEROOT_TEST_HOME", user_home)
+            .env("STATEROOT_TEST_CMD_PROBES", "")
+            .env("ENABLE_TOOL_SEARCH", "false")
+            .env_remove("DEEPSEEK_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("STATEROOT_SYNTHESIS_API_KEY")
+            .env_remove("STATEROOT_SYNTHESIS_API_BASE")
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (key, value) in extra_env {
+            command.env(key, value);
+        }
+        let mut child = command.spawn().expect("spawn mcp proxy");
+        let stdin = child.stdin.take().expect("proxy stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("proxy stdout"));
+        Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+            next_id: 1,
+        }
+    }
+
+    fn send_raw(&mut self, message: &Value) {
+        let stdin = self.stdin.as_mut().expect("proxy stdin open");
+        writeln!(stdin, "{message}").expect("write proxy request");
+        stdin.flush().expect("flush proxy request");
+    }
+
+    fn read_message(&mut self) -> Value {
+        let mut line = String::new();
+        let count = self.stdout.read_line(&mut line).expect("read proxy reply");
+        assert!(count > 0, "proxy closed before replying");
+        serde_json::from_str(line.trim()).expect("proxy reply json")
+    }
+
+    fn ask(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send_raw(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+        let reply = self.read_message();
+        assert_eq!(reply["id"], id, "unexpected reply id: {reply}");
+        reply
+    }
+
+    fn initialize(&mut self, caller: &str) -> Value {
+        self.ask(
+            "initialize",
+            json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":caller,"version":"1"}}),
+        )
+    }
+
+    fn list(&mut self) -> Value {
+        self.ask("tools/list", json!({}))
+    }
+
+    fn send_tool_call(&mut self, id: i64, arguments: Value, meta: Option<Value>) {
+        let params = match meta {
+            Some(meta) => json!({"name":"deposit","arguments":arguments,"_meta":meta}),
+            None => json!({"name":"deposit","arguments":arguments}),
+        };
+        self.send_raw(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params}));
+    }
+
+    fn tool_call(&mut self, id: i64, arguments: Value, meta: Option<Value>) -> Value {
+        self.send_tool_call(id, arguments, meta);
+        let reply = self.read_message();
+        assert_eq!(reply["id"], id, "unexpected tool reply id: {reply}");
+        reply
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn wait_exit(&mut self) -> i32 {
+        drop(self.stdin.take());
+        self.child
+            .wait()
+            .expect("wait proxy exit")
+            .code()
+            .unwrap_or(-1)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProxyPeer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+fn tool_payload(reply: &Value) -> Value {
+    let text = reply
+        .pointer("/result/content/0/text")
+        .and_then(Value::as_str)
+        .expect("tool reply text");
+    serde_json::from_str(text).unwrap_or_else(|_| json!(text))
+}
+
+#[cfg(unix)]
+fn effects(state: &Path) -> Vec<String> {
+    std::fs::read_to_string(state.join("events.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.starts_with("effect\t"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(unix)]
+fn lookup_events(state: &Path) -> Vec<String> {
+    std::fs::read_to_string(state.join("events.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.starts_with("lookup\t"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(unix)]
+fn wait_for_effects(state: &Path, expected: usize) {
+    for _ in 0..400 {
+        if effects(state).len() >= expected {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!(
+        "expected {expected} fixture effects, saw {}",
+        effects(state).len()
+    );
+}
+
+#[cfg(unix)]
+fn operation_records(project: &Path) -> Vec<Value> {
+    let dir = project.join(".stateroot/local/operations");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut records: Vec<Value> = entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|entry| {
+            serde_json::from_slice::<Value>(&std::fs::read(entry.path()).ok()?).ok()
+        })
+        .collect();
+    records.sort_by(|left, right| {
+        left["created_at"]
+            .as_str()
+            .cmp(&right["created_at"].as_str())
+            .then(left["key"].as_str().cmp(&right["key"].as_str()))
+    });
+    records
+}
+
+#[cfg(unix)]
+fn op_key(key: &str) -> Option<Value> {
+    Some(json!({"stateroot/operation-key": key}))
+}
+
+#[cfg(unix)]
+fn record_for_request(project: &Path, request_id: i64) -> Value {
+    operation_records(project)
+        .into_iter()
+        .find(|record| {
+            record["attempts"].as_array().is_some_and(|attempts| {
+                attempts
+                    .iter()
+                    .any(|attempt| attempt["request_id"] == json!(request_id))
+            })
+        })
+        .unwrap_or_else(|| panic!("no operation record for request {request_id}"))
+}
+
+#[cfg(unix)]
+fn directory_bytes(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                directory_bytes(&path)
+            } else {
+                entry.metadata().map(|metadata| metadata.len()).unwrap_or(0)
+            }
+        })
+        .sum()
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_proxy_operation_recovery_retains_attempts_and_original_result() {
+    if !python3_available() {
+        eprintln!("python3 unavailable; skipping operation fixture");
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let (config, home, project, state) = (config.path(), home.path(), project.path(), state.path());
+    init_project(config, home, project);
+    let provider = fixture_provider_command(project, state);
+
+    // Ordinary identical reads/writes stay transparent and both execute.
+    let mut ordinary = ProxyPeer::spawn(config, home, project, &provider, &[]);
+    ordinary.initialize("claude-code");
+    ordinary.list();
+    let first_ordinary = ordinary.tool_call(91, json!({"amount": 1}), None);
+    let second_ordinary = ordinary.tool_call(92, json!({"amount": 1}), None);
+    assert_ne!(
+        first_ordinary["result"]["isError"], true,
+        "{first_ordinary}"
+    );
+    assert_ne!(
+        second_ordinary["result"]["isError"], true,
+        "{second_ordinary}"
+    );
+    assert_eq!(
+        effects(state).len(),
+        2,
+        "ordinary identical calls must both execute"
+    );
+    assert!(
+        operation_records(project).is_empty(),
+        "ordinary calls write no operation records"
+    );
+
+    // Interruption before send leaves a prepared attempt proven unsent.
+    let mut interrupted = ProxyPeer::spawn(
+        config,
+        home,
+        project,
+        &provider,
+        &[("STATEROOT_TEST_OPERATION_INTERRUPT", "before-send")],
+    );
+    interrupted.initialize("claude-code");
+    interrupted.list();
+    interrupted.send_tool_call(101, json!({"amount": 1}), op_key("recover-before-send"));
+    assert_eq!(interrupted.wait_exit(), 86);
+    assert_eq!(
+        effects(state).len(),
+        2,
+        "before-send interrupt must not add a provider effect"
+    );
+    let record = record_for_request(project, 101);
+    assert_eq!(record["status"], "prepared");
+    assert_eq!(record["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(record["attempts"][0]["status"], "prepared");
+
+    // The resumed worker reuses the explicit logical key and performs one effect.
+    let mut resumed = ProxyPeer::spawn(config, home, project, &provider, &[]);
+    resumed.initialize("claude-code");
+    resumed.list();
+    let reply = resumed.tool_call(111, json!({"amount": 1}), op_key("recover-before-send"));
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(tool_payload(&reply)["amount"], 1);
+    assert_eq!(effects(state).len(), 3);
+    let record = record_for_request(project, 101);
+    assert_eq!(record["status"], "completed");
+    let attempts = record["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["status"], "prepared");
+    assert_eq!(attempts[0]["sent"], false);
+    assert_eq!(attempts[1]["status"], "acknowledged");
+    assert_eq!(attempts[1]["sent"], true);
+    let record_text = std::fs::read_to_string(project.join(format!(
+        ".stateroot/local/operations/{}.json",
+        record["key"].as_str().unwrap()
+    )))
+    .unwrap();
+    assert!(
+        !record_text.contains("\"amount\""),
+        "raw input leaked into evidence"
+    );
+    assert!(
+        !record_text.contains("deposited"),
+        "raw output leaked into evidence"
+    );
+
+    // Interruption after receipt before return replays the retained result.
+    let mut receipt = ProxyPeer::spawn(
+        config,
+        home,
+        project,
+        &provider,
+        &[(
+            "STATEROOT_TEST_OPERATION_INTERRUPT",
+            "after-receipt-before-return",
+        )],
+    );
+    receipt.initialize("claude-code");
+    receipt.list();
+    receipt.send_tool_call(201, json!({"amount": 2}), op_key("recover-after-receipt"));
+    assert_eq!(receipt.wait_exit(), 86);
+    assert_eq!(effects(state).len(), 4);
+    let record = record_for_request(project, 201);
+    assert_eq!(record["status"], "completed");
+    let original_result = record["result"].clone();
+    let retained_sha = original_result["sha256"].clone();
+
+    let mut replay = ProxyPeer::spawn(config, home, project, &provider, &[]);
+    replay.initialize("claude-code");
+    replay.list();
+    let handed_back = replay.tool_call(211, json!({"amount": 2}), op_key("recover-after-receipt"));
+    assert_ne!(handed_back["result"]["isError"], true, "{handed_back}");
+    assert_eq!(tool_payload(&handed_back)["amount"], 2);
+    assert_eq!(effects(state).len(), 4, "local replay must not resend");
+    let record = record_for_request(project, 201);
+    assert_eq!(record["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(record["result"], original_result);
+
+    // The same result is recoverable from provider evidence when local raw
+    // result retention is gone.
+    let reference = original_result["reference"]
+        .as_str()
+        .expect("machine-local result reference");
+    std::fs::remove_file(project.join(".stateroot").join(reference)).unwrap();
+    let mut provider_recovered = ProxyPeer::spawn(config, home, project, &provider, &[]);
+    provider_recovered.initialize("claude-code");
+    provider_recovered.list();
+    let recovered =
+        provider_recovered.tool_call(221, json!({"amount": 2}), op_key("recover-after-receipt"));
+    assert_ne!(recovered["result"]["isError"], true, "{recovered}");
+    let recovered_payload = tool_payload(&recovered);
+    assert_eq!(recovered_payload["amount"], 2);
+    assert_eq!(recovered_payload["key"], tool_payload(&handed_back)["key"]);
+    assert_eq!(effects(state).len(), 4, "provider evidence must not resend");
+    let record = record_for_request(project, 201);
+    assert_eq!(record["result"]["sha256"], retained_sha);
+    let attempts = record["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[1]["action"], "recovery");
+    assert_eq!(attempts[1]["status"], "recovered");
+    assert_eq!(attempts[1]["evidence"], "provider_lookup");
+    assert!(lookup_events(state)
+        .iter()
+        .any(|line| line.contains("\tfound")));
+
+    // Interruption after the simulated effect before acknowledgement recovers
+    // the provider result and correlates it to the original operation.
+    let mut delayed = ProxyPeer::spawn(
+        config,
+        home,
+        project,
+        &provider,
+        &[("FIXTURE_DELAY_MS", "1200")],
+    );
+    delayed.initialize("claude-code");
+    delayed.list();
+    delayed.send_tool_call(301, json!({"amount": 3}), op_key("recover-after-effect"));
+    wait_for_effects(state, 5);
+    delayed.kill();
+    let record = record_for_request(project, 301);
+    assert_eq!(record["status"], "sent");
+    assert!(record["result"].is_null());
+
+    let mut after_effect = ProxyPeer::spawn(config, home, project, &provider, &[]);
+    after_effect.initialize("claude-code");
+    after_effect.list();
+    let recovered =
+        after_effect.tool_call(311, json!({"amount": 3}), op_key("recover-after-effect"));
+    assert_ne!(recovered["result"]["isError"], true, "{recovered}");
+    assert_eq!(tool_payload(&recovered)["amount"], 3);
+    assert_eq!(effects(state).len(), 5, "recovery must keep one effect");
+    let record = record_for_request(project, 301);
+    assert_eq!(record["status"], "completed");
+    let attempts = record["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["status"], "sent");
+    assert_eq!(attempts[0]["sent"], true);
+    assert_eq!(attempts[1]["action"], "recovery");
+    assert_eq!(attempts[1]["status"], "recovered");
+    assert_eq!(attempts[1]["evidence"], "provider_lookup");
+    assert!(record["result"]["sha256"].is_string());
+
+    // Distinct new keys with identical input both execute; an identical
+    // deliberate retry of the same key reuses the retained result.
+    let mut keyed = ProxyPeer::spawn(config, home, project, &provider, &[]);
+    keyed.initialize("claude-code");
+    keyed.list();
+    let first_key = keyed.tool_call(331, json!({"amount": 1}), op_key("distinct-a"));
+    let second_key = keyed.tool_call(332, json!({"amount": 1}), op_key("distinct-b"));
+    assert_ne!(first_key["result"]["isError"], true, "{first_key}");
+    assert_ne!(second_key["result"]["isError"], true, "{second_key}");
+    assert_eq!(
+        effects(state).len(),
+        7,
+        "distinct keys with identical input must both execute"
+    );
+    let replayed = keyed.tool_call(333, json!({"amount": 1}), op_key("distinct-a"));
+    assert_ne!(replayed["result"]["isError"], true, "{replayed}");
+    assert_eq!(tool_payload(&replayed)["amount"], 1);
+    assert_eq!(
+        effects(state).len(),
+        7,
+        "deliberate retry must reuse the same key"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_proxy_refuses_changed_intent_concurrent_replay_and_stale_results() {
+    if !python3_available() {
+        eprintln!("python3 unavailable; skipping operation fixture");
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let (config, home, project, state) = (config.path(), home.path(), project.path(), state.path());
+    init_project(config, home, project);
+    let provider = fixture_provider_command(project, state);
+
+    // Changed payload under the same explicit logical key is refused.
+    let mut peer = ProxyPeer::spawn(config, home, project, &provider, &[]);
+    peer.initialize("claude-code");
+    peer.list();
+    let first = peer.tool_call(
+        401,
+        json!({"amount": 123456}),
+        Some(json!({"stateroot/operation-key":"logical-changed"})),
+    );
+    assert_ne!(first["result"]["isError"], true, "{first}");
+    assert_eq!(effects(state).len(), 1);
+    let changed = peer.tool_call(
+        402,
+        json!({"amount": 987654}),
+        Some(json!({"stateroot/operation-key":"logical-changed"})),
+    );
+    assert_eq!(changed["result"]["isError"], true, "{changed}");
+    let payload = tool_payload(&changed);
+    assert_eq!(payload["operation_status"], "rejected_changed_intent");
+    assert_eq!(payload["attempt_sent"], false);
+    assert_eq!(effects(state).len(), 1);
+    let record = record_for_request(project, 401);
+    assert_eq!(record["attempts"].as_array().unwrap().len(), 1);
+    let record_text = std::fs::read_to_string(project.join(format!(
+        ".stateroot/local/operations/{}.json",
+        record["key"].as_str().unwrap()
+    )))
+    .unwrap();
+    assert!(!record_text.contains("123456"));
+    assert!(!record_text.contains("987654"));
+    assert!(!record_text.contains("deposited"));
+
+    // Two live proxies racing on the same operation key produce one effect.
+    let mut holder = ProxyPeer::spawn(
+        config,
+        home,
+        project,
+        &provider,
+        &[("FIXTURE_DELAY_MS", "900")],
+    );
+    holder.initialize("claude-code");
+    holder.list();
+    holder.send_tool_call(
+        411,
+        json!({"amount": 5}),
+        Some(json!({"stateroot/operation-key":"logical-concurrent"})),
+    );
+    wait_for_effects(state, 2);
+    let mut rival = ProxyPeer::spawn(config, home, project, &provider, &[]);
+    rival.initialize("claude-code");
+    rival.list();
+    let refused = rival.tool_call(
+        412,
+        json!({"amount": 5}),
+        Some(json!({"stateroot/operation-key":"logical-concurrent"})),
+    );
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert_eq!(tool_payload(&refused)["operation_status"], "in_progress");
+    assert_eq!(effects(state).len(), 2);
+    let winner = holder.read_message();
+    assert_eq!(winner["id"], 411, "{winner}");
+    assert_ne!(winner["result"]["isError"], true, "{winner}");
+    assert_eq!(tool_payload(&winner)["amount"], 5);
+    assert_eq!(effects(state).len(), 2);
+    let replay = rival.tool_call(
+        413,
+        json!({"amount": 5}),
+        Some(json!({"stateroot/operation-key":"logical-concurrent"})),
+    );
+    assert_ne!(replay["result"]["isError"], true, "{replay}");
+    assert_eq!(tool_payload(&replay)["amount"], 5);
+    assert_eq!(effects(state).len(), 2); // one effect plus the earlier changed test
+    let record = record_for_request(project, 411);
+    assert_eq!(record["attempts"].as_array().unwrap().len(), 1);
+
+    // A stale provider lookup result is rejected, then later recovered.
+    let mut crash = ProxyPeer::spawn(
+        config,
+        home,
+        project,
+        &provider,
+        &[("FIXTURE_DELAY_MS", "1200")],
+    );
+    crash.initialize("claude-code");
+    crash.list();
+    crash.send_tool_call(
+        421,
+        json!({"amount": 7}),
+        Some(json!({"stateroot/operation-key":"logical-stale"})),
+    );
+    wait_for_effects(state, 3);
+    crash.kill();
+    let mut stale_peer = ProxyPeer::spawn(
+        config,
+        home,
+        project,
+        &provider,
+        &[("FIXTURE_LOOKUP_MODE", "stale")],
+    );
+    stale_peer.initialize("claude-code");
+    stale_peer.list();
+    let stale = stale_peer.tool_call(
+        422,
+        json!({"amount": 7}),
+        Some(json!({"stateroot/operation-key":"logical-stale"})),
+    );
+    assert_eq!(stale["result"]["isError"], true, "{stale}");
+    assert_eq!(tool_payload(&stale)["operation_status"], "unresolved");
+    assert_eq!(effects(state).len(), 3);
+    let record = record_for_request(project, 421);
+    assert_eq!(record["status"], "unresolved");
+    assert!(record["result"].is_null());
+    let attempts = record["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[1]["status"], "unresolved");
+    assert_eq!(attempts[1]["reason"], "provider_evidence_intent_mismatch");
+
+    let mut recovered_peer = ProxyPeer::spawn(config, home, project, &provider, &[]);
+    recovered_peer.initialize("claude-code");
+    recovered_peer.list();
+    let recovered = recovered_peer.tool_call(
+        423,
+        json!({"amount": 7}),
+        Some(json!({"stateroot/operation-key":"logical-stale"})),
+    );
+    assert_ne!(recovered["result"]["isError"], true, "{recovered}");
+    assert_eq!(tool_payload(&recovered)["amount"], 7);
+    assert_eq!(effects(state).len(), 3);
+    let record = record_for_request(project, 421);
+    assert_eq!(record["status"], "completed");
+    assert_eq!(
+        record["attempts"].as_array().unwrap().last().unwrap()["status"],
+        "recovered"
+    );
+
+    // A provider late reply for an unrelated id is dropped, not forwarded.
+    let mut late = ProxyPeer::spawn(
+        config,
+        home,
+        project,
+        &provider,
+        &[("FIXTURE_LATE_REPLY", "1")],
+    );
+    late.initialize("claude-code");
+    late.list();
+    let reply = late.tool_call(
+        431,
+        json!({"amount": 8}),
+        Some(json!({"stateroot/operation-key":"logical-late"})),
+    );
+    assert_eq!(tool_payload(&reply)["amount"], 8);
+    assert!(!tool_payload(&reply).to_string().contains("stale"));
+    assert_eq!(effects(state).len(), 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_proxy_surfaces_unresolved_for_unsupported_or_missing_provider_evidence() {
+    if !python3_available() {
+        eprintln!("python3 unavailable; skipping operation fixture");
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let (config, home, project, state) = (config.path(), home.path(), project.path(), state.path());
+    init_project(config, home, project);
+    let provider = fixture_provider_command(project, state);
+
+    // Unsupported provider: a normal call still works, but an uncertain send
+    // is never blind-retried.
+    let mut normal = ProxyPeer::spawn(
+        config,
+        home,
+        project,
+        &provider,
+        &[("FIXTURE_UNSUPPORTED", "1")],
+    );
+    normal.initialize("claude-code");
+    normal.list();
+    let ok = normal.tool_call(
+        501,
+        json!({"amount": 1}),
+        Some(json!({"stateroot/operation-key":"unsupported-normal"})),
+    );
+    assert_ne!(ok["result"]["isError"], true, "{ok}");
+    assert_eq!(effects(state).len(), 1);
+    let stored: Value =
+        serde_json::from_slice(&std::fs::read(state.join("state.json")).unwrap()).unwrap();
+    assert!(
+        stored["operations"]
+            .as_object()
+            .is_none_or(|ops| ops.is_empty()),
+        "unsupported provider must not receive private recovery metadata"
+    );
+    let mut crash = ProxyPeer::spawn(
+        config,
+        home,
+        project,
+        &provider,
+        &[("FIXTURE_UNSUPPORTED", "1"), ("FIXTURE_DELAY_MS", "1200")],
+    );
+    crash.initialize("claude-code");
+    crash.list();
+    crash.send_tool_call(
+        502,
+        json!({"amount": 2}),
+        Some(json!({"stateroot/operation-key":"unsupported-crash"})),
+    );
+    wait_for_effects(state, 2);
+    crash.kill();
+    let mut retry = ProxyPeer::spawn(
+        config,
+        home,
+        project,
+        &provider,
+        &[("FIXTURE_UNSUPPORTED", "1")],
+    );
+    retry.initialize("claude-code");
+    retry.list();
+    let unresolved = retry.tool_call(
+        503,
+        json!({"amount": 2}),
+        Some(json!({"stateroot/operation-key":"unsupported-crash"})),
+    );
+    assert_eq!(unresolved["result"]["isError"], true, "{unresolved}");
+    let payload = tool_payload(&unresolved);
+    assert_eq!(payload["operation_status"], "unresolved");
+    assert_eq!(payload["attempt_sent"], false);
+    assert_eq!(
+        effects(state).len(),
+        2,
+        "unsupported provider was not retried"
+    );
+    let record = record_for_request(project, 502);
+    assert_eq!(record["status"], "unresolved");
+    let attempts = record["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["status"], "sent");
+    assert_eq!(attempts[1]["status"], "unresolved");
+    assert_eq!(attempts[1]["evidence"], "provider_evidence_unsupported");
+    assert_eq!(attempts[1]["reason"], "provider_evidence_unsupported");
+
+    // Missing or ambiguous provider evidence also refuses a blind retry, while
+    // a later valid lookup recovers the original result.
+    let mut missing_crash = ProxyPeer::spawn(
+        config,
+        home,
+        project,
+        &provider,
+        &[("FIXTURE_DELAY_MS", "1200")],
+    );
+    missing_crash.initialize("claude-code");
+    missing_crash.list();
+    missing_crash.send_tool_call(
+        511,
+        json!({"amount": 3}),
+        Some(json!({"stateroot/operation-key":"missing-evidence"})),
+    );
+    wait_for_effects(state, 3);
+    missing_crash.kill();
+    for (request_id, mode) in [
+        (512, "malformed"),
+        (513, "unproven"),
+        (515, "silent"),
+        (516, "echo"),
+        (517, "forged_unsent"),
+        (518, "forged_found"),
+        (519, "echo_ref"),
+    ] {
+        let mut missing = ProxyPeer::spawn(
+            config,
+            home,
+            project,
+            &provider,
+            &[
+                ("FIXTURE_LOOKUP_MODE", mode),
+                ("STATEROOT_TEST_OPERATION_LOOKUP_TIMEOUT_MS", "150"),
+            ],
+        );
+        missing.initialize("claude-code");
+        missing.list();
+        let reply = missing.tool_call(
+            request_id,
+            json!({"amount": 3}),
+            Some(json!({"stateroot/operation-key":"missing-evidence"})),
+        );
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(tool_payload(&reply)["operation_status"], "unresolved");
+        assert_eq!(effects(state).len(), 3);
+    }
+    let mut recovered = ProxyPeer::spawn(config, home, project, &provider, &[]);
+    recovered.initialize("claude-code");
+    recovered.list();
+    let reply = recovered.tool_call(
+        514,
+        json!({"amount": 3}),
+        Some(json!({"stateroot/operation-key":"missing-evidence"})),
+    );
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(tool_payload(&reply)["amount"], 3);
+    assert_eq!(effects(state).len(), 3);
+    let record = record_for_request(project, 511);
+    assert_eq!(record["status"], "completed");
+    let attempts = record["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 9);
+    assert_eq!(attempts[1]["status"], "unresolved");
+    assert_eq!(attempts[1]["reason"], "provider_evidence_malformed");
+    assert_eq!(attempts[2]["status"], "unresolved");
+    assert_eq!(
+        attempts[2]["reason"],
+        "provider_evidence_does_not_prove_unsent"
+    );
+    assert_eq!(attempts[3]["status"], "unresolved");
+    assert_eq!(attempts[3]["reason"], "provider_lookup_timed_out");
+    assert_eq!(attempts[4]["reason"], "provider_evidence_malformed");
+    assert_eq!(attempts[5]["reason"], "provider_evidence_attempt_mismatch");
+    assert_eq!(attempts[6]["reason"], "provider_evidence_missing_reference");
+    assert_eq!(attempts[7]["reason"], "provider_evidence_echoed_reference");
+    assert_eq!(attempts[8]["status"], "recovered");
+
+    // Interruption after the durable sending marker but before the provider
+    // write: provider evidence proves the send never happened, so retry is
+    // allowed and effects once.
+    let mut marker = ProxyPeer::spawn(
+        config,
+        home,
+        project,
+        &provider,
+        &[("STATEROOT_TEST_OPERATION_INTERRUPT", "after-send-marker")],
+    );
+    marker.initialize("claude-code");
+    marker.list();
+    marker.send_tool_call(
+        521,
+        json!({"amount": 4}),
+        Some(json!({"stateroot/operation-key":"proven-unsent"})),
+    );
+    assert_eq!(marker.wait_exit(), 86);
+    assert_eq!(effects(state).len(), 3);
+    let record = record_for_request(project, 521);
+    assert_eq!(record["status"], "sending");
+    let mut retried = ProxyPeer::spawn(config, home, project, &provider, &[]);
+    retried.initialize("claude-code");
+    retried.list();
+    let retried_reply = retried.tool_call(
+        522,
+        json!({"amount": 4}),
+        Some(json!({"stateroot/operation-key":"proven-unsent"})),
+    );
+    assert_ne!(retried_reply["result"]["isError"], true, "{retried_reply}");
+    assert_eq!(tool_payload(&retried_reply)["amount"], 4);
+    assert_eq!(effects(state).len(), 4);
+    let record = record_for_request(project, 521);
+    assert_eq!(record["status"], "completed");
+    let attempts = record["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["status"], "sending");
+    assert_eq!(attempts[0]["evidence"], "provider_negative_unsent");
+    assert_eq!(
+        attempts[0]["provider_reference"],
+        format!(
+            "fixture-store:negatives/{}",
+            attempts[0]["id"].as_str().unwrap()
+        )
+    );
+    assert_eq!(attempts[0]["negative_proof"]["outcome"], "unsent");
+    assert_eq!(attempts[0]["negative_proof"]["attempt"], attempts[0]["id"]);
+    assert_eq!(attempts[1]["status"], "acknowledged");
+    assert!(lookup_events(state)
+        .iter()
+        .any(|line| line.contains("\tunsent")));
+    let stored: Value =
+        serde_json::from_slice(&std::fs::read(state.join("state.json")).unwrap()).unwrap();
+    let original_attempt = attempts[0]["id"].as_str().unwrap();
+    assert_eq!(
+        stored["negatives"][original_attempt]["reference"],
+        attempts[0]["provider_reference"]
+    );
+
+    // After an effect exists, a missing or damaged provider store cannot prove
+    // the send unsent and must not create a second effect.
+    let mut lost = ProxyPeer::spawn(
+        config,
+        home,
+        project,
+        &provider,
+        &[("FIXTURE_DELAY_MS", "1200")],
+    );
+    lost.initialize("claude-code");
+    lost.list();
+    lost.send_tool_call(
+        531,
+        json!({"amount": 5}),
+        Some(json!({"stateroot/operation-key":"lost-store"})),
+    );
+    wait_for_effects(state, 5);
+    lost.kill();
+    let hidden = state.join("state.hidden");
+    std::fs::rename(state.join("state.json"), &hidden).unwrap();
+    let mut missing_store = ProxyPeer::spawn(config, home, project, &provider, &[]);
+    missing_store.initialize("claude-code");
+    missing_store.list();
+    let unresolved = missing_store.tool_call(
+        532,
+        json!({"amount": 5}),
+        Some(json!({"stateroot/operation-key":"lost-store"})),
+    );
+    assert_eq!(unresolved["result"]["isError"], true, "{unresolved}");
+    assert_eq!(tool_payload(&unresolved)["operation_status"], "unresolved");
+    assert_eq!(effects(state).len(), 5);
+    std::fs::rename(&hidden, state.join("state.json")).unwrap();
+    std::fs::write(state.join("state.json"), b"{not-json").unwrap();
+    let mut damaged = ProxyPeer::spawn(config, home, project, &provider, &[]);
+    damaged.initialize("claude-code");
+    damaged.list();
+    let unresolved = damaged.tool_call(
+        533,
+        json!({"amount": 5}),
+        Some(json!({"stateroot/operation-key":"lost-store"})),
+    );
+    assert_eq!(unresolved["result"]["isError"], true, "{unresolved}");
+    assert_eq!(tool_payload(&unresolved)["operation_status"], "unresolved");
+    assert_eq!(effects(state).len(), 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_proxy_legacy_project_passthrough_and_unknown_record_preservation() {
+    if !python3_available() {
+        eprintln!("python3 unavailable; skipping operation fixture");
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let plain = tempfile::tempdir().unwrap();
+    let plain_state = tempfile::tempdir().unwrap();
+    let (config, home) = (config.path(), home.path());
+
+    // Outside a StateRoot project the proxy is a transparent adapter and
+    // creates no project state.
+    let provider = fixture_provider_command(plain.path(), plain_state.path());
+    let mut legacy_pass = ProxyPeer::spawn(config, home, plain.path(), &provider, &[]);
+    legacy_pass.initialize("claude-code");
+    legacy_pass.list();
+    let reply = legacy_pass.tool_call(601, json!({"amount": 42}), None);
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(effects(plain_state.path()).len(), 1);
+    assert!(!plain.path().join(".stateroot").exists());
+
+    // A legacy manifest without operation state still records portable
+    // evidence without rewriting existing project files.
+    let project = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let root = project.path().join(".stateroot");
+    std::fs::create_dir_all(&root).unwrap();
+    let manifest = json!({
+        "schema_version":"stateroot.manifest.v1",
+        "project_id":"legacy-project",
+        "name":"Legacy"
+    });
+    let manifest_path = root.join("manifest.json");
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+    let provider = fixture_provider_command(project.path(), state.path());
+    let mut peer = ProxyPeer::spawn(config, home, project.path(), &provider, &[]);
+    peer.initialize("claude-code");
+    peer.list();
+    let ordinary = peer.tool_call(611, json!({"amount": 43}), None);
+    assert_ne!(ordinary["result"]["isError"], true, "{ordinary}");
+    assert_eq!(effects(state.path()).len(), 1);
+    assert!(operation_records(project.path()).is_empty());
+    let reply = peer.tool_call(613, json!({"amount": 43}), op_key("legacy-explicit"));
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(effects(state.path()).len(), 2);
+    assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest_bytes);
+    let record = record_for_request(project.path(), 613);
+    assert_eq!(record["identity"]["project_id"], "legacy-project");
+    assert!(record["identity"]["server"] == "sim" && record["identity"]["tool"] == "deposit");
+
+    // Unknown future fields and statuses are preserved byte-for-byte and never
+    // guessed into a send or a successful result.
+    use sha2::Digest as _;
+    let args = json!({"amount": 77});
+    let intent = format!(
+        "{:x}",
+        sha2::Sha256::digest(
+            serde_json::to_vec(&json!({"server":"sim","tool":"deposit","arguments":args})).unwrap()
+        )
+    );
+    let key = format!(
+        "op_{}",
+        &format!("{:x}", sha2::Sha256::digest(b"explicit\0future-key"))[..32]
+    );
+    let operation_dir = root.join("local/operations");
+    std::fs::create_dir_all(&operation_dir).unwrap();
+    let record_path = operation_dir.join(format!("{key}.json"));
+    let future_record = json!({
+        "schema_version":"stateroot.operation.v1",
+        "key": key,
+        "intent_sha256": intent,
+        "status": "future_status",
+        "identity": {"server":"sim","tool":"deposit","unknown":"preserved"},
+        "attempts": [],
+        "result": null,
+        "unknown_field": {"preserved": true}
+    });
+    let future_bytes = serde_json::to_vec_pretty(&future_record).unwrap();
+    std::fs::write(&record_path, &future_bytes).unwrap();
+    let reply = peer.tool_call(
+        612,
+        args,
+        Some(json!({"stateroot/operation-key":"future-key"})),
+    );
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(tool_payload(&reply)["operation_status"], "unresolved");
+    assert_eq!(effects(state.path()).len(), 2);
+    assert_eq!(std::fs::read(&record_path).unwrap(), future_bytes);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&future_bytes).unwrap()["unknown_field"]["preserved"],
+        true
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_proxy_operation_storage_and_steady_state_overhead_are_bounded() {
+    if !python3_available() {
+        eprintln!("python3 unavailable; skipping operation fixture");
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let plain = tempfile::tempdir().unwrap();
+    let plain_state = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let (config, home) = (config.path(), home.path());
+    init_project(config, home, project.path());
+
+    // Baseline: the same proxy and provider without project-local operation
+    // instrumentation.
+    let baseline_provider = fixture_provider_command(plain.path(), plain_state.path());
+    let mut baseline = ProxyPeer::spawn(config, home, plain.path(), &baseline_provider, &[]);
+    baseline.initialize("claude-code");
+    baseline.list();
+    let started = std::time::Instant::now();
+    for amount in 1..=20 {
+        let reply = baseline.tool_call(700 + amount, json!({"amount": amount}), None);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+    }
+    let baseline_ms = started.elapsed().as_secs_f64() * 1000.0 / 20.0;
+
+    // Ordinary project calls stay transparent and write no operation records.
+    let provider = fixture_provider_command(project.path(), state.path());
+    let mut ordinary = ProxyPeer::spawn(config, home, project.path(), &provider, &[]);
+    ordinary.initialize("claude-code");
+    ordinary.list();
+    let started = std::time::Instant::now();
+    for amount in 1..=20 {
+        let reply = ordinary.tool_call(800 + amount, json!({"amount": amount}), None);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+    }
+    let ordinary_ms = started.elapsed().as_secs_f64() * 1000.0 / 20.0;
+    assert!(operation_records(project.path()).is_empty());
+
+    // Instrumented: explicit logical keys inside a StateRoot project.
+    let mut peer = ProxyPeer::spawn(config, home, project.path(), &provider, &[]);
+    peer.initialize("claude-code");
+    peer.list();
+    let started = std::time::Instant::now();
+    for amount in 1..=20 {
+        let reply = peer.tool_call(
+            900 + amount,
+            json!({"amount": amount}),
+            op_key(&format!("overhead-{amount}")),
+        );
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+    }
+    let instrumented_ms = started.elapsed().as_secs_f64() * 1000.0 / 20.0;
+    let records = operation_records(project.path());
+    assert_eq!(records.len(), 20);
+    let storage_bytes = directory_bytes(&project.path().join(".stateroot/local/operations"));
+    let bytes_per_operation = storage_bytes / 20;
+    assert!(
+        bytes_per_operation > 0 && bytes_per_operation < 16 * 1024,
+        "{bytes_per_operation}"
+    );
+    eprintln!(
+        "operation evidence metrics: bytes_per_operation={bytes_per_operation} baseline_ms={baseline_ms:.3} ordinary_ms={ordinary_ms:.3} instrumented_ms={instrumented_ms:.3} added_ms={:.3}",
+        instrumented_ms - baseline_ms
+    );
+    assert!(
+        instrumented_ms < 2000.0,
+        "unexpected steady-state overhead: {instrumented_ms}ms"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_proxy_operation_evidence_maps_worker_plan_and_native_session() {
+    if !python3_available() {
+        eprintln!("python3 unavailable; skipping operation fixture");
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let (config, home, project, state) = (config.path(), home.path(), project.path(), state.path());
+    init_project(config, home, project);
+    use sha2::Digest as _;
+    let plan =
+        stateroot_core::plans::record(project, "worker plan", "codex", None, "# Worker plan\n")
+            .unwrap();
+    let plan_digest = format!("{:x}", sha2::Sha256::digest(b"# Worker plan\n"));
+    let launch = "8b69e8dd-af53-4a38-8efd-087543660781";
+    let delegations = project.join(".stateroot/delegations");
+    std::fs::create_dir_all(&delegations).unwrap();
+    let record = json!({
+        "schema_version":"stateroot.delegation.v2",
+        "id":"worker-logical",
+        "worker_launch":launch,
+        "attempt":2,
+        "plan_id":plan.id,
+        "plan_revision":3,
+        "fork_id":null,
+        "harness":"claude",
+        "task":"fixture"
+    });
+    std::fs::write(
+        delegations.join("worker-logical.json"),
+        serde_json::to_vec_pretty(&record).unwrap(),
+    )
+    .unwrap();
+    let mailbox = stateroot_core::peers::Mailbox::open(project).unwrap();
+    let worker_path = mailbox.worker_path(uuid::Uuid::parse_str(launch).unwrap());
+    std::fs::create_dir_all(worker_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &worker_path,
+        serde_json::to_vec(&json!("native-session-address")).unwrap(),
+    )
+    .unwrap();
+    let launch_env =
+        serde_json::to_string(&json!([launch, "claude", project.to_string_lossy()])).unwrap();
+    let provider = fixture_provider_command(project, state);
+    let mut peer = ProxyPeer::spawn(
+        config,
+        home,
+        project,
+        &provider,
+        &[("STATEROOT_WORKER_LAUNCH", launch_env.as_str())],
+    );
+    peer.initialize("claude-code");
+    peer.list();
+    let reply = peer.tool_call(901, json!({"amount": 9}), op_key("worker-legacy-revision"));
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    let record = record_for_request(project, 901);
+    let identity = &record["identity"];
+    assert_eq!(identity["worker"]["worker_launch"], launch);
+    assert_eq!(identity["worker"]["delegation_id"], "worker-logical");
+    assert_eq!(identity["worker"]["delegation_attempt"], 2);
+    assert_eq!(identity["native_session"], "native-session-address");
+    assert_eq!(identity["plan_id"], plan.id);
+    assert_eq!(identity["plan_revision"], 3);
+    assert_eq!(identity["plan_digest"], plan_digest);
+    assert_eq!(
+        identity["worker"]["native_session"],
+        "native-session-address"
+    );
+    assert!(identity["verification"].is_null());
+
+    let revision = format!("{:x}", sha2::Sha256::digest(b"plan-readiness"));
+    let intended_root = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let launch = "9c70f9ee-bf64-5b49-9ffe-198654771892";
+    let record = json!({
+        "schema_version":"stateroot.delegation.v2",
+        "id":"worker-logical-string",
+        "worker_launch":launch,
+        "attempt":3,
+        "plan_id":plan.id,
+        "plan_revision": revision,
+        "plan_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "intended_root": intended_root,
+        "fork_id":null,
+        "harness":"claude",
+        "task":"fixture"
+    });
+    std::fs::write(
+        delegations.join("worker-logical-string.json"),
+        serde_json::to_vec_pretty(&record).unwrap(),
+    )
+    .unwrap();
+    let worker_path = mailbox.worker_path(uuid::Uuid::parse_str(launch).unwrap());
+    std::fs::write(
+        &worker_path,
+        serde_json::to_vec(&json!("native-session-address")).unwrap(),
+    )
+    .unwrap();
+    let launch_env =
+        serde_json::to_string(&json!([launch, "claude", project.to_string_lossy()])).unwrap();
+    let mut pinned = ProxyPeer::spawn(
+        config,
+        home,
+        project,
+        &provider,
+        &[("STATEROOT_WORKER_LAUNCH", launch_env.as_str())],
+    );
+    pinned.initialize("claude-code");
+    pinned.list();
+    let reply = pinned.tool_call(902, json!({"amount": 10}), op_key("worker-string-revision"));
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    let record = record_for_request(project, 902);
+    let identity = &record["identity"];
+    assert_eq!(identity["plan_revision"], revision);
+    assert_eq!(
+        identity["plan_digest"],
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    );
+    assert_eq!(identity["intended_root"], intended_root);
+    assert_eq!(identity["live_plan_digest"], plan_digest);
+    assert_eq!(identity["plan_digest_drift"], true);
+    assert_ne!(identity["plan_digest"], identity["live_plan_digest"]);
+}
