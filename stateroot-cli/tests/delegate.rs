@@ -785,6 +785,12 @@ fn failed_key_retries_with_same_identity_and_preserves_attempt_history() {
     assert_eq!(retried["outcome"], "failed");
     assert_eq!(retried["attempt"], 2);
     assert_eq!(retried["retries"][0]["attempt"], 1);
+    assert!(first["worker_launch"].is_string());
+    assert_eq!(
+        retried["retries"][0]["worker_launch"],
+        first["worker_launch"]
+    );
+    assert_ne!(retried["worker_launch"], first["worker_launch"]);
     assert_eq!(retried["retries"][0]["outcome"], "failed");
     assert_eq!(
         read_records(project.path()).len(),
@@ -1996,6 +2002,21 @@ esac
         assert!(start.elapsed().as_secs() < 45, "{records:?}");
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
+    let tree = invoke()
+        .args(["delegate", "list", "--json"])
+        .assert()
+        .success();
+    let report: serde_json::Value = serde_json::from_slice(&tree.get_output().stdout).unwrap();
+    assert_eq!(report["schema_version"], "stateroot.delegation-list.v1");
+    let workers = report["records"].as_array().unwrap();
+    let parent = workers.iter().find(|r| r["id"] == "parent").unwrap();
+    let child = workers.iter().find(|r| r["id"] == "child").unwrap();
+    assert!(parent["parent_launch"].is_null());
+    assert!(parent["worker_launch"].is_string());
+    assert_eq!(child["parent_launch"], parent["worker_launch"]);
+    assert_eq!(child["parent_harness"], "claude");
+    assert_eq!(child["status"], "completed");
+    assert!(child.get("log").is_none());
     for (id, level) in [("parent", 1), ("child", 2)] {
         let data: serde_json::Value = serde_json::from_slice(
             &std::fs::read(project.join(format!("level-{level}.json"))).unwrap(),

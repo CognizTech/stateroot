@@ -30,6 +30,14 @@ export interface PlanMeta {
   todosTotal?: number;
 }
 
+export interface DelegationRetry {
+  attempt?: number;
+  worker_launch?: string | null;
+  parent_launch?: string | null;
+  harness?: string | null;
+  outcome?: string | null;
+}
+
 export interface DelegationRecord {
   worker_depth?: number;
   max_depth?: number;
@@ -50,6 +58,16 @@ export interface DelegationRecord {
   fork_binding?: unknown;
   outcome_root?: string;
   events?: Array<{ event?: string; detail?: string; ts?: string }>;
+  attempt?: number;
+  worker_launch?: string | null;
+  parent_launch?: string | null;
+  parent_harness?: string | null;
+  caller_fork?: string | null;
+  retries?: DelegationRetry[];
+  last_activity?: string | null;
+  last_event?: string | null;
+  finished_at?: string | null;
+  ended_at?: string | null;
 }
 
 export interface RootManifest {

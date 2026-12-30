@@ -90,6 +90,18 @@ fn plan_revision_value(record: &Value) -> Value {
     }
 }
 
+/// The inherited identifier names one execution attempt. A different
+/// checkout or a missing binding supplies no evidence of parentage.
+pub(super) fn parent_launch(project: &Path) -> Option<(Uuid, String)> {
+    let value = std::env::var(ENV).ok()?;
+    let (launch, harness, checkout): (String, String, PathBuf) =
+        serde_json::from_str(&value).ok()?;
+    if !same_directory(project, &checkout).ok()? {
+        return None;
+    }
+    Some((Uuid::parse_str(&launch).ok()?, harness))
+}
+
 pub(crate) fn operation_context(project: &Path) -> Value {
     let empty = || {
         json!({
@@ -99,20 +111,10 @@ pub(crate) fn operation_context(project: &Path) -> Value {
             "plan_digest_drift":null,"fork_id":null
         })
     };
-    let Ok(value) = std::env::var(ENV) else {
+    let Some((uuid, _)) = parent_launch(project) else {
         return empty();
     };
-    let Ok((launch, _harness, checkout)) =
-        serde_json::from_str::<(String, String, PathBuf)>(&value)
-    else {
-        return empty();
-    };
-    if !same_directory(project, &checkout).unwrap_or(false) {
-        return empty();
-    }
-    let Ok(uuid) = Uuid::parse_str(&launch) else {
-        return empty();
-    };
+    let launch = uuid.to_string();
     let record = find_launch_record(project, &launch);
     let native_session = Mailbox::open(project)
         .ok()

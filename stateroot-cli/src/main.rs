@@ -164,7 +164,7 @@ async fn dispatch() -> anyhow::Result<()> {
     let polled_view = match &cli.command {
         Command::Delegate(args) => matches!(
             args.action,
-            Some(cli::DelegateAction::List | cli::DelegateAction::Status { .. })
+            Some(cli::DelegateAction::List { .. } | cli::DelegateAction::Status { .. })
         ),
         Command::Log(_) | Command::Resume(_) => true,
         _ => false,

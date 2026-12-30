@@ -21,7 +21,7 @@ import { advisoryTextFor, type ContinuityProjection } from "./continuity";
 import { handoffBoundary, handoffIsStale, staleHandoffNote } from "./freshness";
 import { deriveParallelWork, type LineageProjection, type ParallelWorkCard } from "./parallelWork";
 import type { MergeAttempt } from "./mergeAttempt";
-import type { DelegateListReport } from "./cli";
+import type { DelegateListRecord, DelegateListReport } from "./cli";
 import type { IntelligenceInventory } from "./intelligence";
 import type { PlanGraphView } from "./planGraph";
 
@@ -53,6 +53,8 @@ export interface Snapshot {
   harnesses: import("./cli").DelegationTarget[];
   delegations: Array<DelegationRecord & { status: string; closedPlan?: boolean }>;
   degradedDelegations: DelegateListReport["degraded"];
+  /** Verified Work-tab graph from `delegate list --json`, when the CLI provides it. */
+  delegationGraph?: DelegateListReport;
   roots: RootManifest[];
   lineage?: LineageProjection;
   lineageUnavailable?: boolean;
@@ -85,6 +87,7 @@ export function snapshot(opts?: {
   rootB?: string;
   compareText?: string;
   liveDelegations?: DelegateListReport;
+  delegationGraph?: DelegateListReport;
   lineage?: LineageProjection;
   lineageUnavailable?: boolean;
   lineageLoading?: boolean;
@@ -110,27 +113,65 @@ export function snapshot(opts?: {
   const bound = planBoundIndex(todoRecords);
   const plans = data.plans.map((plan) => withPlanTodos(plan, bound.get(plan.id)));
   const live = opts?.liveDelegations?.records;
+  const exactLive = opts?.liveDelegations?.exact === true;
   const degradedDelegations = opts?.liveDelegations?.degraded ?? [];
   const degradedFiles = new Set(degradedDelegations.map(row => row.file));
+  const liveMatch = (recId: string): DelegateListRecord | undefined => {
+    if (!live) return undefined;
+    const exact = live.find((row) => row.id === recId);
+    if (exact || exactLive) return exact;
+    const hits = live.filter((row) => recId.startsWith(row.id) || row.id.startsWith(recId));
+    return hits.length === 1 ? hits[0] : undefined;
+  };
+  const overlayLive = (
+    rec: DelegationRecord,
+    fromLive?: DelegateListRecord
+  ): DelegationRecord => {
+    if (!fromLive) return rec;
+    return {
+      ...rec,
+      worker_launch: rec.worker_launch ?? fromLive.worker_launch,
+      parent_launch: rec.parent_launch ?? fromLive.parent_launch,
+      parent_harness: rec.parent_harness ?? fromLive.parent_harness,
+      worker_depth: rec.worker_depth ?? fromLive.worker_depth,
+      max_depth: rec.max_depth ?? fromLive.max_depth,
+      remaining: rec.remaining ?? fromLive.remaining,
+      attempt: rec.attempt ?? fromLive.attempt,
+      retries: rec.retries ?? fromLive.retries,
+      plan_id: rec.plan_id ?? fromLive.plan_id ?? undefined,
+      fork_id: rec.fork_id ?? fromLive.fork_id ?? undefined,
+      caller_fork: rec.caller_fork ?? fromLive.caller_fork,
+      ts: rec.ts ?? fromLive.ts ?? undefined,
+      last_activity: rec.last_activity ?? fromLive.last_activity,
+      last_event: rec.last_event ?? fromLive.last_event,
+      finished_at: rec.finished_at ?? rec.ended_at ?? fromLive.finished_at,
+      outcome_root: rec.outcome_root ?? fromLive.outcome_root ?? undefined,
+    };
+  };
   const delegations: Array<DelegationRecord & { status: string; closedPlan?: boolean }> =
     storeDelegations.filter(rec => !degradedFiles.has(rec.file ?? "")).map((rec) => {
-      const fromLive = live?.find((row) => rec.id.startsWith(row.id) || row.id.startsWith(rec.id));
-      const row = { ...rec, status: rec.outcome || fromLive?.status || liveStatus(rec) };
+      const fromLive = liveMatch(rec.id);
+      const merged = overlayLive(rec, fromLive);
+      const row = { ...merged, status: rec.outcome || fromLive?.status || liveStatus(rec) };
       return { ...row, closedPlan: delegationTargetsClosedPlan(row, plans) };
     });
   if (live) {
     for (const row of live) {
-      if (!delegations.some((d) => d.id === row.id || d.id.startsWith(row.id))) {
-        const rec = {
+      const claimed = exactLive
+        ? delegations.some((d) => d.id === row.id)
+        : delegations.some((d) => d.id === row.id || d.id.startsWith(row.id) || row.id.startsWith(d.id));
+      if (!claimed) {
+        const rec = overlayLive({
           id: row.id,
           harness: row.harness,
           // Live `delegate list` truncates task text; store JSON is preferred
           // above. Live-only rows still go through prefix closed-plan matching.
           task: row.task,
           status: row.status,
-        };
+        }, row);
         delegations.push({
           ...rec,
+          status: row.status,
           closedPlan: delegationTargetsClosedPlan(rec, plans),
         });
       }
@@ -195,6 +236,7 @@ export function snapshot(opts?: {
     harnesses: opts?.harnesses ?? [],
     delegations,
     degradedDelegations,
+    delegationGraph: opts?.delegationGraph,
     roots,
     lineage: opts?.lineage,
     lineageUnavailable: opts?.lineageUnavailable,

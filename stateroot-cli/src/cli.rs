@@ -945,7 +945,11 @@ pub enum DelegateAction {
         json: bool,
     },
     /// List delegations with live status (running|completed|failed|lost).
-    List,
+    List {
+        /// Include exact parent launches, linked fork workers and registered sessions.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show one delegation: record + bounded log tail.
     Status {
         /// Delegation id (prefix allowed).

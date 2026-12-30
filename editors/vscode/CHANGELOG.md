@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.36
+
+- Follow nested delegations in Work. Expand a worker to see its children, earlier attempts, activity and saved results.
+- Inspect registered sessions separately and keep unresolved parent links visible after a restart.
+
 ## 0.2.35
 
 - Send a notice, request replies or steer selected agents from Work. Revisit individual delivery receipts in Recent broadcasts.

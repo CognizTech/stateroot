@@ -25,6 +25,7 @@ use super::{harness, harness_cli, truncate, Ctx};
 use crate::cli::{DelegateAction, DelegateArgs};
 
 pub(super) mod notifications;
+mod tree;
 pub(super) mod worker;
 
 const DEFAULT_MAX_DEPTH: u32 = 4;
@@ -297,8 +298,13 @@ pub async fn run(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
             Ok(0)
         }
         Some(DelegateAction::Reassign { id, to, json }) => reassign(ctx, args, id, to, *json),
-        Some(DelegateAction::List) => {
-            list(ctx)?;
+        Some(DelegateAction::List { json }) => {
+            if *json || args.json {
+                ctx.require_project()?;
+                println!("{}", tree::report(&ctx.cwd));
+            } else {
+                list(ctx)?;
+            }
             Ok(0)
         }
         Some(DelegateAction::Status { id, json }) => {
@@ -820,7 +826,6 @@ fn spawn_observed(
     // number can only be the OS recycling it for an unrelated process, which
     // once misread a retry as "already running" and silently no-opped it.
     // Terminal retries skip the pid check entirely.
-    let mut terminal_retry = false;
     let existing = load_record(&ctx.cwd, &record_id);
     let reassigned_outcome = if let Some(prior) = reassignment {
         let identity = [
@@ -901,60 +906,52 @@ fn spawn_observed(
             }
             return Ok(0);
         }
-        if let Some(outcome) = reassigned_outcome
+        let live = stateroot_core::delegation_status::interpret(&existing);
+        let outcome = reassigned_outcome
             .as_deref()
-            .or_else(|| existing["outcome"].as_str())
-        {
-            if reassigned_outcome.is_none() && !matches!(outcome, "failed" | "lost") {
-                anyhow::bail!(
-                    "delegation key `{record_id}` already finished ({outcome}) — pick a new key"
-                );
-            }
-            attempt = existing.get("attempt").and_then(Value::as_u64).unwrap_or(1) + 1;
-            retries = existing
-                .get("retries")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            retries.push(json!({
-                "attempt": attempt - 1,
-                "worker_depth": existing["worker_depth"],
-                "max_depth": existing["max_depth"],
-                "reserved_at": existing.get("ts"),
-                "harness": existing.get("harness"),
-                "command": existing.get("command"),
-                "readiness_observation": existing.get("readiness_observation"),
-                "plan_revision": existing.get("plan_revision"),
-                "plan_digest": existing.get("plan_digest"),
-                "intended_root": existing.get("intended_root"),
-                "outcome": outcome,
-                "exit_code": existing.get("exit_code").cloned().unwrap_or(Value::Null),
-                "duration_ms": existing.get("duration_ms").cloned().unwrap_or(Value::Null),
-                "ended_at": existing.get("ended_at").cloned().unwrap_or(Value::Null),
-                "outcome_root": existing.get("outcome_root").cloned().unwrap_or(Value::Null),
-                "log": existing.get("log").cloned().unwrap_or(Value::Null),
-            }));
-            terminal_retry = true;
-        }
-        if !terminal_retry {
-            if stateroot_core::delegation_status::interpret(&existing).is_unknown() {
-                anyhow::bail!("delegation {record_id} has an uncertain starting/unknown attempt; reconcile its original runtime before retrying");
-            } else {
-                if !stateroot_core::delegation_status::owns_namespace(&existing) {
-                    anyhow::bail!(
-                        "delegation key `{record_id}` has unverified process ownership on this host; observe or retry it from its original runtime"
-                    );
-                }
-                let pid = existing.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
-                if pid != 0 && pid_alive(pid) {
+            .unwrap_or_else(|| live.as_str());
+        if reassigned_outcome.is_none() {
+            match outcome {
+                "failed" | "lost" => {}
+                "running" if live.is_running() => {
                     if !args._quiet {
-                        println!("delegation {record_id} already running (pid {pid}) — same key, no double-spawn");
+                        println!("delegation {record_id} already running (pid {}) — same key, no double-spawn", existing["pid"]);
                     }
                     return Ok(0);
                 }
-                // Lost worker: fall through and resubmit under the same key.
+                "unknown" => anyhow::bail!(
+                    "delegation {record_id} has an uncertain starting/unknown attempt; reconcile its original runtime before retrying"
+                ),
+                _ => anyhow::bail!("delegation key `{record_id}` already finished ({outcome}) — pick a new key"),
             }
         }
+        attempt = existing.get("attempt").and_then(Value::as_u64).unwrap_or(1) + 1;
+        retries = existing
+            .get("retries")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        retries.push(json!({
+            "attempt": attempt - 1,
+            "worker_launch": existing.get("worker_launch"),
+            "parent_launch": existing.get("parent_launch"),
+            "parent_harness": existing.get("parent_harness"),
+            "worker_depth": existing["worker_depth"],
+            "max_depth": existing["max_depth"],
+            "reserved_at": existing.get("ts"),
+            "harness": existing.get("harness"),
+            "command": existing.get("command"),
+            "readiness_observation": existing.get("readiness_observation"),
+            "plan_revision": existing.get("plan_revision"),
+            "plan_digest": existing.get("plan_digest"),
+            "intended_root": existing.get("intended_root"),
+            "outcome": outcome,
+            "exit_code": existing.get("exit_code").cloned().unwrap_or(Value::Null),
+            "duration_ms": existing.get("duration_ms").cloned().unwrap_or(Value::Null),
+            "ended_at": existing.get("ended_at").cloned().unwrap_or(Value::Null),
+            "outcome_root": existing.get("outcome_root").cloned().unwrap_or(Value::Null),
+            "log": existing.get("log").cloned().unwrap_or(Value::Null),
+        }));
     }
 
     // Lock order is delegation key -> logical fork, also used by the worker.
@@ -1029,6 +1026,14 @@ fn spawn_observed(
     let log_path = dir.join(&log_name);
     let log_rel = format!(".stateroot/delegations/{log_name}");
 
+    let parent_peer = if automatic.is_none() {
+        notifications::parent_peer(&ctx.cwd, args.parent.as_deref()).unwrap_or_else(|err| {
+            tracing::warn!("delegation caller unavailable: {err:#}");
+            None
+        })
+    } else {
+        None
+    };
     // Reserve `starting` with the request fingerprint BEFORE spawning
     // (repair Phase 6B): a crash between reservation and spawn leaves a
     // resumable state, and a same-key replay with a different request is
@@ -1051,6 +1056,15 @@ fn spawn_observed(
         "log": log_rel,
         "process_namespace": stateroot_core::delegation_status::process_namespace(),
     });
+    if let Some(caller) = local_store::fork_context(&ctx.cwd) {
+        record["caller_fork"] = json!(caller.fork);
+    }
+    if let Some((parent, harness)) = worker::parent_launch(&ctx.cwd).filter(|_| depth > 0) {
+        record["parent_launch"] = json!(parent.to_string());
+        record["parent_harness"] = json!(harness);
+    } else if let Some(peer) = &parent_peer {
+        record["parent_harness"] = json!(peer.harness);
+    }
     if let Some(launch) = &automatic {
         let observed = launch.observed;
         record["plan_id"] = json!(observed.id);
@@ -1100,7 +1114,7 @@ fn spawn_observed(
     }
     write_record(&dir, &record)?;
     let launch_receipt = if automatic.is_none() {
-        notifications::reserve(&ctx.cwd, &record, args.parent.as_deref()).unwrap_or_else(|err| {
+        notifications::reserve(&ctx.cwd, &record, parent_peer).unwrap_or_else(|err| {
             tracing::warn!("delegation parent notification unavailable: {err:#}");
             None
         })
@@ -1778,17 +1792,6 @@ pub(crate) fn read_records(project_dir: &Path) -> Vec<(PathBuf, Value)> {
     stateroot_core::delegation_status::read_records(project_dir)
 }
 
-/// pid liveness: `/proc` on Linux/WSL, `kill -0` elsewhere on unix,
-/// `tasklist` on Windows.
-#[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
-    if Path::new(&format!("/proc/{pid}")).exists() {
-        return true;
-    }
-    // kill(2) signal 0 — no external binary needed.
-    unsafe { libc::kill(pid as i32, 0) == 0 }
-}
-
 /// pid liveness on Windows: `tasklist` filter probe (no new deps).
 #[cfg(windows)]
 fn pid_alive(pid: u32) -> bool {
@@ -1868,6 +1871,8 @@ fn status(ctx: &Ctx, id: &str, json_out: bool) -> Result<()> {
             "{}",
             json!({"id":record["id"], "attempt":record["attempt"],"status":live,
             "harness":harness,"plan_id":record["plan_id"],
+            "worker_launch":record["worker_launch"],"parent_launch":record["parent_launch"],
+            "parent_harness":record["parent_harness"],"caller_fork":record["caller_fork"],
             "worker_depth":record["worker_depth"],"max_depth":record["max_depth"],"remaining":record["remaining"],"fork_id":record["fork_id"],
             "worktree":record["worktree"],"worker":identity})
         );

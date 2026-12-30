@@ -221,7 +221,61 @@ button.danger { background: var(--vscode-inputValidation-errorBackground); }
   color: var(--vscode-foreground);
 }
 .count { font-variant-numeric: tabular-nums; }
-.lane { min-width: 180px; flex: 1; }
+.work-tree { min-width: 0; overflow-x: hidden; }
+.work-summary { display: flex; flex-wrap: wrap; gap: 5px 14px; margin: 8px 0 12px; font-variant-numeric: tabular-nums; }
+.work-tree { margin-bottom: 14px; }
+.tree-header { font-weight: 600; }
+.tree-header .muted { font-size: 12px; font-weight: 400; }
+.tree-state { font-size: 12px; color: var(--vscode-descriptionForeground); }
+.tree-state::before { content: ""; display: inline-block; width: 7px; height: 7px; margin: 0 5px 1px 0; border-radius: 50%; background: currentColor; }
+.tree-state.running { color: var(--vscode-charts-blue, var(--vscode-focusBorder)); }
+.tree-state.failed { color: var(--vscode-errorForeground); }
+.tree-state.completed { color: var(--vscode-testing-iconPassed, var(--vscode-charts-green)); }
+.tree-state.uncertain { color: var(--vscode-editorWarning-foreground); }
+.tree-info { margin: 3px 0; }
+.tree-info summary, .tree-sessions summary { cursor: pointer; }
+.tree-info[open] summary { margin-bottom: 6px; }
+.tree-info div { margin: 2px 0; }
+.tree-sessions { margin: 12px 0; overflow-wrap: anywhere; }
+.tree-sessions summary { margin-bottom: 6px; }
+.tree-kids .tree-kids .tree-kids .tree-kids .tree-kids .tree-kids { padding-left: 0; margin-left: 0; border: 0; }
+.tree-kids .tree-kids .tree-kids .tree-kids .tree-kids .tree-kids > .tree-node::before { display: none; }
+.tree-node { min-width: 0; }
+.tree-row { display: flex; align-items: flex-start; gap: 6px; min-width: 0; padding: 9px 0; }
+.tree-toggle {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin-top: 1px;
+  background: transparent;
+  color: var(--vscode-foreground);
+  border: 1px solid var(--vscode-widget-border);
+  line-height: 16px;
+}
+.tree-toggle.spacer { border-color: transparent; }
+.tree-body { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.tree-kids {
+  margin-left: 8px;
+  padding-left: 12px;
+  border-left: 1px solid var(--vscode-widget-border);
+  min-width: 0;
+}
+.tree-node > .tree-kids > .tree-node { position: relative; }
+.tree-node > .tree-kids > .tree-node::before {
+  content: "";
+  position: absolute;
+  left: -12px;
+  top: 18px;
+  width: 12px;
+  border-top: 1px solid var(--vscode-widget-border);
+}
+.tree-node.historical > .tree-row { opacity: 0.92; }
+.tree-node > .tree-row:hover { background: var(--vscode-list-hoverBackground); }
+.tree-actions { margin-top: 4px; }
+.tree-actions button { padding: 2px 8px; }
+.tree-meta { font-size: 12px; }
+.tree-id { font-family: var(--vscode-editor-font-family); font-size: 11px; }
 .todo {
   display: flex;
   gap: 8px;
@@ -651,14 +705,15 @@ const vscode = acquireVsCodeApi();
 let state = Object.assign({ tab: 'control', harnesses: [] }, vscode.getState() || {});
 function saveView() {
   vscode.setState({ tab: state.tab, selectedPlanId: state.selectedPlanId, projectPath: state.projectPath,
-    lineageOffset: state.lineageOffset, lineageAnchor: state.lineageAnchor });
+    lineageOffset: state.lineageOffset, lineageAnchor: state.lineageAnchor,
+    workCollapsed: state.workCollapsed });
 }
 window.addEventListener('message', (e) => {
   const data = e.data || {};
   const projectChanged = data.initialized === false || (data.projectPath && state.projectPath && data.projectPath !== state.projectPath);
   const pageChanged = data.lineage && data.lineage.pagination &&
     data.lineage.pagination.offset !== (state.lineage && state.lineage.pagination && state.lineage.pagination.offset);
-  if (projectChanged) { state.lineageOffset = 0; state.lineageAnchor = undefined; state.selectedHarness = undefined; }
+  if (projectChanged) { state.lineageOffset = 0; state.lineageAnchor = undefined; state.selectedHarness = undefined; state.workCollapsed = {}; }
   state = Object.assign(state, data);
   render(projectChanged || pageChanged);
   if (state.tab) saveView();
@@ -725,6 +780,15 @@ document.getElementById('panel').addEventListener('click', (event) => {
   else if (act === 'obligationDone') vscode.postMessage({ type: 'obligationDone', id });
   else if (act === 'obligationSnooze') vscode.postMessage({ type: 'obligationSnooze', id });
   else if (act === 'planDoneEvidence') vscode.postMessage({ type: 'planDoneEvidence', id });
+  else if (act === 'toggleWork') {
+    const key = btn.getAttribute('data-id');
+    if (!key) return;
+    state.workCollapsed = Object.assign({}, state.workCollapsed);
+    if (state.workCollapsed[key]) delete state.workCollapsed[key];
+    else state.workCollapsed[key] = true;
+    saveView();
+    render();
+  }
   else if (act === 'log') vscode.postMessage({ type: 'log', id });
   else if (act === 'showRoot') vscode.postMessage({ type: 'showRoot', id });
   else if (act === 'receipt' || act === 'fidelity') vscode.postMessage({ type: act, id });
@@ -961,45 +1025,281 @@ function todos() {
     return '<div class="card"><div class="kicker">' + esc(harnessName(rec.harness)) + ' · ' + esc(bind) + ' · todos ' + done + '/' + total + '</div>' + todoList(rec.items) + '</div>';
   }).join('');
 }
+function launchId(value) {
+  return typeof value === 'string' && value ? value : '';
+}
+function lastEvent(row) {
+  if (row.last_event) return String(row.last_event);
+  const events = row.events || [];
+  const last = events.length ? events[events.length - 1] : null;
+  return last ? String(last.event || last.detail || '') : '';
+}
+function lastActivity(row) {
+  if (row.last_activity) return row.last_activity;
+  const events = row.events || [];
+  const last = events.length ? events[events.length - 1] : null;
+  return (last && last.ts) || row.finished_at || row.ended_at || row.ts || '';
+}
+function elapsedLabel(value, end) {
+  const ms = (end ? Date.parse(end) : Date.now()) - Date.parse(value || '');
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const minutes = Math.floor(ms / 60000);
+  if (minutes < 1) return '<1m';
+  if (minutes < 60) return minutes + 'm';
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return hours + 'h';
+  return Math.floor(hours / 24) + 'd';
+}
+function depthLabel(row) {
+  if (!Number.isInteger(row.worker_depth) || !Number.isInteger(row.max_depth)) return '';
+  const left = Number.isInteger(row.remaining) ? row.remaining : (row.max_depth - row.worker_depth);
+  return 'Depth ' + row.worker_depth + ' of ' + row.max_depth + ' · ' + (left <= 0 ? 'Direct work only' : left + (left === 1 ? ' level left' : ' levels left'));
+}
+function closedPlanFor(id) {
+  const row = (state.delegations || []).find(item => item.id === id);
+  return !!(row && row.closedPlan);
+}
+function bucketStatus(status) {
+  if (status === 'running' || status === 'starting' || status === 'cancelling') return 'running';
+  if (status === 'completed') return 'completed';
+  if (status === 'failed' || status === 'lost' || status === 'timed_out') return 'failed';
+  return 'uncertain';
+}
+function buildDelegationForest(records, related) {
+  const nodes = [];
+  const localIds = new Set();
+  const add = (row, origin) => {
+    if (!row || !row.id) return;
+    const current = {
+      key: launchId(row.worker_launch) ? 'launch:' + row.worker_launch : 'id:' + row.id + ':attempt:' + (row.attempt || 1),
+      row: row, origin: origin, historical: false, children: [], issue: ''
+    };
+    nodes.push(current);
+    (Array.isArray(row.retries) ? row.retries : []).forEach((retry, index) => {
+      if (!retry) return;
+      const parentLaunch = Object.prototype.hasOwnProperty.call(retry, 'parent_launch') ? retry.parent_launch : undefined;
+      nodes.push({
+        key: launchId(retry.worker_launch) ? 'launch:' + retry.worker_launch : 'id:' + row.id + ':retry:' + (retry.attempt || index),
+        row: {
+          id: row.id,
+          harness: retry.harness || row.harness,
+          status: retry.outcome || 'previous',
+          task: row.task,
+          attempt: retry.attempt,
+          worker_launch: retry.worker_launch,
+          parent_launch: parentLaunch,
+          plan_id: row.plan_id,
+          fork_id: row.fork_id,
+          caller_fork: row.caller_fork,
+          ts: retry.reserved_at,
+          finished_at: retry.ended_at,
+          outcome_root: retry.outcome_root,
+          worker_depth: retry.worker_depth,
+          max_depth: retry.max_depth
+        },
+        origin: origin, historical: true, children: [], issue: parentLaunch === undefined ? 'previous attempt parent launch is unrecorded' : ''
+      });
+    });
+  };
+  for (const row of records) {
+    if (!row || !row.id || localIds.has(row.id)) continue;
+    localIds.add(row.id);
+    add(row, 'local');
+  }
+  for (const row of related) add(row, 'related');
+  const byLaunch = new Map();
+  for (const node of nodes) {
+    const launch = launchId(node.row.worker_launch);
+    if (launch) byLaunch.set(launch, byLaunch.has(launch) ? 'dup' : node);
+  }
+  const coordinator = [];
+  const unresolved = [];
+  nodes.forEach(node => {
+    if (node.historical && node.row.parent_launch === undefined) {
+      unresolved.push(node);
+      return;
+    }
+    const parentLaunch = launchId(node.row.parent_launch);
+    if (!parentLaunch) {
+      if (node.row.worker_depth === 1 || (node.historical && node.row.parent_launch === null)) {
+        coordinator.push(node);
+      } else {
+        node.issue = 'parent launch unrecorded';
+        unresolved.push(node);
+      }
+      return;
+    }
+    const parent = byLaunch.get(parentLaunch);
+    if (!parent || parent === 'dup' || parent === node) {
+      node.issue = parent === 'dup' ? 'ambiguous parent launch' : parent === node ? 'cyclic parentage' : 'parent launch not in this history';
+      unresolved.push(node);
+      return;
+    }
+    parent.children.push(node);
+  });
+  // Each child has at most one proven parent. Unvisited components contain
+  // cycles. Cut one edge so corrupt history cannot hide other workers.
+  const seen = new Set();
+  const walk = root => {
+    const stack = [root];
+    while (stack.length) {
+      const current = stack.pop();
+      if (seen.has(current)) continue;
+      seen.add(current);
+      stack.push(...current.children);
+    }
+  };
+  coordinator.forEach(walk);
+  unresolved.forEach(walk);
+  for (const node of nodes) {
+    if (seen.has(node)) continue;
+    let pivot = node;
+    const chain = new Set();
+    while (!chain.has(pivot)) {
+      chain.add(pivot);
+      pivot = byLaunch.get(pivot.row.parent_launch);
+    }
+    pivot.issue = 'cyclic parentage';
+    const parent = byLaunch.get(pivot.row.parent_launch);
+    parent.children = parent.children.filter(item => item !== pivot);
+    unresolved.push(pivot);
+    walk(pivot);
+  }
+  return { coordinator, unresolved, nodes };
+}
+function renderWorkNodes(roots) {
+  const output = [];
+  const stack = roots.slice().reverse();
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node) { output.push('</div></div>'); continue; }
+    output.push('<div class="tree-node">' + renderWorkRow(node));
+    if (!node.children.length || state.workCollapsed?.[node.key]) {
+      output.push('</div>');
+      continue;
+    }
+    output.push('<div class="tree-kids">');
+    stack.push(null);
+    for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]);
+  }
+  return output.join('');
+}
+function renderWorkRow(node) {
+  const row = node.row;
+  const related = node.origin === 'related';
+  const collapsed = !!state.workCollapsed?.[node.key];
+  const toggle = node.children.length
+    ? '<button class="tree-toggle" data-act="toggleWork" data-id="' + esc(node.key) + '" aria-label="Toggle workers for ' + esc(row.id) + '" aria-expanded="' + String(!collapsed) + '">' + (collapsed ? '+' : '−') + '</button>'
+    : '<span class="tree-toggle spacer"></span>';
+  const finished = row.finished_at || row.ended_at;
+  const elapsed = finished || row.status === 'running' ? elapsedLabel(row.ts, finished) : '';
+  const activity = lastActivity(row);
+  const info = [
+    depthLabel(row),
+    Number.isInteger(row.attempt) ? 'attempt ' + row.attempt : '',
+    node.historical ? 'previous attempt' : '',
+    related && row.caller_fork ? 'caller fork ' + row.caller_fork : '',
+    row.fork_id ? 'fork ' + row.fork_id : '',
+    activity ? 'updated ' + relTime(activity) : '',
+    elapsed ? 'elapsed ' + elapsed : ''
+  ].filter(Boolean).join(' · ');
+  const status = bucketStatus(row.status);
+  const actions = [];
+  if (!related && !node.historical) {
+    if (status === 'failed' && !closedPlanFor(row.id) && !row.closedPlan) {
+      actions.push('<button data-act="reassign" data-id="' + esc(row.id) + '">Reassign</button>');
+    }
+    actions.push('<button class="secondary" data-act="log" data-id="' + esc(row.id) + '">Log</button>');
+  }
+  if (/^[a-f0-9]{40}$/.test(row.outcome_root || '')) {
+    actions.push('<button class="secondary" data-act="receipt" data-id="' + esc(row.outcome_root) + '">Receipt</button>');
+  }
+  const task = String(row.task || row.id);
+  const title = clip(task, 130);
+  const details = [
+    task !== title ? task : '',
+    'ID ' + row.id, row.plan_id && 'Plan ' + row.plan_id,
+    row.parent_harness && 'Delegated by ' + harnessName(row.parent_harness),
+    row.worker_launch ? 'Launch ' + row.worker_launch : 'worker launch unrecorded',
+    row.parent_launch && 'Parent launch ' + row.parent_launch,
+    lastEvent(row) && 'Last event ' + lastEvent(row),
+    finished && 'Finished ' + finished,
+    row.outcome_root && 'Result ' + row.outcome_root,
+    related && 'For logs and reassignment, open the calling checkout.'
+  ].filter(Boolean).map(text => '<div>' + esc(text) + '</div>').join('');
+  return '<div class="tree-row">' + toggle + '<div class="tree-body">' +
+    '<div class="tree-header row"><strong>' + esc(harnessName(row.harness)) + '</strong><span class="tree-state ' + status + '">' + esc(row.status || 'unknown') + '</span></div>' +
+    '<div>' + esc(title) + '</div><div class="muted tree-meta">' + esc(info) + '</div>' +
+    (node.issue ? '<div class="warning">' + esc(node.issue) + '</div>' : '') +
+    '<div class="row tree-actions">' + actions.join('') + '<details class="tree-info"><summary>Details</summary><div class="muted tree-id">' + details + '</div></details></div></div></div>';
+}
 function work() {
-  const rows = state.delegations || [];
+  const graph = state.delegationGraph;
+  const rows = graph
+    ? ((state.delegations && state.delegations.length) ? state.delegations : (graph.records || []))
+    : (state.delegations || []);
+  const related = graph && graph.related || [];
+  const sessions = graph && graph.sessions || [];
   const forks = state.work || [];
-  const graph = state.planGraph;
-  const graphRows = graph && graph.rows || [];
+  const planGraph = state.planGraph;
+  const graphRows = planGraph && planGraph.rows || [];
   const readyPlans = graphRows.filter(row => row.readiness === 'ready');
   const blockedPlans = graphRows.filter(row => (row.status === 'approved' || row.status === 'active') && row.readiness !== 'ready' && row.readiness !== 'complete');
   const planCard = row => '<div class="card"><div>' + esc(row.title || row.id) + '</div><div class="muted">' + esc(row.readiness) + ' · worker ' + esc(row.workerState) + (row.targetFork ? ' · fork ' + esc(row.targetFork) : '') + '</div>' + graphDetails(row) +
     (row.blockers || []).map(item => '<div class="muted">' + esc(item.code) + ': ' + esc(item.detail) + '</div>').join('') +
     '<div class="row"><button class="secondary" data-act="openPlan" data-id="' + esc(row.id) + '">Open plan</button></div></div>';
-  const readiness = graph && graph.unavailable
-    ? '<div class="muted">Plan readiness unavailable: ' + esc(graph.unavailable) + '</div>'
-    : graph
+  const readiness = planGraph && planGraph.unavailable
+    ? '<div class="muted">Plan readiness unavailable: ' + esc(planGraph.unavailable) + '</div>'
+    : planGraph
     ? '<div class="kicker">Parallel-ready plans (' + readyPlans.length + ')</div>' +
       (readyPlans.map(planCard).join('') || '<div class="muted">No authorized plan is ready.</div>') +
       '<div class="kicker">Blocked approved or active plans (' + blockedPlans.length + ')</div>' +
       (blockedPlans.map(planCard).join('') || '<div class="muted">No recorded blockers.</div>') +
       '<div class="muted">This is the CLI plan graph projection; manual delegation remains an explicit choice.</div>'
     : '<div class="muted">Plan readiness has not been inspected.</div>';
-  const degraded = (state.degradedDelegations || []).map(row =>
+  const degradedRows = (graph && graph.degraded) || state.degradedDelegations || [];
+  const degraded = degradedRows.map(row =>
     '<div class="card"><div>degraded</div><div class="muted">' + esc(row.file) + '</div><div class="muted">' + esc(row.reason) + '</div></div>'
   ).join('');
-  const by = {};
-  rows.forEach(r => { (by[r.harness] = by[r.harness] || []).push(r); });
-  const harnesses = Object.keys(by);
-  const work = harnesses.length
-    ? '<div class="row" style="align-items:flex-start">' + harnesses.map(h => {
-    const cards = by[h].map(r => {
-      const fail = ['failed','lost','timed_out'].includes(r.status);
-      const reassign = fail && !r.closedPlan;
-      const depth = Number.isInteger(r.worker_depth) && Number.isInteger(r.max_depth)
-        ? '<div class="muted">Depth ' + r.worker_depth + ' of ' + r.max_depth + ' · ' + (r.max_depth === r.worker_depth ? 'Direct work only' : (r.max_depth - r.worker_depth) + ' levels left') + '</div>' : '';
-      return '<div class="card' + (fail ? ' fail' : '') + '"><div>' + esc(r.status) + '</div>' + depth + '<div class="muted">' + esc(r.task) + '</div><div class="muted">' + esc(r.id) + '</div>' +
-        (reassign ? '<div class="row" style="margin-top:8px"><button data-act="reassign" data-id="' + esc(r.id) + '">Reassign</button><button class="secondary" data-act="log" data-id="' + esc(r.id) + '">Log</button></div>' : '<div class="row" style="margin-top:8px"><button class="secondary" data-act="log" data-id="' + esc(r.id) + '">Log</button></div>') +
-        '</div>';
-    }).join('');
-    return '<div class="lane"><div class="kicker">' + esc(h) + '</div>' + cards + '</div>';
-    }).join('') + '</div>'
+  const malformed = ((graph && graph.malformed) || []).map(row =>
+    '<div class="card"><div>malformed</div><div class="muted">' + esc(row.reason) + '</div></div>'
+  ).join('');
+  const forest = buildDelegationForest(rows, related);
+  const counts = { running: 0, completed: 0, failed: 0, uncertain: 0, reviewable: 0 };
+  forest.nodes.forEach(node => {
+    if (node.historical) return;
+    counts[bucketStatus(node.row.status)]++;
+    if (node.row.status === 'completed' && node.row.outcome_root && !closedPlanFor(node.row.id)) counts.reviewable++;
+  });
+  const summary = forest.nodes.length
+    ? '<div class="muted work-summary">' +
+      counts.running + ' running · ' + counts.completed + ' completed · ' + counts.failed + ' failed/lost · ' +
+      counts.uncertain + ' uncertain' + (counts.reviewable ? ' · ' + counts.reviewable + ' reviewable' : '') + '</div>'
+    : '';
+  const parents = new Set(forest.coordinator.map(node => node.row.parent_harness).filter(Boolean));
+  const coordCollapsed = !!(state.workCollapsed && state.workCollapsed.coordinator);
+  const coordKids = coordCollapsed ? '' : renderWorkNodes(forest.coordinator);
+  const coordToggle = forest.coordinator.length
+    ? '<button class="tree-toggle" data-act="toggleWork" data-id="coordinator" aria-label="Toggle coordinator workers" aria-expanded="' + String(!coordCollapsed) + '">' + (coordCollapsed ? '+' : '−') + '</button>'
+    : '<span class="tree-toggle spacer"></span>';
+  const coordinator = '<div class="tree-node"><div class="tree-row">' + coordToggle +
+    '<div class="tree-body"><div>Coordinator</div><div class="muted">Level 0' +
+    (parents.size ? ' · ' + esc([...parents].map(harnessName).join(', ')) : '') +
+    '</div></div></div>' + (coordKids ? '<div class="tree-kids">' + coordKids + '</div>' : '') + '</div>';
+  const unresolved = forest.unresolved.length
+    ? '<div class="kicker">Unresolved parentage</div>' + renderWorkNodes(forest.unresolved)
+    : '';
+  const tree = (rows.length || related.length)
+    ? '<div class="kicker">Delegation tree</div>' + summary + '<div class="work-tree">' + coordinator + unresolved + '</div>'
     : '<div class="muted">No delegated work is running.</div>';
+  const sessionBlock = sessions.length
+    ? '<details class="tree-sessions"><summary>Registered sessions (' + sessions.length + ')</summary><div class="muted">Registration does not show whether a session is active or finished.</div>' +
+      sessions.map(row =>
+        '<div class="card"><div>' + esc(harnessName(row.harness)) + (row.fork ? ' · ' + esc(row.fork) : ' · trunk') + '</div>' +
+        '<div class="muted tree-id">' + esc(row.address) + '</div>' +
+        '<div class="muted">' + esc(row.session) + (row.registered_at ? ' · registered ' + esc(relTime(row.registered_at)) : '') + '</div></div>'
+      ).join('') + '</details>'
+    : '';
   const ready = forks.filter(card => card.phase === 'ready');
   const selected = state.selectedForks || [];
   const branches = forks.length
@@ -1020,7 +1320,7 @@ function work() {
   const merge = ready.length ? '<div class="row"><button data-act="prepareMerge"' + (selected.length ? '' : ' disabled') + '>Prepare integration (' + selected.length + ')</button></div><div class="muted">A coordinating agent reviews conflicts and continues a prepared merge; this panel never chooses source resolutions.</div>' : '';
   const compat = renderIntegrationCompat(!!state.integrationStale);
   const attemptBlock = renderAttemptBlock(state.attempt, state.attemptStatusUnavailable);
-  return '<div class="row"><button data-act="broadcast">Broadcast</button><button class="secondary" data-act="broadcastHistory">Recent broadcasts</button><button class="secondary" data-act="inspectPeers">Inspect peer messaging</button></div>' + compat + readiness + work + degraded + branches + attemptBlock + merge;
+  return '<div class="row"><button data-act="broadcast">Broadcast</button><button class="secondary" data-act="broadcastHistory">Recent broadcasts</button><button class="secondary" data-act="inspectPeers">Inspect peer messaging</button></div>' + compat + tree + degraded + malformed + sessionBlock + readiness + branches + attemptBlock + merge;
 }
 function learningsPanel() {
   const rows = state.learnings || [];

@@ -278,14 +278,58 @@ async function offerDocsOnly(): Promise<void> {
   }
 }
 
+export interface DelegateListRetry {
+  worker_depth?: number;
+  max_depth?: number;
+  reserved_at?: string | null;
+  ended_at?: string | null;
+  outcome_root?: string | null;
+  attempt?: number;
+  worker_launch?: string | null;
+  parent_launch?: string | null;
+  harness?: string | null;
+  outcome?: string | null;
+}
+
+export interface DelegateListRecord {
+  id: string;
+  harness: string;
+  status: string;
+  task: string;
+  worker_launch?: string | null;
+  parent_launch?: string | null;
+  parent_harness?: string | null;
+  worker_depth?: number;
+  max_depth?: number;
+  remaining?: number;
+  attempt?: number;
+  retries?: DelegateListRetry[];
+  plan_id?: string | null;
+  fork_id?: string | null;
+  caller_fork?: string | null;
+  ts?: string | null;
+  last_activity?: string | null;
+  last_event?: string | null;
+  finished_at?: string | null;
+  outcome_root?: string | null;
+}
+
+export interface DelegateListSession {
+  address: string;
+  harness: string;
+  session: string;
+  fork: string | null;
+  registered_at?: string;
+}
+
 export interface DelegateListReport {
-  records: Array<{
-    id: string;
-    harness: string;
-    status: string;
-    task: string;
-  }>;
+  records: DelegateListRecord[];
   degraded: Array<{ file: string; reason: string }>;
+  /** True when IDs come from the JSON graph and must be matched exactly. */
+  exact?: boolean;
+  related?: DelegateListRecord[];
+  sessions?: DelegateListSession[];
+  malformed?: Array<{ reason: string }>;
 }
 
 /** Ordinary rows are `id · harness · status · task`; degraded observations
@@ -313,4 +357,124 @@ export function parseDelegateList(text: string): DelegateListReport {
     });
   }
   return report;
+}
+
+function optionalText(value: unknown): string | null | undefined {
+  if (value == null) return value as null | undefined;
+  return typeof value === "string" ? value : undefined;
+}
+
+function optionalInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) ? value : undefined;
+}
+
+function parseRetry(value: unknown): DelegateListRetry | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const row = value as Record<string, unknown>;
+  return {
+    worker_depth: optionalInt(row.worker_depth),
+    max_depth: optionalInt(row.max_depth),
+    reserved_at: optionalText(row.reserved_at),
+    ended_at: optionalText(row.ended_at),
+    outcome_root: optionalText(row.outcome_root),
+    attempt: optionalInt(row.attempt),
+    worker_launch: optionalText(row.worker_launch),
+    parent_launch: optionalText(row.parent_launch),
+    harness: optionalText(row.harness),
+    outcome: optionalText(row.outcome),
+  };
+}
+
+function parseListRecord(value: unknown): DelegateListRecord | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== "string" || !row.id) return undefined;
+  const retries = Array.isArray(row.retries)
+    ? row.retries.map(parseRetry).filter((item): item is DelegateListRetry => !!item)
+    : undefined;
+  return {
+    id: row.id,
+    harness: typeof row.harness === "string" && row.harness ? row.harness : "unknown",
+    status: typeof row.status === "string" && row.status ? row.status : "unknown",
+    task: typeof row.task === "string" ? row.task : "",
+    worker_launch: optionalText(row.worker_launch),
+    parent_launch: optionalText(row.parent_launch),
+    parent_harness: optionalText(row.parent_harness),
+    worker_depth: optionalInt(row.worker_depth),
+    max_depth: optionalInt(row.max_depth),
+    remaining: optionalInt(row.remaining),
+    attempt: optionalInt(row.attempt),
+    retries,
+    plan_id: optionalText(row.plan_id),
+    fork_id: optionalText(row.fork_id),
+    caller_fork: optionalText(row.caller_fork),
+    ts: optionalText(row.ts),
+    last_activity: optionalText(row.last_activity),
+    last_event: optionalText(row.last_event),
+    finished_at: optionalText(row.finished_at),
+    outcome_root: optionalText(row.outcome_root),
+  };
+}
+
+function parseSession(value: unknown): DelegateListSession | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const row = value as Record<string, unknown>;
+  if (typeof row.address !== "string" || !row.address || typeof row.harness !== "string" || !row.harness ||
+      typeof row.session !== "string" || !row.session) {
+    return undefined;
+  }
+  return {
+    address: row.address,
+    harness: row.harness,
+    session: row.session,
+    fork: row.fork === null || typeof row.fork === "string" ? row.fork : null,
+    registered_at: typeof row.registered_at === "string" ? row.registered_at : undefined,
+  };
+}
+
+/** Parse `delegate list --json`. Unknown schemas and non-JSON stay undefined
+ * so the Work view can fall back to the text list and store records. */
+export function parseDelegateListJson(text: string): DelegateListReport | undefined {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return undefined;
+  const value = doc as Record<string, unknown>;
+  if (value.schema_version !== "stateroot.delegation-list.v1" || !Array.isArray(value.records)) {
+    return undefined;
+  }
+  const malformed: Array<{ reason: string }> = [];
+  const takeRecords = (rows: unknown, label: string): DelegateListRecord[] => {
+    if (!Array.isArray(rows)) return [];
+    const out: DelegateListRecord[] = [];
+    rows.forEach((row, index) => {
+      const parsed = parseListRecord(row);
+      if (parsed) out.push(parsed);
+      else malformed.push({ reason: `${label}[${index}] is missing an exact id` });
+    });
+    return out;
+  };
+  const degraded = Array.isArray(value.degraded)
+    ? value.degraded.flatMap((row) => {
+        if (!row || typeof row !== "object" || Array.isArray(row)) return [];
+        const item = row as Record<string, unknown>;
+        return typeof item.file === "string" && typeof item.reason === "string"
+          ? [{ file: item.file, reason: item.reason }]
+          : [];
+      })
+    : [];
+  const sessions = Array.isArray(value.sessions)
+    ? value.sessions.map(parseSession).filter((row): row is DelegateListSession => !!row)
+    : [];
+  return {
+    exact: true,
+    records: takeRecords(value.records, "records"),
+    related: takeRecords(value.related, "related"),
+    sessions,
+    degraded,
+    malformed: malformed.length ? malformed : undefined,
+  };
 }

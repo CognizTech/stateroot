@@ -241,6 +241,10 @@ pub(crate) fn valid_advance(name: &str, old: &[u8], new: &[u8]) -> bool {
     for key in [
         "attempt",
         "fingerprint",
+        "worker_launch",
+        "parent_launch",
+        "parent_harness",
+        "caller_fork",
         "task",
         "harness",
         "fork_binding",
@@ -317,24 +321,19 @@ impl DelegationEntry {
     }
 }
 
-/// Why a store entry is degraded (concise, stable vocabulary).
-fn degraded_reason(path: &Path) -> Option<String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(_) => return Some("unreadable file".into()),
-    };
-    let value: Value = match serde_json::from_str(&text) {
-        Ok(value) => value,
-        Err(_) => return Some("unparseable JSON".into()),
-    };
-    match value.get("schema_version").and_then(Value::as_str) {
+/// Parse one version of the record so a racing replacement cannot bypass
+/// validation or disappear between validation and display.
+fn read_entry(path: &Path) -> Result<Value, String> {
+    let text = std::fs::read_to_string(path).map_err(|_| "unreadable file")?;
+    let record: Value = serde_json::from_str(&text).map_err(|_| "unparseable JSON")?;
+    match record["schema_version"].as_str() {
         Some(SCHEMA_V1) | Some(SCHEMA_V2) | None => {}
-        Some(other) => return Some(format!("unsupported schema_version {other}")),
+        Some(other) => return Err(format!("unsupported schema_version {other}")),
     }
-    match value.get("id").and_then(Value::as_str) {
-        Some(id) if !id.is_empty() => None,
-        _ => Some("record without id".into()),
+    if record["id"].as_str().is_none_or(str::is_empty) {
+        return Err("record without id".into());
     }
+    Ok(record)
 }
 
 /// Read every entry of the project's delegation store, records newest first
@@ -352,17 +351,9 @@ pub fn read_entries(project_dir: &Path) -> Vec<DelegationEntry> {
         if path.extension().is_none_or(|x| x != "json") {
             continue;
         }
-        match degraded_reason(&path) {
-            None => {
-                let Ok(text) = std::fs::read_to_string(&path) else {
-                    continue;
-                };
-                let Ok(value) = serde_json::from_str::<Value>(&text) else {
-                    continue;
-                };
-                records.push((path, value));
-            }
-            Some(reason) => degraded.push(DelegationEntry::Degraded { path, reason }),
+        match read_entry(&path) {
+            Ok(value) => records.push((path, value)),
+            Err(reason) => degraded.push(DelegationEntry::Degraded { path, reason }),
         }
     }
     records.sort_by(|a, b| {

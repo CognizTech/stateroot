@@ -244,6 +244,87 @@ test("copy buttons post copyCmd to the extension — nothing executes in the web
   );
 });
 
+test("Work tree nests exact launch parentage, previous attempts and keeps collapse across pushes", () => {
+  const { panel, posted, push } = loadWorkbench();
+  const parentLaunch = "11111111-1111-4111-8111-111111111111";
+  const oldLaunch = "22222222-2222-4222-8222-222222222222";
+  const childLaunch = "33333333-3333-4333-8333-333333333333";
+  const graph = {
+    schema_version: "stateroot.delegation-list.v1",
+    exact: true,
+    records: [
+      {
+        id: "parent", harness: "claude", status: "running", task: "Coordinate nested work",
+        worker_launch: parentLaunch, parent_launch: null, worker_depth: 1, max_depth: 4, remaining: 3,
+        attempt: 2, ts: "2026-12-30T10:00:00Z", last_activity: "2026-12-30T10:05:00Z", last_event: "progress",
+        retries: [{ attempt: 1, worker_launch: oldLaunch, parent_launch: null, harness: "kimi", outcome: "failed" }],
+      },
+      {
+        id: "child-old", harness: "codex", status: "completed", task: "Finish first attempt",
+        worker_launch: childLaunch, parent_launch: oldLaunch, worker_depth: 2, max_depth: 4, remaining: 2,
+        attempt: 1, outcome_root: "a".repeat(40), finished_at: "2026-12-30T09:50:00Z",
+      },
+      {
+        id: "legacy", harness: "codex", status: "unknown", task: "Legacy <script>alert(1)</script>",
+      },
+    ],
+    related: [{
+      id: "fork-child", harness: "kimi", status: "running", task: "Work in fork checkout",
+      worker_launch: "44444444-4444-4444-8444-444444444444", parent_launch: parentLaunch,
+      caller_fork: "plan-fork", worker_depth: 2, max_depth: 4, remaining: 2, attempt: 1,
+    }],
+    sessions: [{ address: "a".repeat(32), harness: "cursor", session: "native-1", fork: null, registered_at: "2026-12-30T08:00:00Z" }],
+    degraded: [],
+  };
+  let html = push({ ...BASE, delegationGraph: graph, delegations: graph.records });
+  assert.match(html, /Coordinator/);
+  assert.match(html, /Level 0/);
+  assert.match(html, /Depth 1 of 4 · 3 levels left/);
+  assert.match(html, /attempt 2/);
+  assert.match(html, /previous attempt/);
+  assert.match(html, /Finish first attempt/);
+  assert.match(html, /1 reviewable/);
+  assert.ok(html.includes("fork-child"));
+  assert.ok(html.includes("caller fork plan-fork") || html.includes("plan-fork"));
+  assert.ok(!html.includes('data-act="log" data-id="fork-child"'), "related checkout workers keep actions in their owner");
+  assert.ok(html.includes('data-act="log" data-id="parent"'));
+  assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+  assert.ok(!html.includes("<script>alert(1)</script>"));
+  assert.match(html, /Registered sessions/);
+  assert.match(html, /does not show whether a session is active or finished/);
+  const parentKey = "launch:" + parentLaunch;
+  panel.listeners.click({ target: { nodeType: 1, closest: () => ({
+    getAttribute: key => key === "data-act" ? "toggleWork" : key === "data-id" ? parentKey : null,
+  }) } });
+  html = panel.innerHTML;
+  assert.ok(!html.includes("fork-child"), "collapse hides nested children");
+  html = push({ delegationGraph: graph, delegations: graph.records });
+  assert.ok(!html.includes("fork-child"), "collapse survives poll pushes");
+  assert.equal(posted.filter(msg => msg.type === "toggleWork").length, 0);
+});
+
+test("Work tree keeps unresolved, cyclic and legacy parentage visible", () => {
+  const { push } = loadWorkbench();
+  const html = push({
+    ...BASE,
+    delegations: [
+      { id: "orphan", harness: "claude", status: "running", task: "Missing parent", worker_launch: "launch-orphan", parent_launch: "launch-missing", attempt: 1 },
+      { id: "cycle-a", harness: "codex", status: "running", task: "Cycle A", worker_launch: "launch-a", parent_launch: "launch-b", attempt: 1 },
+      { id: "cycle-b", harness: "kimi", status: "failed", task: "Cycle B", worker_launch: "launch-b", parent_launch: "launch-a", attempt: 1 },
+      { id: "plain", harness: "claude", status: "failed", task: "Legacy card", worker_depth: 1, max_depth: 2 },
+    ],
+  });
+  assert.match(html, /Unresolved parentage/);
+  assert.match(html, /parent launch not in this history/);
+  assert.match(html, /cyclic parentage/);
+  assert.match(html, /Cycle A/);
+  assert.match(html, /Cycle B/);
+  assert.match(html, /Depth 1 of 2 · 1 level left/);
+  assert.ok(html.includes('data-act="reassign" data-id="plain"'));
+  assert.ok(html.includes('data-act="log" data-id="plain"'));
+  assert.match(html, /worker launch unrecorded/);
+});
+
 test("render preserves panel scroll position across poll pushes", () => {
   const { panel, push } = loadWorkbench();
   let top = 0;

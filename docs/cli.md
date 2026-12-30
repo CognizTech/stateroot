@@ -518,8 +518,21 @@ the partial work root.
 ```bash
 stateroot delegate --to codex --task "add the failing parser test"
 stateroot delegate list                    # every delegation with live status
+stateroot delegate list --json             # worker tree and session registrations
 stateroot delegate status <id>             # the record + a bounded log tail
 ```
+
+The Work tab uses `stateroot.delegation-list.v1`. Each new worker has a
+`worker_launch` ID for that attempt. A nested launch records the calling
+worker's ID as `parent_launch` when the launching checkout matches.
+Retries retain the old launch ID so earlier children keep their original
+parent. Depth describes the delegation limit. A missing parent stays unknown.
+
+The report includes current checkout `records`, `related` work from verified
+fork checkouts, and `degraded` records. Use the owning checkout for logs and
+reassignment. The separate `sessions` list shows registrations without a
+matched worker launch. A registered session may have closed. After a restart,
+check uncertain workers and their saved results before starting another attempt.
 
 - **The worker** — the spawn launches a detached copy of the same binary
   (hidden `--_worker`) with stdout/stderr redirected into

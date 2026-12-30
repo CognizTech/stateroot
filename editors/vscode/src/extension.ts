@@ -7,6 +7,7 @@ import {
   cliPath,
   isCliProbeAvailable,
   parseDelegateList,
+  parseDelegateListJson,
   type DelegateListReport,
   refreshCliProbe,
   readDelegationTargets,
@@ -89,6 +90,7 @@ export function activate(context: vscode.ExtensionContext) {
   let rootB: string | undefined;
   let compareText: string | undefined;
   let liveDelegations: DelegateListReport | undefined;
+  let delegationGraph: DelegateListReport | undefined;
   let lineage: LineageProjection | undefined;
   let lineageUnavailable = false;
   let lineageLoading = false;
@@ -145,6 +147,7 @@ export function activate(context: vscode.ExtensionContext) {
       rootB,
       compareText,
       liveDelegations: liveRoot === root ? liveDelegations : undefined,
+      delegationGraph: liveRoot === root ? delegationGraph : undefined,
       lineage: liveRoot === root ? lineage : undefined,
       lineageUnavailable: liveRoot === root && lineageUnavailable,
       lineageLoading: liveRoot === root && lineageLoading,
@@ -219,8 +222,11 @@ export function activate(context: vscode.ExtensionContext) {
   };
 
   const syncPoll = (state: Snapshot | { initialized: false }) => {
-    const running =
-      state.initialized && state.delegations.some((d) => d.status === "running");
+    const running = state.initialized && (
+      state.delegations.some((d) => d.status === "running") ||
+      (workbench.visible && (selectedTab === "work" || selectedTab === "crew") &&
+        state.delegationGraph?.related?.some(d => d.status === "running"))
+    );
     if (running && !poll) {
       poll = setInterval(() => void refreshLive(), 3000);
     } else if (!running && poll) {
@@ -237,20 +243,40 @@ export function activate(context: vscode.ExtensionContext) {
     if (lineageLoading && liveRoot === root) return;
     const request = ++lineageRequest;
     const offset = liveRoot === root ? lineage?.pagination?.offset || 0 : 0;
-    const [text, currentLineage] = await Promise.all([
-      runCliReport(["delegate", "list"], root, output, 20_000, {
+    const workOpen = workbench.visible && (selectedTab === "work" || selectedTab === "crew");
+    const readDelegations = async (): Promise<{ report?: DelegateListReport; graph?: DelegateListReport }> => {
+      if (workOpen) {
+        const jsonText = await runCliReport(["delegate", "list", "--json"], root, output, 20_000, {
+          allowInstall: false,
+          notifyOnError: false,
+        });
+        const graph = jsonText ? parseDelegateListJson(jsonText) : undefined;
+        if (graph) return { report: graph, graph };
+        if (jsonText && !jsonText.trim().startsWith("{")) {
+          return { report: parseDelegateList(jsonText) };
+        }
+      }
+      const text = await runCliReport(["delegate", "list"], root, output, 20_000, {
         allowInstall: false,
         notifyOnError: false,
-      }),
+      });
+      return { report: text === undefined ? undefined : parseDelegateList(text) };
+    };
+    const [{ report, graph }, currentLineage] = await Promise.all([
+      readDelegations(),
       readParallelWork(root, output, offset),
     ]);
     if (projectRoot() !== root || request !== lineageRequest) return;
-    const report = text === undefined ? undefined : parseDelegateList(text);
+    const nextGraph = workOpen
+      ? (graph ?? (report ? undefined : (liveRoot === root ? delegationGraph : undefined)))
+      : (liveRoot === root ? delegationGraph : undefined);
     if (liveRoot === root && lineageUnavailable === !currentLineage && !lineageLoadError &&
         (!report || isDeepStrictEqual(liveDelegations, report)) &&
+        isDeepStrictEqual(delegationGraph, nextGraph) &&
         (!currentLineage || isDeepStrictEqual(lineage, currentLineage))) return;
     if (liveRoot !== root) {
       liveDelegations = undefined;
+      delegationGraph = undefined;
       lineage = undefined;
       lineageLoading = false;
       lineageLoadError = undefined;
@@ -258,6 +284,7 @@ export function activate(context: vscode.ExtensionContext) {
     liveRoot = root;
     lineageUnavailable = !currentLineage;
     if (report) liveDelegations = report;
+    delegationGraph = nextGraph;
     if (currentLineage) {
       if (offset && lineage?.pagination && currentLineage.pagination?.history !== lineage.pagination.history) {
         const latest = await readParallelWork(root, output);
@@ -452,6 +479,7 @@ export function activate(context: vscode.ExtensionContext) {
     if (type === "ready" || type === "visible") {
       reconcile();
       push();
+      if (selectedTab === "work" || selectedTab === "crew" || selectedTab === "lineage") void refreshLive();
       return;
     }
     if (type === "inspectBoundary" && typeof msg.id === "string") {
@@ -485,6 +513,7 @@ export function activate(context: vscode.ExtensionContext) {
       push();
       if (tab === "intelligence") void refreshIntelligence();
       if (tab === "lineage" && (!lineage || lineageUnavailable)) void refreshLive();
+      if (tab === "work" || tab === "crew") void refreshLive();
       if (tab === "plans" || tab === "work" || tab === "crew") void refreshPlanGraph();
       return;
     }
@@ -502,6 +531,7 @@ export function activate(context: vscode.ExtensionContext) {
       push();
       if (selectedTab === "intelligence") void refreshIntelligence();
       if (selectedTab === "lineage" && (!lineage || lineageUnavailable)) void refreshLive();
+      if (selectedTab === "work" || selectedTab === "crew") void refreshLive();
       if (["plans", "work", "crew"].includes(selectedTab)) void refreshPlanGraph();
       return;
     }
@@ -1188,6 +1218,7 @@ export function activate(context: vscode.ExtensionContext) {
       workbench.reveal(selectedTab);
       push();
       if (selectedTab === "lineage" && (!lineage || lineageUnavailable)) void refreshLive();
+      if (selectedTab === "work" || selectedTab === "crew") void refreshLive();
       if (selectedTab === "intelligence") void refreshIntelligence();
       if (["plans", "work", "crew"].includes(selectedTab)) void refreshPlanGraph();
     }),

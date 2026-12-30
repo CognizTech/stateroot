@@ -194,6 +194,11 @@ its own workers. Limits are absolute from the coordinator. Descendants may
 tighten them. At zero remaining, finish directly or report the blocker.
 Verify child results before reporting completion. See [nested delegation](references/protocol.md#nested-delegation).
 
+Use `stateroot delegate list --json` or the editor's Work tab for the
+delegation tree. Match `parent_launch` to the exact worker attempt, including
+earlier attempts on retry. Keep unlinked registrations separate from worker
+outcomes. On older clients use `delegate list` and `delegate status <id>`.
+
 StateRoot can send a manual delegation's outcome back to the calling session.
 Use the normal `delegate` command in a session with native tool-result hooks.
 When your host cannot provide the exact session in those hooks, pass your own

@@ -45,13 +45,10 @@ fn receipt_path(owner: &Path, request: Uuid) -> PathBuf {
         .join(format!("{request}.json"))
 }
 
-pub(super) fn reserve(
+pub(super) fn parent_peer(
     caller: &Path,
-    record: &Value,
     parent_address: Option<&str>,
-) -> Result<Option<String>> {
-    let id = record["id"].as_str().context("delegation has no id")?;
-    super::validate_key(id)?;
+) -> Result<Option<stateroot_core::peers::Peer>> {
     let mailbox = Mailbox::open(caller)?;
     let parent = if let Some(address) = parent_address {
         Some(mailbox.own(address, None)?)
@@ -64,6 +61,16 @@ pub(super) fn reserve(
     } else {
         None
     };
+    Ok(parent)
+}
+
+pub(super) fn reserve(
+    caller: &Path,
+    record: &Value,
+    parent: Option<stateroot_core::peers::Peer>,
+) -> Result<Option<String>> {
+    let id = record["id"].as_str().context("delegation has no id")?;
+    super::validate_key(id)?;
     let request = Uuid::now_v7();
     let watch = Watch {
         caller_fork: local_store::fork_context(caller).map(|context| context.fork),

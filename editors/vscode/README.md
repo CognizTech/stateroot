@@ -46,7 +46,7 @@ depend on the connected agent and its installed CLI.
 
 In **Work → Broadcast**, select at least two registered conversations across the project’s forks. Send a one-way notice, ask each agent to reply, or request steering for work already in progress. Sending may wake idle agents. **Recent broadcasts** keeps the last 20 receipt references for this editor workspace. Choose a recipient to read the exchange or refresh to check for replies. After an interrupted send, use **Retry same request** to preserve the original recipients.
 
-In **Plans**, choose **Set depth and run** to set a limit for a parallel plan. A depth of 1 allows a direct worker. A depth of 2 also lets that worker delegate. **Run in parallel** uses the CLI default. Work cards show the depth and remaining levels when the CLI records them. Both broadcast and depth controls require a CLI with these commands.
+In **Plans**, choose **Set depth and run** to set a limit for a parallel plan. A depth of 1 allows a direct worker. A depth of 2 also lets that worker delegate. **Run in parallel** uses the CLI default. In **Work**, collapse a branch to focus on another worker. Older CLIs can show saved records even when parent information is missing. Both broadcast and depth controls require a CLI with these commands.
 
 When two agents are already working in this project, ask one to send the other a question through StateRoot. In **Work → Inspect peer messaging**, find registered sessions by harness and fork, copy an exact address for your agent, or open an exchange by its ID to see the question, reply and delivery status. This inspector requires StateRoot CLI **v0.2.17** or later.
 
@@ -82,11 +82,11 @@ restores project files from a saved root.
     including Command Code when installed. This requires StateRoot CLI v0.2.16 or later.
   - **Todos** — federated todo lists from every harness, plan-bound and
     standalone.
-  - **Crew** — see parallel-ready and blocked plans from the same CLI graph,
-    reassign failed delegations in their original checkout, and inspect logs.
-  - **Work** — distinguish prepared merges, reconciliation and staged candidates,
-    with the next CLI commands for the coordinating agent. A staged candidate
-    does not by itself prove that verification passed.
+  - **Work** — follow workers and their children, check remaining depth,
+    and see which attempt produced a result. Expand Details for the plan,
+    fork and last activity. Inspect logs and reassign failed delegations
+    from the checkout that launched them. Other registered sessions appear
+    separately. The same tab shows plan readiness and merge preparation.
   - **Learnings** — the shared taste pool: accept, edit, reject.
   - **Memory** — the curated hot-apex of facts.
   - **Intelligence** — inspect discovered Skills and rules, canonical MCP
