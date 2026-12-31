@@ -3,7 +3,7 @@
 All notable changes to StateRoot. Format loosely follows Keep a Changelog;
 StateRoot is pre-1.0 and milestones land as minor versions.
 
-## Unreleased
+## v0.3.0 — 2026-12-31
 
 - Coordinate approved plans between two projects in the same local profile.
   Confirm the scope once, track each plan through verification and receive
@@ -16,6 +16,15 @@ StateRoot is pre-1.0 and milestones land as minor versions.
   Portable exports now handle packed Git objects.
 - Follow superseded decisions to their replacements and detect source
   changes during knowledge synthesis.
+- Bind a delegated plan to the revision and project snapshot the worker
+  receives. Check that merge verification still applies to the staged files.
+- Recover explicitly keyed MCP proxy calls with compatible providers.
+  After a lost reply, StateRoot checks what the provider received before
+  retrying and leaves uncertain outcomes visible.
+- Follow nested delegations in the VS Code and Cursor Work view. Expand
+  a worker to inspect its children, earlier attempts and saved results.
+- Improve Windows service diagnostics and session delivery for CodeBuddy,
+  WorkBuddy Code, Claude Code and Codex.
 
 ## v0.2.26 — 2026-12-25
 
