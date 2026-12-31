@@ -53,7 +53,8 @@ struct Plan {
     agents_md: AgentsMdAction,
     stubs: Vec<(PathBuf, StubAction)>,
     registered: bool,
-    /// Refs under refs/stateroot/* present in the project's repo.
+    /// The namespace and refs owned by this checkout.
+    ref_namespace: String,
     stateroot_refs: Vec<String>,
     /// Cross-scope traces (workspace bubble, persona keys, transcripts).
     full_targets: Vec<FullTarget>,
@@ -148,21 +149,22 @@ fn stub_action(path: &Path, asset: Option<&[u8]>) -> Option<StubAction> {
     }
 }
 
-fn collect_stateroot_refs(project_dir: &Path) -> Vec<String> {
+fn collect_stateroot_refs(project_dir: &Path) -> (String, Vec<String>) {
     if !project_dir.join(".git").exists() {
-        return Vec::new();
+        return Default::default();
     }
     let Ok(repo) = git2::Repository::open(project_dir) else {
-        return Vec::new();
+        return Default::default();
     };
     let Ok(scope) = stateroot_core::roots::lineage_refs(&repo) else {
-        return Vec::new();
+        return Default::default();
     };
     // A fork borrows the owner's refs. Removing its configuration must
     // never delete the owner's lineage. Keep legacy mixed refs for recovery.
     if stateroot_core::local_store::fork_context(project_dir).is_some() {
-        return Vec::new();
+        return Default::default();
     }
+    let namespace = scope.latest.trim_end_matches("latest").to_owned();
     let mut refs = Vec::new();
     let prefixes = if scope.legacy_shared() {
         Vec::new()
@@ -182,7 +184,7 @@ fn collect_stateroot_refs(project_dir: &Path) -> Vec<String> {
         refs.push(scope.latest);
     }
     refs.sort();
-    refs
+    (namespace, refs)
 }
 
 /// Path spellings a trace may carry. Built from both the path as given and
@@ -378,7 +380,7 @@ fn build_plan(ctx: &Ctx, full: bool) -> anyhow::Result<Plan> {
     let registered = config::lookup_project(&ctx.config_dir, &project_dir)
         .map_err(|e| anyhow::anyhow!(e))?
         .is_some();
-    let stateroot_refs = collect_stateroot_refs(&project_dir);
+    let (ref_namespace, stateroot_refs) = collect_stateroot_refs(&project_dir);
     let agents_md = agents_md_action(&project_dir);
     let (full_targets, kimi_session_marks, registry_prune) = if full {
         match stateroot_core::harness_install::home_dir() {
@@ -389,6 +391,7 @@ fn build_plan(ctx: &Ctx, full: bool) -> anyhow::Result<Plan> {
         (Vec::new(), Vec::new(), 0)
     };
     Ok(Plan {
+        ref_namespace,
         stateroot_refs,
         project_dir,
         entry,
@@ -420,8 +423,9 @@ fn print_plan(plan: &Plan) {
     }
     if !plan.stateroot_refs.is_empty() {
         println!(
-            "  - delete {} StateRoot Git ref(s) (roots, forks, latest — your branches are never touched)",
-            plan.stateroot_refs.len()
+            "  - delete {} git ref(s) under {} (your branches are never touched)",
+            plan.stateroot_refs.len(),
+            plan.ref_namespace
         );
     }
     match plan.agents_md {
@@ -517,7 +521,10 @@ pub async fn run(ctx: &Ctx, yes: bool, dry_run: bool, full: bool) -> anyhow::Res
                     }
                 }
             }
-            println!("  deleted {} StateRoot Git ref(s)", removed);
+            println!(
+                "  deleted {removed} git ref(s) under {}",
+                plan.ref_namespace
+            );
         }
     }
 
