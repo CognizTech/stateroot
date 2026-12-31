@@ -2489,7 +2489,7 @@ fn retained_restoration_tree(
 }
 
 fn retained_runtime_path(path: &str) -> bool {
-    if path == ".stateroot/ingest-gov.json" {
+    if path == INGEST_GOV_PATH || device_runtime_path(path) {
         return true;
     }
     [
@@ -3607,6 +3607,9 @@ pub struct RetainedMainPath {
 }
 
 fn retained_main_path_allowed(path: &str) -> bool {
+    if device_runtime_path(path) {
+        return true;
+    }
     if path.contains('\\') {
         return false;
     }
@@ -6666,8 +6669,24 @@ const SPOOL_CURRENT_PATH: &str = ".stateroot/spool/current.json";
 /// `.stateroot/ingest-gov.json` — wiki ingest compiler skip cache.
 const INGEST_GOV_PATH: &str = ".stateroot/ingest-gov.json";
 
+// These files belong to the receiving installation, even on first checkout.
+// Preserve absence too, so another device's queued operations cannot run here.
+fn device_runtime_path(path: &str) -> bool {
+    matches!(
+        path.strip_prefix(".stateroot/"),
+        Some(
+            local_store::FIRST_RUN_PATH
+                | local_store::OUTBOX_PATH
+                | local_store::OUTBOX_DRAINING_PATH
+                | crate::memory_federation::FEDERATION_PATH
+                | "tools/mcp.projections.json"
+        )
+    )
+}
+
 pub(crate) fn receiver_owned_path(path: &str, controls: bool) -> bool {
-    crate::todo_federation::current_binding_path(path)
+    device_runtime_path(path)
+        || crate::todo_federation::current_binding_path(path)
         || matches!(
             path,
             INGEST_GOV_PATH | SPOOL_CURRENT_PATH | ".stateroot/synthesis-gov.json"
@@ -8898,6 +8917,8 @@ mod tests {
     fn restore_retains_operational_requests_but_restores_historical_memory() {
         let (_tmp, dir) = project();
         write(&dir, "a.txt", "A");
+        write(&dir, ".stateroot/outbox.draining", "already delivered");
+        write(&dir, ".stateroot/first-run.json", r#"{"pending":true}"#);
         write(
             &dir,
             ".stateroot/memories/MEMORY.md",
@@ -8905,6 +8926,8 @@ mod tests {
         );
         let (a, _) = create_root(&dir, "cli", "A", None).unwrap();
         write(&dir, "a.txt", "B");
+        std::fs::remove_file(dir.join(".stateroot/outbox.draining")).unwrap();
+        write(&dir, ".stateroot/first-run.json", r#"{"pending":false}"#);
         write(&dir, ".stateroot/memories/MEMORY.md", "current knowledge");
         for path in [
             ".stateroot/obligations/owned.json",
@@ -8915,6 +8938,11 @@ mod tests {
         }
         create_root(&dir, "cli", "B", None).unwrap();
         let (_, receipt) = revert_to_root(&dir, &a.id, "cli").unwrap();
+        assert!(!dir.join(".stateroot/outbox.draining").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".stateroot/first-run.json")).unwrap(),
+            r#"{"pending":false}"#
+        );
         assert_eq!(
             std::fs::read_to_string(dir.join(".stateroot/memories/MEMORY.md")).unwrap(),
             "historical knowledge"
@@ -11004,6 +11032,8 @@ mod tests {
             ".stateroot/spool/acknowledgements/01a11f59-3060-7cf1-9afd-adc8c5f00502.json",
             ".stateroot/spool/acknowledgements/01a11f59-3cbd-7fa3-80b2-0c44fa71d71c.json",
             ".stateroot/plans/plan_2026-11-08T03-51-24Z_n6a-recoverable-fork-lifecycle.json",
+            ".stateroot/outbox.jsonl",
+            ".stateroot/first-run.json",
         ];
         write(&dir, "src/main.rs", "base\n");
         for path in paths {
@@ -11021,12 +11051,18 @@ mod tests {
             attempt
                 .conflicts
                 .iter()
-                .all(|entry| paths[4..].contains(&entry.path.as_str())),
+                .all(|entry| paths[4..7].contains(&entry.path.as_str())),
             "only altered immutable identities require a decision"
         );
         let selections: Vec<_> = paths[4..6].iter().map(|path| path.to_string()).collect();
         let staged = stage_merge_attempt(&dir, &attempt.id, &selections).unwrap();
         let candidate = PathBuf::from(staged.worktree.as_ref().unwrap());
+        for path in &paths[7..] {
+            assert_eq!(
+                std::fs::read_to_string(candidate.join(path)).unwrap(),
+                "{\"fixture\":\"base\"}\n"
+            );
+        }
         // Normal ownership needs no keep-main choices. This legacy escape
         // hatch is exercised only for an explicitly edited candidate.
         for path in paths {
@@ -11042,6 +11078,8 @@ mod tests {
         let initial_candidate = build_tree(&repo, &candidate).unwrap().tree;
         for invalid in [
             "src/new.rs",
+            ".stateroot/outbox.jsonl.backup",
+            ".stateroot/first-run.json/../other.json",
             ".stateroot/project/state.json",
             ".stateroot/ingest-gov.json/../other.json",
             ".stateroot/spool/acknowledgements/*.json",

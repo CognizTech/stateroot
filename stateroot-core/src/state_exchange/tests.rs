@@ -353,6 +353,16 @@ fn corruption_missing_and_conflicting_destination_publish_nothing() {
 #[test]
 fn fast_forward_dirty_and_divergent_destinations_are_explicit() {
     let (_temp, _home, donor, _p0, _root_a, _plan, _observation) = fixture();
+    let device_files = [
+        ".stateroot/first-run.json",
+        ".stateroot/memories/federation.json",
+        ".stateroot/tools/mcp.projections.json",
+        ".stateroot/outbox.jsonl",
+        ".stateroot/outbox.draining",
+    ];
+    for path in device_files {
+        write(&donor, path, b"{}\n");
+    }
     write(&donor, "root-only.txt", b"removed in the next root\n");
     let root_a = roots::create_root(&donor, "test", "root-only deletion baseline", None)
         .unwrap()
@@ -360,6 +370,9 @@ fn fast_forward_dirty_and_divergent_destinations_are_explicit() {
         .id;
     let bundle_a = export(&donor, &root_a);
     std::fs::remove_file(donor.join("root-only.txt")).unwrap();
+    for path in device_files {
+        write(&donor, path, b"{\"sender\":true}\n");
+    }
     write(&donor, "note.txt", b"root B\n");
     let root_b = roots::create_root(&donor, "test", "root B", None)
         .unwrap()
@@ -368,6 +381,11 @@ fn fast_forward_dirty_and_divergent_destinations_are_explicit() {
     let bundle_b = export(&donor, &root_b);
     let recipient = donor.parent().unwrap().join("recipient-ff");
     materialize(&recipient, &bundle_a).unwrap();
+    for path in device_files {
+        assert!(!recipient.join(path).exists(), "adopted sender file {path}");
+        assert!(!roots::receiver_owned_path(&format!("{path}.backup"), true));
+        write(&recipient, path, b"{\"local\":true}\n");
+    }
     write(
         &recipient,
         ".stateroot/ingest-gov.json",
@@ -395,6 +413,13 @@ fn fast_forward_dirty_and_divergent_destinations_are_explicit() {
         b"untracked\n"
     );
     assert_eq!(roots::latest_root(&recipient).unwrap().unwrap(), root_b);
+    for path in device_files {
+        assert_eq!(
+            std::fs::read(recipient.join(path)).unwrap(),
+            b"{\"local\":true}\n",
+            "overwrote receiver file {path}"
+        );
+    }
     assert_eq!(
         std::fs::read(recipient.join(".stateroot/ingest-gov.json")).unwrap(),
         b"{\"origin\":\"receiver cursor\"}\n"
