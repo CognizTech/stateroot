@@ -340,6 +340,9 @@ pub struct PeerLinks {
 
 #[derive(Debug, Subcommand)]
 pub enum PeerAction {
+    /// Manage an exact, owner-authorized request across two local projects
+    #[command(subcommand)]
+    Work(crate::commands::peer::work::Action),
     /// Start a fresh interactive conversation and send its opening question
     Create(CreatePeer),
     /// Inspect an independent conversation's launch and opening exchange

@@ -992,6 +992,8 @@ pub async fn run_resident(ctx: &Ctx) -> anyhow::Result<()> {
 
 /// Reconcile every registered project once. Returns the count reconciled.
 async fn scan_all_projects(ctx: &Ctx) -> usize {
+    // One profile-wide pass, even when a project has disappeared.
+    super::peer::work::sweep(ctx, false).await;
     let registry = match stateroot_core::config::load_registry(&ctx.config_dir) {
         Ok(registry) => registry,
         Err(err) => {

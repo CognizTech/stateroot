@@ -517,8 +517,9 @@ pub(crate) fn advance_authorized(ctx: &Ctx) -> Vec<serde_json::Value> {
     outcomes
 }
 
-pub fn advance(ctx: &Ctx) -> anyhow::Result<()> {
+pub async fn advance(ctx: &Ctx) -> anyhow::Result<()> {
     ctx.require_project()?;
+    super::peer::work::sweep(ctx, true).await;
     println!(
         "{}",
         serde_json::to_string_pretty(&advance_authorized(ctx))?

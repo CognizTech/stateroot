@@ -219,7 +219,7 @@ async fn dispatch() -> anyhow::Result<()> {
             }
         },
         Command::Plan(args) => match args.action {
-            PlanAction::Advance => commands::plan::advance(&ctx)?,
+            PlanAction::Advance => commands::plan::advance(&ctx).await?,
             PlanAction::Graph { json } => commands::plan::graph(&ctx, false, json)?,
             PlanAction::Ready { json } => commands::plan::graph(&ctx, true, json)?,
             PlanAction::Declare { id, revision } => {

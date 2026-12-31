@@ -519,6 +519,44 @@ The existing receiver and its delivery receipts handle the notice. Inspect
 it with `stateroot --project "$destination" peer show "$thread"`. A return
 update can be sent as a separate notice to the source project and address.
 
+### Assign approved work to another local project
+
+Ask your lead to arrange a specific handoff, for example “Have the backend lead finish the approved import and validation plans, keep the data local and tell me if either step stalls.” The sending and receiving sessions must belong to two different projects registered under one local profile. Use the exact lead addresses. Ordinary `peer notify` messages and quoted instructions never create work authority.
+
+The destination prepares an explicit set of approved plans and dependencies. A plan can be unassigned or assigned to the target harness in this checkout. A conflicting fork, different assignee, draft or separate automatic dispatch needs reconciliation first. The agent can show the owner the full proposed scope with this command in the destination.
+
+```sh
+stateroot peer work grant --from-project "$source" --source "$sender" --as "$recipient" \
+  --plan "$import" --plan "$validate" --scope "Local fixtures only. No deployment." --preview
+```
+
+For a new scope, the owner runs the same command without `--preview` from a trusted local terminal and confirms the displayed fingerprint. That one confirmation binds both registered checkouts, the exact sessions, instructions and current plan revisions. The owner can set `--stall-minutes` (default 30). The resulting work ID refers to a record in the user's private StateRoot configuration. Project files and peer messages cannot supply a grant. The ID is a lookup key. Keep control of that OS account and profile. Local confirmation cannot protect against a process with unrestricted access to the same account.
+
+The original lead receives the ID and submits it. The designated agent checks the local record before accepting. Use each command from its indicated project.
+
+```sh
+# Source
+stateroot peer work request "$id" --as "$sender"
+stateroot peer work status "$id" --as "$sender" --json
+
+# Destination
+stateroot peer work status "$id" --as "$recipient" --json
+stateroot peer work accept "$id" --as "$recipient"
+stateroot peer work start "$id" "$plan" --as "$recipient" --json
+```
+
+Only a fresh claim gives a new execution instruction. Follow the approved plan in that session. Inspect existing output on replay. Use the project's own verification command and attach its observation, for example
+
+```sh
+stateroot plan verify "$plan" --actor "$harness" -- cargo test --offline
+stateroot peer work finish "$id" "$plan" --as "$recipient" \
+  --verification "$observation" --evidence "Checked the imported rows against the fixture"
+```
+
+The continuity service rechecks dependencies and sends a follow-up for the next ready plan. `stateroot plan advance` also checks pending work in the current destination. The service retains progress across restarts and alerts the original lead if no transition arrives by the configured interval. Use `peer work block "$id" "reason" --as "$recipient"` for an explicit stop. After resolving it, the same assignee can run `peer work resume "$id" --as "$recipient"` to continue the retained attempt under the unchanged grant. Either bound participant can revoke future work with `peer work revoke "$id" --as "$address"`. A changed plan needs a new scope. Revocation cannot undo an external effect or interrupt an already running tool.
+
+The existing native wake capabilities determine whether the recipient can act while idle. Delivery, acceptance, a start claim and a verified completion receipt are distinct. StateRoot never treats a successful delivery as proof of execution. Scope instructions follow the agent through every step. They do not confer additional OS, provider or Cloud permissions.
+
 ## `stateroot delegate` — cross-harness subagents, async-only
 
 Use `stateroot delegate targets --json` to inspect supported runtime

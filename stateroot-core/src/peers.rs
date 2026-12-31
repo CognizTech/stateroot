@@ -164,6 +164,9 @@ pub struct Message {
     /// replies derive their return link from thread and kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links: Option<Links>,
+    /// A lookup pointer only. Authority lives outside both mailboxes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -172,7 +175,10 @@ fn is_false(value: &bool) -> bool {
 
 impl Message {
     pub fn is_delegation_notice(&self) -> bool {
-        self.one_way && self.from.harness == "stateroot" && self.from.session == "delegation"
+        self.one_way
+            && self.from.harness == "stateroot"
+            && self.from.session == "delegation"
+            && self.work_id.is_none()
     }
 
     /// Declared relationships, or the return link inherent in a legacy reply.
@@ -825,6 +831,14 @@ impl Mailbox {
                         &message.from.session,
                         message.from.fork.as_deref(),
                     ) != message.from.address
+                    || message.work_id.as_ref().is_some_and(|id| {
+                        !message.one_way
+                            || message.kind != Kind::Question
+                            || message.from.harness != "stateroot"
+                            || (origin.is_none() && message.from.session != "delegation")
+                            || id.len() != 64
+                            || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
                     || message
                         .links
                         .as_ref()
@@ -1047,6 +1061,7 @@ impl Mailbox {
         one_way: bool,
         from_project: Option<PeerProject>,
         link_input: Option<LinkInput>,
+        work_id: Option<&str>,
     ) -> io::Result<Message> {
         if text.trim().is_empty() || from.address == to {
             return Err(io::Error::other(
@@ -1101,6 +1116,7 @@ impl Mailbox {
                 && message.one_way == one_way
                 && message.from_project.as_ref().map(|p| &p.id)
                     == from_project.as_ref().map(|p| &p.id)
+                && message.work_id.as_deref() == work_id
                 && (message.links == links || legacy_compatible)
             {
                 return Ok(message);
@@ -1125,6 +1141,7 @@ impl Mailbox {
             one_way,
             from_project,
             links,
+            work_id: work_id.map(str::to_owned),
         };
         safe_io::atomic_replace_json(
             &dir.join("pending").join(format!("{thread}.json")),
@@ -1175,6 +1192,7 @@ impl Mailbox {
             one_way,
             None,
             links,
+            None,
         )
     }
 
@@ -1200,6 +1218,20 @@ impl Mailbox {
         text: &str,
         request_id: Uuid,
         mode: DeliveryMode,
+    ) -> io::Result<Message> {
+        self.project_notice(source, sender, to, text, request_id, mode, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_notice(
+        &self,
+        source: &Self,
+        sender: &Peer,
+        to: &str,
+        text: &str,
+        request_id: Uuid,
+        mode: DeliveryMode,
+        work_id: Option<&str>,
     ) -> io::Result<Message> {
         if self.project_id == source.project_id {
             return Err(io::Error::other(
@@ -1240,6 +1272,7 @@ impl Mailbox {
                 sender,
             }),
             None,
+            work_id,
         )
     }
 
@@ -1274,12 +1307,23 @@ impl Mailbox {
             true,
             None,
             None,
+            None,
         )
     }
 
     /// Internal one-way notice, attributed to StateRoot. This source does
     /// not register an address that can be selected as an agent recipient.
     pub fn delegation_notice(&self, to: &str, text: &str, request_id: Uuid) -> io::Result<Message> {
+        self.system_notice(to, text, request_id, None)
+    }
+
+    pub fn system_notice(
+        &self,
+        to: &str,
+        text: &str,
+        request_id: Uuid,
+        work_id: Option<&str>,
+    ) -> io::Result<Message> {
         self.own(to, None)?;
         let sender = Peer {
             address: self.address("stateroot", "delegation", self.fork.as_deref()),
@@ -1298,6 +1342,7 @@ impl Mailbox {
             true,
             None,
             None,
+            work_id,
         )
     }
 
@@ -1337,6 +1382,7 @@ impl Mailbox {
                 responds_to: Some(thread.to_owned()),
                 ..LinkInput::default()
             }),
+            None,
         )?;
         self.acknowledge(from, thread)?;
         Ok(reply)

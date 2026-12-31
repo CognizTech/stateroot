@@ -642,7 +642,34 @@ pub fn complete_with_verification(
     completion_root: Option<String>,
     verification_ids: &[String],
 ) -> Result<PlanMeta, String> {
+    complete_at_revision(
+        project_dir,
+        id,
+        evidence,
+        actor,
+        completion_root,
+        verification_ids,
+        None,
+    )
+}
+
+/// Cross-project work must still own the reviewed declaration when the
+/// completion receipt is committed, even if snapshotting took a long time.
+pub fn complete_at_revision(
+    project_dir: &Path,
+    id: &str,
+    evidence: &str,
+    actor: &str,
+    completion_root: Option<String>,
+    verification_ids: &[String],
+    revision: Option<&str>,
+) -> Result<PlanMeta, String> {
     let _guard = write_guard(project_dir)?;
+    if let Some(expected) = revision {
+        if graph::revision(project_dir, id)? != expected {
+            return Err("plan changed since work was authorized".into());
+        }
+    }
     if evidence.trim().is_empty() {
         return Err(
             "completion evidence is empty — record what proves the work (`stateroot plan done <id> --evidence \"…\"`)"
