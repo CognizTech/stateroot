@@ -97,6 +97,10 @@ Shared project knowledge, useful preferences and saved work carry between connec
 
 Ask one agent to send a question or update to another conversation in the project, including on a different fork. Replies return to the conversation that asked. Supported integrations can wake an idle recipient automatically.
 
+**In the [CLI nightly](https://github.com/CognizTech/stateroot/releases/tag/nightly)** you can also coordinate approved plans across two local projects. Try asking your agent, “Have the backend lead finish the import, then validate it. Keep everything local and tell me if work stalls.”
+
+Your agent prepares the scope for you to confirm once in a trusted terminal. StateRoot tracks acceptance, execution and verification separately and alerts the original lead if progress stops. Both projects must share a local profile. An ordinary message never authorizes work. [Read the cross-project guide](docs/cli.md#assign-approved-work-to-another-local-project).
+
 **Cursor Desktop.** An already-idle Cursor chat needs a prompt to pick up waiting messages. The sending agent should tell you which chat has mail waiting and include the exchange ID. In that same Cursor chat, say “Check your StateRoot peer inbox and handle the waiting message.”
 
 ## What it shares

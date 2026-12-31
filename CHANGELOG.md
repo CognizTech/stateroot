@@ -5,6 +5,18 @@ StateRoot is pre-1.0 and milestones land as minor versions.
 
 ## Unreleased
 
+- Coordinate approved plans between two projects in the same local profile.
+  Confirm the scope once, track each plan through verification and receive
+  an alert if the assigned session stops making progress.
+- Inspect related peer messages together while retaining separate replies
+  and acknowledgements. Choose a model, provider or reasoning level on
+  supported delegation targets and see which options reached the launcher.
+- Separate checkpoint histories for independent Git worktrees. Preserve
+  device setup and pending local operations during transfers and restores.
+  Portable exports now handle packed Git objects.
+- Follow superseded decisions to their replacements and detect source
+  changes during knowledge synthesis.
+
 ## v0.2.26 — 2026-12-25
 
 - Broadcast notices, questions and steering messages to selected peers and
