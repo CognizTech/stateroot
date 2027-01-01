@@ -332,9 +332,30 @@ fn commandcode_mod(home: &Path, install: bool) -> Result<Option<String>, Harness
 fn install_nested_entries(
     path: &Path,
     ours: &Map<String, Value>,
+    buddy: bool,
 ) -> Result<Vec<String>, HarnessError> {
     let wrap = path.file_name() != Some("hooks.v1.json".as_ref());
     let mut doc = read_json_file(path)?;
+    if buddy {
+        if buddy_hooks_disabled(&doc) {
+            return Ok(vec![
+                "hooks disabled in native settings; left unchanged".into()
+            ]);
+        }
+        // Never replace a user's nonstandard hook table with a fresh one.
+        if !doc.is_object()
+            || ours.keys().any(|event| {
+                doc["hooks"]
+                    .get(event)
+                    .is_some_and(|value| !value.is_array())
+            })
+        {
+            return Err(HarnessError::Invalid(format!(
+                "{}: invalid hook settings",
+                path.display()
+            )));
+        }
+    }
     if !doc.is_object() {
         doc = json!({});
     }
@@ -374,6 +395,26 @@ fn is_stateroot_entry(entry: &Value) -> bool {
         Some(handlers) => handlers.iter().any(owned),
         None => owned(entry),
     }
+}
+
+pub(super) fn buddy_hooks_disabled(doc: &Value) -> bool {
+    let disabled = |entry: &Value| entry["enabled"] == false || entry["disabled"] == true;
+    doc["disableAllHooks"] == true
+        || doc["hooks"] == false
+        || doc["hooks"]
+            .as_object()
+            .into_iter()
+            .flat_map(|map| map.values())
+            .filter_map(Value::as_array)
+            .flatten()
+            .any(|entry| {
+                (disabled(entry) && is_stateroot_entry(entry))
+                    || entry["hooks"].as_array().is_some_and(|handlers| {
+                        handlers
+                            .iter()
+                            .any(|h| disabled(h) && is_stateroot_entry(h))
+                    })
+            })
 }
 
 /// Remove stateroot-owned handlers from inside a nested matcher entry's
@@ -479,13 +520,17 @@ pub fn install_hooks(home: &Path, quirk: &HarnessQuirk) -> Result<Vec<String>, H
     let path = paths::hook_target_path(home, quirk)
         .ok_or_else(|| HarnessError::Invalid(format!("{}: no hook target path", quirk.id)))?;
     match target.format {
-        HookFormat::NestedJson => install_nested_entries(&path, &nested_entries(quirk)),
+        HookFormat::NestedJson => install_nested_entries(
+            &path,
+            &nested_entries(quirk),
+            matches!(quirk.id, "workbuddy" | "codebuddy"),
+        ),
         HookFormat::FlatJson => install_flat_style(&path, &flat_entries(quirk)),
         // Same `version` + `hooks` envelope as FlatJson, Copilot entry shape.
         HookFormat::CopilotJson => install_flat_style(&path, &copilot_entries(quirk)),
         // Nested `hooks` object like NestedJson, but matcher-less entries.
         HookFormat::CommandCodeJson => {
-            let mut actions = install_nested_entries(&path, &commandcode_entries(quirk))?;
+            let mut actions = install_nested_entries(&path, &commandcode_entries(quirk), false)?;
             actions.extend(commandcode_mod(home, true)?);
             Ok(actions)
         }

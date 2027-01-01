@@ -393,7 +393,13 @@ pub(super) async fn run_payload(
     configured: &registry::HarnessQuirk,
     mut payload: Value,
 ) -> anyhow::Result<u8> {
-    let configured = if configured.id == "codex"
+    let configured = if matches!(configured.id, "codebuddy" | "workbuddy") {
+        let owner = super::desktop::buddy_hook(configured.id, event, &mut payload);
+        if !ctx.config.integrates(owner) {
+            return Ok(0);
+        }
+        quirk_any(owner).expect("built-in Buddy adapter")
+    } else if configured.id == "codex"
         && (registry::codex_work() || payload["originator"] == "codex_work_desktop")
     {
         if super::peer::observed_session(configured.id, &payload).is_none()

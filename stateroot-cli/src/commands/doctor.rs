@@ -832,7 +832,14 @@ fn foreign_path(binary: &str) -> bool {
 fn hook_scope_checks(home: &Path, cwd: &Path) -> Vec<Check> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut checks = Vec::new();
-    for id in ["codex", "claude-code", "cursor", "gemini-cli", "codebuddy"] {
+    for id in [
+        "codex",
+        "claude-code",
+        "cursor",
+        "gemini-cli",
+        "codebuddy",
+        "workbuddy",
+    ] {
         let Some(quirk) = registry::quirk(id) else {
             continue;
         };

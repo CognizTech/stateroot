@@ -622,7 +622,25 @@ pub fn install_quirk_mcp(
                 | registry::McpShape::OpenClawMcpServers
                 | registry::McpShape::OpenCode => unreachable!(),
             };
-            let changed = merge_mcp_entry_at(&path, root_key, &mcp_entry())?;
+            let mut entry = mcp_entry();
+            if matches!(quirk.id, "workbuddy" | "codebuddy") {
+                let servers = read_named_mcp_servers_json(&path, root_key)?;
+                if let Some(previous) = servers.get("stateroot") {
+                    if buddy_mcp_disabled(previous) {
+                        return Ok(vec![
+                            "StateRoot MCP disabled in native settings; left unchanged".into(),
+                        ]);
+                    }
+                    // Refresh only our launcher fields. Preserve native permissions
+                    // and any other per-server settings on a repaired install.
+                    if let Some(previous) = previous.as_object() {
+                        let mut merged = previous.clone();
+                        merged.extend(entry.as_object().unwrap().clone());
+                        entry = serde_json::Value::Object(merged);
+                    }
+                }
+            }
+            let changed = merge_mcp_entry_at(&path, root_key, &entry)?;
             Ok(vec![format!(
                 "MCP {} → {} (`{root_key}`)",
                 if changed {
@@ -647,6 +665,10 @@ pub fn install_quirk_mcp(
             Ok(vec![format!("MCP {action} → {}", path.display())])
         }
     }
+}
+
+fn buddy_mcp_disabled(entry: &serde_json::Value) -> bool {
+    entry == false || entry["disabled"] == true || entry["enabled"] == false
 }
 
 /// Install every component a registry row supports: the one-agent

@@ -16,6 +16,7 @@ pub const ENV_CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 pub const ENV_KIMI_CODE_HOME: &str = "KIMI_CODE_HOME";
 /// CodeBuddy config and data dir override.
 pub const ENV_CODEBUDDY_CONFIG_DIR: &str = "CODEBUDDY_CONFIG_DIR";
+pub const ENV_WORKBUDDY_CONFIG_DIR: &str = "WORKBUDDY_CONFIG_DIR";
 /// Grok Build CLI config home override.
 pub const ENV_GROK_HOME: &str = "GROK_HOME";
 /// Pi agent config directory override (`$PI_CODING_AGENT_DIR`; default `~/.pi/agent`).
@@ -114,13 +115,29 @@ pub fn codebuddy_root_in(home: &Path, env: Option<OsString>) -> PathBuf {
     // The bundled WorkBuddy runtime exports both profile variables.
     // Its settings must have a single hook owner even inside that runtime.
     agent_config_home(env)
-        .filter(|dir| {
-            !crate::path_identity::host_paths_equivalent(
-                &dir.to_string_lossy(),
-                &workbuddy_root(home).to_string_lossy(),
-            )
-        })
+        .filter(|dir| !same_profile(dir, &workbuddy_root(home)))
         .unwrap_or_else(|| home.join(".codebuddy"))
+}
+
+fn same_profile(a: &Path, b: &Path) -> bool {
+    a == b
+        || crate::path_identity::same_directory(a, b).unwrap_or_else(|_| {
+            a.to_str()
+                .zip(b.to_str())
+                .is_some_and(|(a, b)| crate::path_identity::host_paths_equivalent(a, b))
+        })
+}
+
+/// The desktop embeds CodeBuddy. Compare its *raw* runtime profile before
+/// codebuddy_root_in redirects installation to the independent CodeBuddy home.
+/// A session UUID alone says nothing about which application owns the turn.
+pub fn buddy_runtime(home: &Path) -> Option<&'static str> {
+    let code = agent_config_home(std::env::var_os(ENV_CODEBUDDY_CONFIG_DIR));
+    match code {
+        Some(dir) if same_profile(&dir, &workbuddy_root(home)) => Some("workbuddy"),
+        Some(_) => Some("codebuddy"),
+        None => agent_config_home(std::env::var_os(ENV_WORKBUDDY_CONFIG_DIR)).map(|_| "workbuddy"),
+    }
 }
 
 /// CodeBuddy config root using the process environment.
@@ -201,13 +218,22 @@ pub fn hermes_root(home: &Path) -> PathBuf {
 }
 
 pub fn workbuddy_root(home: &Path) -> PathBuf {
-    if let Some(dir) = agent_config_home(std::env::var_os("WORKBUDDY_CONFIG_DIR")) {
+    if let Some(dir) = agent_config_home(std::env::var_os(ENV_WORKBUDDY_CONFIG_DIR)) {
         return dir;
     }
-    if !home.join(".workbuddy-ai").is_dir() && home.join(".workbuddy/settings.json").is_file() {
+    let current = home.join(".workbuddy-ai");
+    // A stale empty directory is not a profile. Prefer the modern desktop
+    // when both configurations exist or the bundled runtime is present.
+    if !current.join("settings.json").is_file()
+        && !current.join("binaries").is_dir()
+        && !home
+            .join("AppData/Local/Programs/WorkBuddyAI/versions")
+            .is_dir()
+        && home.join(".workbuddy/settings.json").is_file()
+    {
         return home.join(".workbuddy");
     }
-    home.join(".workbuddy-ai")
+    current
 }
 
 fn resolve_prefixed(root: PathBuf, home: &Path, rel: &str, prefix: &str) -> PathBuf {

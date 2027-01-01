@@ -642,6 +642,7 @@ pub const ADAPTERS: &[HarnessQuirk] = &[
         detect: &[
             ".workbuddy-ai",
             ".workbuddy/settings.json",
+            "AppData/Local/Programs/WorkBuddyAI/versions",
             "AppData/Local/Programs/WorkBuddy/WorkBuddy.exe",
         ],
         detect_cmds: &[],

@@ -2265,11 +2265,17 @@ fn explicit_model_names_follow_the_installed_provider_catalog() {
     init_project(config.path(), user.path(), project.path());
     let (_bin, path) = fake_isolated_bin(&[(
         "codebuddy",
-        &argv_logging_harness("", "conclusion: codebuddy ran"),
+        &argv_logging_harness(
+            r#"test -z "$CODEBUDDY_SESSION_ID$WORKBUDDY_CONFIG_DIR$CODEBUDDY_CONFIG_DIR""#,
+            "conclusion: codebuddy ran",
+        ),
     )]);
     let cli = || stateroot(config.path(), user.path(), project.path());
     cli()
         .env("PATH", &path)
+        .env("WORKBUDDY_CONFIG_DIR", user.path().join(".workbuddy-ai"))
+        .env("CODEBUDDY_CONFIG_DIR", user.path().join(".workbuddy-ai"))
+        .env("CODEBUDDY_SESSION_ID", uuid::Uuid::now_v7().to_string())
         .args([
             "delegate",
             "--to",

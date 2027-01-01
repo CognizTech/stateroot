@@ -43,6 +43,293 @@ fn health_row<'a>(doc: &'a serde_json::Value, harness: &str) -> &'a serde_json::
 }
 
 #[test]
+fn buddy_profiles_keep_native_mail_and_prompt_evidence_separate() {
+    use serde_json::{json, Value};
+    use stateroot_core::peers::Mailbox;
+    let (config, home, project) = homes();
+    let work = home.path().join(".workbuddy-ai");
+    let code = home.path().join(".codebuddy");
+    let id = uuid::Uuid::now_v7().to_string();
+    for dir in [&work, &code] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let cli = |profile: &Path| {
+        let mut c = stateroot(config.path(), home.path(), project.path());
+        c.env("WORKBUDDY_CONFIG_DIR", &work)
+            .env("CODEBUDDY_CONFIG_DIR", profile)
+            .env("CODEBUDDY_SESSION_ID", &id)
+            .env_remove("CODEX_INTERNAL_ORIGINATOR_OVERRIDE")
+            .env_remove("CODEX_THREAD_ID");
+        c
+    };
+    let doctor = |profile: &Path| -> Value {
+        let result = cli(profile).args(["doctor", "--json"]).assert().success();
+        serde_json::from_slice(&result.get_output().stdout).unwrap()
+    };
+    cli(&work).arg("init").assert().success();
+    cli(&work).arg("install").assert().success();
+    cli(&work)
+        .args(["resume", "--harness", "codebuddy"])
+        .assert()
+        .success();
+    let initial = doctor(&work);
+    let c = &initial["conversation"];
+    assert_eq!(c["harness"], "workbuddy");
+    assert!(c["peer"].is_string() && c["explicit_resume"].is_string());
+    assert!(c["last_capture"].is_null() && c["hook_delivery"].is_null());
+    assert_eq!(c["workbuddy"]["idle_wake_verified"], false);
+    cli(&work)
+        .args(["peer", "join", "--harness", "codebuddy", "--session", &id])
+        .assert()
+        .failure();
+    cli(&work)
+        .args(["hook", "session_start", "--harness", "codebuddy"])
+        .write_stdin(json!({"session_id":id,"hook_event_name":"SessionStart"}).to_string())
+        .assert()
+        .success();
+    // Resume can already have delivered the digest. A start never invents
+    // an observation just to make the conversation appear active.
+    assert!(doctor(&work)["conversation"]["last_capture"].is_null());
+    let mail = Mailbox::open(project.path()).unwrap();
+    let sender = mail.join("codex", "sender").unwrap();
+    let address = c["peer"].as_str().unwrap();
+    mail.ask(&sender, address, "desktop-only", uuid::Uuid::now_v7())
+        .unwrap();
+    // Same UUID, genuinely separate CodeBuddy profile. A stale desktop
+    // variable inherited by the editor must not redirect its prompt.
+    cli(&code)
+        .args(["resume", "--harness", "codebuddy"])
+        .assert()
+        .success();
+    let hook = |profile: &Path, extra: Value| {
+        let mut data = json!({"hook_event_name":"UserPromptSubmit","cwd":project.path(),
+            "prompt":"fixture","generation_id":uuid::Uuid::now_v7().to_string()});
+        data.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let output = cli(profile)
+            .args(["hook", "user_prompt_submit", "--harness", "codebuddy"])
+            .write_stdin(data.to_string())
+            .assert()
+            .success();
+        String::from_utf8(output.get_output().stdout.clone()).unwrap()
+    };
+    assert!(!hook(&code, json!({"session_id":id})).contains("desktop-only"));
+    let other = doctor(&code);
+    assert_eq!(other["conversation"]["harness"], "codebuddy");
+    assert_ne!(other["conversation"]["peer"], address);
+    assert!(other["conversation"]["last_capture"].is_string());
+    cli(&work)
+        .args([
+            "peer",
+            "inbox",
+            "--as",
+            other["conversation"]["peer"].as_str().unwrap(),
+        ])
+        .assert()
+        .failure();
+    assert!(doctor(&work)["conversation"]["last_capture"].is_null());
+    assert!(
+        !hook(&work, json!({"agent_id":"child","parent_session_id":id})).contains("desktop-only")
+    );
+    let sibling = uuid::Uuid::now_v7().to_string();
+    assert!(!hook(&work, json!({"sessionId":sibling})).contains("desktop-only"));
+    assert!(mail.session_peer("workbuddy", &sibling).unwrap().is_some());
+    assert!(hook(&work, json!({})).contains("desktop-only"));
+    assert!(!hook(&work, json!({"session_id":id})).contains("desktop-only"));
+    let after = doctor(&work);
+    let current = &after["conversation"];
+    assert_eq!(current["peer"], address);
+    assert!(current["hook_delivery"].is_string() && current["last_capture"].is_string());
+    assert_eq!(current["workbuddy"]["separate_codebuddy_peer"], true);
+    assert_eq!(
+        health_row(&after["integrations"], "workbuddy")["status"],
+        "observed_working"
+    );
+    cli(&work)
+        .args(["resume", "--harness", "workbuddy", "--session", &sibling])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn buddy_repair_respects_active_profile_foreign_settings_and_exclusions() {
+    use serde_json::json;
+    let (config, home, project) = homes();
+    let root = home.path().join("custom desktop");
+    let code = home.path().join(".codebuddy");
+    let legacy = home.path().join(".workbuddy");
+    let modern = home.path().join(".workbuddy-ai");
+    let path = root.join("settings.json");
+    let cli = || {
+        let mut c = stateroot(config.path(), home.path(), project.path());
+        c.env("WORKBUDDY_CONFIG_DIR", &root)
+            .env("CODEBUDDY_CONFIG_DIR", &root)
+            .env_remove("CODEBUDDY_SESSION_ID");
+        c
+    };
+    for dir in [&legacy, &code, &root, &modern] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    std::fs::write(legacy.join("settings.json"), "{\"legacy\":true}").unwrap();
+    let install = || {
+        let out = cli().args(["install", "--json"]).assert().success();
+        serde_json::from_slice::<serde_json::Value>(&out.get_output().stdout).unwrap()
+    };
+    install();
+    let instructions = std::fs::read_to_string(root.join("CODEBUDDY.md")).unwrap();
+    assert!(instructions.contains("resume --harness workbuddy --prompt-stdin"));
+    assert!(!std::fs::read_to_string(code.join("CODEBUDDY.md"))
+        .unwrap()
+        .contains("resume --harness workbuddy"));
+    let original = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(modern.join("settings.json"), &original).unwrap();
+    let mut old: serde_json::Value =
+        serde_json::from_str(&original.replace("--harness workbuddy", "--harness codebuddy"))
+            .unwrap();
+    old["custom"] = json!(42);
+    old["hooks"]["UserPromptSubmit"][0]["hooks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"command","command":"user-tool"}));
+    std::fs::write(&path, old.to_string()).unwrap();
+    let before = cli().args(["doctor", "--json"]).assert().success();
+    let doc: serde_json::Value = serde_json::from_slice(&before.get_output().stdout).unwrap();
+    assert_eq!(
+        health_row(&doc["integrations"], "workbuddy")["hooks"]["state"],
+        "missing"
+    );
+    assert_eq!(health_row(&install(), "workbuddy")["status"], "configured");
+    let fixed = read_json(&path);
+    assert_eq!(fixed["custom"], 42);
+    assert_eq!(
+        fixed["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+        "user-tool"
+    );
+    assert_eq!(fixed.to_string().matches("--harness workbuddy").count(), 11);
+    assert!(!fixed.to_string().contains("--harness codebuddy"));
+    assert!(read_json(&code.join("settings.json"))
+        .to_string()
+        .contains("--harness codebuddy"));
+    assert_eq!(
+        std::fs::read_to_string(legacy.join("settings.json")).unwrap(),
+        "{\"legacy\":true}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(modern.join("settings.json")).unwrap(),
+        original
+    );
+    let files = [
+        path.clone(),
+        root.join("mcp.json"),
+        root.join("skills/stateroot/SKILL.md"),
+        root.join("CODEBUDDY.md"),
+    ];
+    let snapshot = || {
+        files
+            .iter()
+            .map(|f| std::fs::read(f).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let baseline = snapshot();
+    install();
+    assert_eq!(snapshot(), baseline);
+    let disabled = json!({"disableAllHooks":true,"hooks":{}});
+    let mcp = json!({"mcpServers":{"stateroot":{"disabled":true},"user":{"command":"user-tool"}}});
+    std::fs::write(&path, disabled.to_string()).unwrap();
+    std::fs::write(root.join("mcp.json"), mcp.to_string()).unwrap();
+    let disabled_doc = install();
+    assert_ne!(
+        health_row(&disabled_doc, "workbuddy")["status"],
+        "observed_working"
+    );
+    assert_eq!(read_json(&path), disabled);
+    assert_eq!(read_json(&root.join("mcp.json")), mcp);
+    let mut cfg = stateroot_core::config::load_config(config.path()).unwrap();
+    cfg.excluded_harnesses.push("workbuddy".into());
+    stateroot_core::config::save_config(config.path(), &cfg).unwrap();
+    std::fs::write(&path, "{}").unwrap();
+    let before = snapshot();
+    install();
+    assert_eq!(snapshot(), before);
+    cli().arg("init").assert().success();
+    cli()
+        .args(["hook", "user_prompt_submit", "--harness", "codebuddy"])
+        .write_stdin(
+            json!({"cwd":project.path(),"session_id":"excluded","prompt":"excluded"}).to_string(),
+        )
+        .assert()
+        .success()
+        .stdout("");
+    let mail = stateroot_core::peers::Mailbox::open(project.path()).unwrap();
+    assert!(mail
+        .session_peer("workbuddy", "excluded")
+        .unwrap()
+        .is_none());
+    assert!(mail
+        .session_peer("codebuddy", "excluded")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn workbuddy_legacy_install_and_native_profile_precedence() {
+    use serde_json::json;
+    use stateroot_core::peers::Mailbox;
+    let (config, home, project) = homes();
+    let modern = home.path().join(".workbuddy-ai");
+    let legacy = home.path().join(".workbuddy");
+    let code = home.path().join(".codebuddy");
+    let session = uuid::Uuid::now_v7().to_string();
+    let cli = || {
+        let mut c = stateroot(config.path(), home.path(), project.path());
+        c.env_remove("WORKBUDDY_CONFIG_DIR")
+            .env_remove("CODEBUDDY_CONFIG_DIR")
+            .env_remove("CODEBUDDY_SESSION_ID");
+        c
+    };
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("settings.json"), "{\"original\":true}").unwrap();
+    cli().arg("install").assert().success();
+    let settings = std::fs::read_to_string(legacy.join("settings.json")).unwrap();
+    assert_eq!(settings.matches("--harness workbuddy").count(), 11);
+    assert!(!modern.exists());
+    assert!(legacy.join("skills/stateroot/SKILL.md").is_file());
+    std::fs::create_dir_all(
+        home.path()
+            .join("AppData/Local/Programs/WorkBuddyAI/versions"),
+    )
+    .unwrap();
+    cli().arg("install").assert().success();
+    assert!(modern.join("settings.json").is_file());
+    assert_eq!(
+        std::fs::read_to_string(legacy.join("settings.json")).unwrap(),
+        settings
+    );
+    cli().arg("init").assert().success();
+    let mail = Mailbox::open(project.path()).unwrap();
+    // No profile variables from a legacy launcher. Use only an exact
+    // existing transcript under the owning profile, never the UUID alone.
+    for (root, expected) in [(&modern, "workbuddy"), (&code, "codebuddy")] {
+        let path = root.join("projects/demo").join(format!("{session}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        let mut c = cli();
+        if expected == "codebuddy" {
+            c.env("WORKBUDDY_CONFIG_DIR", &modern)
+                .env("CODEBUDDY_CONFIG_DIR", &modern);
+        }
+        c.args(["hook","user_prompt_submit","--harness","codebuddy"])
+            .write_stdin(json!({"cwd":project.path(),"session_id":session,"transcript_path":path,"prompt":"native fixture"}).to_string())
+            .assert().success();
+        assert!(mail.session_peer(expected, &session).unwrap().is_some());
+        if expected == "workbuddy" {
+            assert!(mail.session_peer("codebuddy", &session).unwrap().is_none());
+        }
+    }
+}
+
+#[test]
 fn install_with_no_harnesses_is_honest_and_empty() {
     let (config_home, user_home, cwd) = homes();
     let out = stateroot(config_home.path(), user_home.path(), cwd.path())

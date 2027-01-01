@@ -47,10 +47,21 @@ pub fn render_one_agent_block(persona: Option<&str>, harness_id: &str) -> String
     };
     let resume = super::harness_display::resume_command(harness_id);
     let current_harness = super::harness_display::normalize(harness_id);
-    ONE_AGENT_BLOCK_TEMPLATE
+    let mut block = ONE_AGENT_BLOCK_TEMPLATE
         .replace("{{PERSONA}}", &persona_section)
         .replace("{{RESUME_CMD}}", &resume)
-        .replace("{{CURRENT_HARNESS}}", &current_harness)
+        .replace("{{CURRENT_HARNESS}}", &current_harness);
+    if harness_id == "workbuddy" {
+        block.push_str(
+            "\nWorkBuddy AI desktop uses `workbuddy` even when the session variable is \
+             `CODEBUDDY_SESSION_ID`. If native hooks are unavailable, replace the session-start \
+             fallback with `stateroot resume --harness workbuddy --prompt-stdin` once per user \
+             turn with only the actual prompt on stdin. Omit --prompt-stdin when the prompt \
+             or native ID is unavailable. Respect disabled integrations. Never repeat a \
+             delivered prompt.\n",
+        );
+    }
+    block
 }
 
 /// Project AGENTS.md convenience block — checkpoint/handoff rules only.

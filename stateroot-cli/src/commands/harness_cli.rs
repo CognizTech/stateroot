@@ -98,9 +98,17 @@ pub(super) fn launch_argv(
     Some(argv)
 }
 
-/// Keep the selected Claude profile's provider and credentials together.
 /// Remove competing caller overrides only from this child's environment.
 pub(super) fn configure_native(cmd: &mut Command, harness: &str, one_shot: bool) -> Result<()> {
+    // Independent workers must never answer as the desktop conversation
+    // that launched them. Keep a genuinely separate CodeBuddy profile.
+    cmd.env_remove("CODEBUDDY_SESSION_ID");
+    if harness == "codebuddy" {
+        if super::desktop::buddy_runtime() == Some("workbuddy") {
+            cmd.env_remove("CODEBUDDY_CONFIG_DIR");
+        }
+        cmd.env_remove("WORKBUDDY_CONFIG_DIR");
+    }
     if harness != "claude" {
         return Ok(());
     }

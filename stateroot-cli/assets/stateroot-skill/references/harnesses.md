@@ -114,7 +114,11 @@ profile or a custom handler to clear a warning.
 
 ## WorkBuddy
 
-The WorkBuddy profile receives hooks, instructions, the managed skill and a StateRoot entry in `mcp.json`. Desktop processes may export both profile variables. Keep the native WorkBuddy identity. If hooks are missing, run `stateroot resume --harness workbuddy` from the intended project. Verify session-specific delivery with doctor.
+WorkBuddy AI desktop uses `workbuddy`. WorkBuddy Code and CodeBuddy use `codebuddy`. The desktop can export both config variables and a `CODEBUDDY_SESSION_ID`. A shared ID alone never proves two conversations are the same.
+
+Check `stateroot doctor --harness workbuddy --json` in the intended project. Inspect the conversation's profile, native hook delivery, explicit resume and last capture separately. An idle skill reminder does not prove that hooks stopped. Preserve disabled settings. If a registration is missing or misrouted, `stateroot install` repairs managed entries in the active profile. Reopen the project and check after a genuine user prompt.
+
+Without hook context, use `stateroot resume --harness workbuddy` once. If the real current user prompt is available, pass it on stdin with `--prompt-stdin` and keep the original wording. A manual resume alone registers the peer without claiming user activity. Queued mail can surface on a native hook or session-bound resume. Never launch the CodeBuddy IDE to wake a WorkBuddy desktop chat.
 
 ## CodeBuddy
 

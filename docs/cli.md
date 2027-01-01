@@ -264,17 +264,28 @@ Start a fresh conversation after installing or updating StateRoot. If the app as
 | Client | Local integration |
 |---|---|
 | ChatGPT Work | Uses the Codex hooks when the runtime exposes them. Project instructions give the agent a fallback for loading context, capturing the prompt and registering the exact thread. |
-| WorkBuddy AI | Setup merges native hooks and MCP in the WorkBuddy profile and installs the StateRoot skill. Explicit resume reads the native session ID. |
+| WorkBuddy AI | Setup merges hooks, MCP, instructions and the skill into the desktop profile. Native hooks can deliver context and pending mail. Explicit resume reads the native session ID. |
 | Kimi Work | Setup projects the skill into the detected desktop profile. Use the native plugin package for lifecycle hooks and project MCP. |
 | Claude Cowork | Use a local plugin package with a runtime that can reach the CLI and checkout. A remote VM may only have the skill. |
 
 For hook failures in a shared checkout, ask the agent to run `stateroot doctor`
 from the failing directory. It checks for overlapping or foreign StateRoot
-commands in Codex, Claude Code, Cursor, Gemini CLI and CodeBuddy profiles and
+commands in Codex, Claude Code, Cursor, Gemini CLI, CodeBuddy and WorkBuddy profiles and
 ancestor project files. These warnings describe possible configuration conflicts.
 Doctor never runs project hooks to test them. Refresh managed user hooks with
 `stateroot install` on their own OS. Keep Windows and WSL user profiles separate.
 Self-update also refreshes managed hooks during installation repair.
+
+WorkBuddy AI desktop and the WorkBuddy Code / CodeBuddy editor have separate
+conversations. The desktop normally uses `~/.workbuddy-ai` or its explicit
+`WORKBUDDY_CONFIG_DIR`. Older installations may use `~/.workbuddy`. When both
+applications are present, run `stateroot doctor --harness workbuddy --json`
+from the desktop conversation to see the resolved profile and delivery
+evidence. A shared session ID or an idle skill reminder alone cannot tell you
+whether a prompt reached a hook. A manual resume can register the conversation
+without capturing a prompt. Verify after a real prompt in the open project.
+Desktop mail waits for a native hook or a session-bound resume. The CodeBuddy
+editor's ACP connection cannot confirm an idle desktop wake.
 
 Ask the agent to check this conversation with `stateroot doctor --json` in ChatGPT Work, or `stateroot doctor --harness <client> --session <id> --json` for a specific native session. Doctor separates manual resume from hook delivery and limits integration evidence to this installation. Old evidence without a runtime identifier remains in project history. A saved checkpoint can have a pending snapshot if the sandbox denies Git writes. The continuity service retries the current checkout when permitted.
 

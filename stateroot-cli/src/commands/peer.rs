@@ -78,7 +78,13 @@ pub(super) fn observed_session<'a>(harness: &str, payload: &'a Value) -> Option<
         .is_some_and(|id| !id.is_empty())
         || (matches!(
             harness,
-            "claude-code" | "codex" | "chatgpt-work" | "claude-cowork" | "workbuddy" | "kimi-work"
+            "claude-code"
+                | "codex"
+                | "chatgpt-work"
+                | "claude-cowork"
+                | "workbuddy"
+                | "codebuddy"
+                | "kimi-work"
         ) && payload["agent_id"]
             .as_str()
             .is_some_and(|id| !id.is_empty()))
@@ -568,14 +574,17 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
         }
     }
     let mail = Mailbox::open(&ctx.cwd)?;
-    let own = || {
-        mail.own(
+    let own = || -> Result<Peer> {
+        let peer = mail.own(
             args.address.as_deref().context(
                 "supply your session address with --as (shown by its hook or peer join)",
             )?,
             actor,
-        )
-        .map_err(anyhow::Error::from)
+        )?;
+        if matches!(peer.harness.as_str(), "codebuddy" | "workbuddy") {
+            super::desktop::session(Some(&peer.harness), Some(&peer.session))?;
+        }
+        Ok(peer)
     };
     let print = |data: Value, text: String| -> Result<()> {
         if args.json {
@@ -699,6 +708,10 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
             let caller = if args.address.is_some() {
                 let peer = own()?;
                 Some((peer.harness, peer.session))
+            } else if let Some((owner, session)) =
+                super::desktop::buddy_runtime().zip(super::desktop::buddy_session())
+            {
+                Some((owner.to_owned(), session))
             } else {
                 std::env::var("CODEX_THREAD_ID")
                     .ok()
@@ -741,6 +754,9 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
         }
         PeerAction::Join { harness, session } => {
             let harness = active_harness::canonical_id(&harness)?;
+            if matches!(harness.as_str(), "workbuddy" | "codebuddy") {
+                super::desktop::session(Some(&harness), Some(&session))?;
+            }
             ensure!(
                 actor.is_none_or(|actor| actor == harness),
                 "actor and peer harness differ"
@@ -909,6 +925,9 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
             let across_forks = session.is_some();
             let (peers, scope) = if let Some(session) = &session {
                 let harness = actor.context("supply the session's harness with --actor")?;
+                if matches!(harness, "workbuddy" | "codebuddy") {
+                    super::desktop::session(Some(harness), Some(session))?;
+                }
                 ensure!(
                     !session.trim().is_empty() && session != "unknown",
                     "supply an exact native session ID"

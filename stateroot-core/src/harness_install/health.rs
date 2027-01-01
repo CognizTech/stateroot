@@ -640,10 +640,16 @@ fn hooks_component(home: &Path, quirk: &HarnessQuirk) -> ComponentHealth {
             ComponentHealth::new(ComponentState::Missing, "no cordis hook plugin")
         };
     }
+    let buddy = matches!(quirk.id, "workbuddy" | "codebuddy");
     let mut found: Vec<(PathBuf, usize)> = Vec::new();
     let mut unreadable: Vec<PathBuf> = Vec::new();
     let mut absent: Vec<PathBuf> = Vec::new();
-    for path in paths::hook_target_candidates(home, quirk) {
+    let mut candidates = paths::hook_target_candidates(home, quirk);
+    if buddy {
+        // A valid hook in a dormant profile cannot deliver to the active one.
+        candidates.truncate(1);
+    }
+    for path in candidates {
         let exists = if target.format == HookFormat::NativePlugin {
             path.is_dir()
         } else {
@@ -660,7 +666,46 @@ fn hooks_component(home: &Path, quirk: &HarnessQuirk) -> ComponentHealth {
                 unreadable.push(path);
                 continue;
             };
-            let parseable = if target.format == HookFormat::TomlHooks {
+            let parseable = if buddy {
+                let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    unreadable.push(path);
+                    continue;
+                };
+                if super::hooks::buddy_hooks_disabled(&doc) {
+                    return ComponentHealth::new(
+                        ComponentState::Missing,
+                        format!(
+                            "{} has disabled hooks; respecting native settings",
+                            path.display()
+                        ),
+                    );
+                }
+                if let Some(map) = doc["hooks"].as_object() {
+                    let mut wrong = false;
+                    let mut seen = std::collections::HashSet::new();
+                    visit_hook_commands(map, |event, command| {
+                        if let Some((_, canonical)) =
+                            quirk.event_map.iter().find(|(native, _)| *native == event)
+                        {
+                            wrong |= !command
+                                .trim()
+                                .ends_with(&format!(" hook {canonical} --harness {}", quirk.id))
+                                || !seen.insert(event.to_owned());
+                        }
+                    });
+                    if wrong {
+                        return ComponentHealth::new(
+                            ComponentState::Missing,
+                            format!(
+                                "{} has duplicate or misrouted hooks; expected --harness {}",
+                                path.display(),
+                                quirk.id
+                            ),
+                        );
+                    }
+                }
+                true
+            } else if target.format == HookFormat::TomlHooks {
                 toml::from_str::<toml::Value>(&text).is_ok()
             } else if target.format == HookFormat::YamlHooks {
                 serde_yaml::from_str::<serde_yaml::Value>(&text).is_ok()
@@ -747,6 +792,9 @@ fn hooks_component(home: &Path, quirk: &HarnessQuirk) -> ComponentHealth {
 
 fn instructions_component(home: &Path, quirk: &HarnessQuirk) -> ComponentHealth {
     let mut surfaces: Vec<PathBuf> = paths::instruction_file_candidates(home, quirk);
+    if matches!(quirk.id, "workbuddy" | "codebuddy") {
+        surfaces.truncate(1);
+    }
     if let Some(rel) = registry::agent_file_target(quirk.id) {
         surfaces.push(registry::quirk_path(home, rel));
     }
@@ -835,6 +883,18 @@ pub fn mcp_component(home: &Path, quirk: &HarnessQuirk) -> ComponentHealth {
         _ => super::read_named_mcp_servers_json(&path, root_key),
     };
     match servers {
+        Ok(map)
+            if matches!(quirk.id, "workbuddy" | "codebuddy")
+                && map.get("stateroot").is_some_and(super::buddy_mcp_disabled) =>
+        {
+            ComponentHealth::new(
+                ComponentState::Missing,
+                format!(
+                    "{} has disabled StateRoot MCP; respecting native settings",
+                    path.display()
+                ),
+            )
+        }
         Ok(map) if map.contains_key("stateroot") => ComponentHealth::new(
             ComponentState::Ok,
             format!("{root_key}.stateroot in {}", path.display()),
