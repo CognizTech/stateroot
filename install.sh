@@ -111,10 +111,20 @@ fetch() {
 if [ "${1:-}" = "--gitee" ] && [ -z "${STATEROOT_INSTALL_BASE:-}" ]; then
     command -v unzip >/dev/null 2>&1 || fail "need unzip to install from Gitee"
     GITEE_REPO="cogniz-tech/stateroot"
-    fetch "https://gitee.com/api/v5/repos/$GITEE_REPO/releases/latest" "$WORK/release.json"
-    TAG="$(tr -d '\r\n' < "$WORK/release.json" |
-        sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)".*/\1/p')"
-    [ -n "$TAG" ] || fail "Gitee did not return a stable release tag"
+    # Gitee's /latest can point to nightly. Its release list is oldest first.
+    PAGE=1
+    while :; do
+        fetch "https://gitee.com/api/v5/repos/$GITEE_REPO/releases?per_page=100&page=$PAGE" "$WORK/releases.json"
+        # Keep tag_name and prerelease in the same object, without requiring jq.
+        tr -d '\r\n' < "$WORK/releases.json" | tr '{}' '\n\n' > "$WORK/fields"
+        sed -nE '/"prerelease"[[:space:]]*:[[:space:]]*false[[:space:]]*(,|$)/s/.*"tag_name"[[:space:]]*:[[:space:]]*"v([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' \
+            "$WORK/fields" >> "$WORK/versions"
+        [ "$(grep -c '"tag_name"[[:space:]]*:' "$WORK/fields")" -ge 100 ] || break
+        PAGE=$((PAGE + 1))
+    done
+    VERSION="$(LC_ALL=C sort -t. -k1,1n -k2,2n -k3,3n "$WORK/versions" | tail -n 1)"
+    [ -n "$VERSION" ] || fail "Gitee did not return a stable release tag"
+    TAG="v$VERSION"
     log "fetching $ASSET (+ checksums.txt) from Gitee $TAG"
     fetch "https://gitee.com/$GITEE_REPO/releases/download/$TAG/stateroot-$TAG-$TARGET.zip" "$WORK/release.zip"
     for NAME in "$ASSET" checksums.txt; do

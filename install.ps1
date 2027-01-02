@@ -47,11 +47,23 @@ try {
     if ($FromGitee) {
         $GiteeRepo = 'cogniz-tech/stateroot'
         $ReleaseJson = Join-Path $Work 'release.json'
-        Fetch "https://gitee.com/api/v5/repos/$GiteeRepo/releases/latest" $ReleaseJson
-        $Tag = (Get-Content -Raw $ReleaseJson | ConvertFrom-Json).tag_name
-        if ($Tag -isnot [string] -or $Tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+\z') {
-            Fail 'Gitee did not return a stable release tag'
-        }
+        # Gitee's /latest can point to nightly. Its release list is oldest first.
+        $Page = 1
+        $Tag = $null
+        do {
+            Fetch "https://gitee.com/api/v5/repos/$GiteeRepo/releases?per_page=100&page=$Page" $ReleaseJson
+            $Releases = Get-Content -Raw -Encoding UTF8 $ReleaseJson | ConvertFrom-Json
+            foreach ($Release in $Releases) {
+                $Name = $Release.tag_name
+                if ($Release.prerelease -is [bool] -and !$Release.prerelease -and
+                    $Name -is [string] -and $Name -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+\z' -and
+                    (!$Tag -or [version]$Name.Substring(1) -gt [version]$Tag.Substring(1))) {
+                    $Tag = $Name
+                }
+            }
+            $Page++
+        } while ($Releases.Count -ge 100)
+        if (!$Tag) { Fail 'Gitee did not return a stable release tag' }
         Log "fetching $Asset (+ checksums.txt) from Gitee $Tag"
         $ZipPath = Join-Path $Work 'release.zip'
         Fetch "https://gitee.com/$GiteeRepo/releases/download/$Tag/stateroot-$Tag-windows-x64-portable.zip" $ZipPath
