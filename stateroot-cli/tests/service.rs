@@ -66,6 +66,7 @@ fn foreign_manager_descriptor_causes_zero_mutations_and_retains_controls() {
         std::fs::set_permissions(&manager, std::fs::Permissions::from_mode(0o700)).unwrap();
         let log = user_home.path().join("manager.log");
         let initial = std::fs::read(&registration).unwrap();
+        let intent = std::fs::read(owner_path(config_home.path())).unwrap();
         for command in ["start", "stop", "remove", "install"] {
             let mut cmd = stateroot(config_home.path(), user_home.path(), project.path());
             cmd.env_remove("STATEROOT_TEST_CMD_PROBES")
@@ -80,6 +81,10 @@ fn foreign_manager_descriptor_causes_zero_mutations_and_retains_controls() {
                 .failure();
             assert_eq!(std::fs::read(&unit).unwrap(), text.as_bytes());
             assert_eq!(std::fs::read(&registration).unwrap(), initial);
+            assert_eq!(
+                std::fs::read(owner_path(config_home.path())).unwrap(),
+                intent
+            );
         }
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(!calls.contains("MUTATION"), "{calls}");
@@ -1124,6 +1129,18 @@ fn standalone_owned_registration_is_rearmed_by_install() {
         .expect("heartbeat json"),
     )
     .expect("write standalone heartbeat");
+    std::fs::write(
+        config_home.path().join("continuity-service.owner.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": "stateroot.continuity-owner.v1",
+            "owner": "standalone",
+            "desired_state": "running",
+            "config_home": config_home.path().display().to_string(),
+            "exe": old_exe.display().to_string(),
+        }))
+        .expect("owner json"),
+    )
+    .expect("write standalone owner record");
     assert!(!stateroot_core::continuity::service_cloud_owned(
         config_home.path()
     ));
@@ -1153,6 +1170,392 @@ fn standalone_owned_registration_is_rearmed_by_install() {
     assert!(!registration.cloud_owned());
     assert!(!heartbeat_path(config_home.path()).exists());
     assert_settings(config_home.path(), &settings);
+}
+
+fn owner_path(config_home: &Path) -> std::path::PathBuf {
+    config_home.join("continuity-service.owner.json")
+}
+
+fn write_owner_record(config_home: &Path, owner: &str, desired: &str, exe: &Path, profile: &Path) {
+    std::fs::write(
+        owner_path(config_home),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": "stateroot.continuity-owner.v1",
+            "owner": owner,
+            "desired_state": desired,
+            "config_home": profile.display().to_string(),
+            "exe": exe.display().to_string(),
+        }))
+        .expect("owner json"),
+    )
+    .expect("write owner record");
+}
+
+fn write_overwritten_v1_records(config_home: &Path, exe: &Path) {
+    let registration = serde_json::json!({
+        "schema_version": "stateroot.continuity-registration.v1",
+        "kind": "detached",
+        "installed_at": "2026-01-01T00:00:00Z",
+        "detail": "overwritten by legacy standalone fixture",
+        "exe": exe.display().to_string(),
+        "config_home": config_home.display().to_string(),
+        "exe_identity": "legacy-overwrite-identity",
+        "build_version": "0.3.0-dev.366",
+    });
+    std::fs::write(
+        registration_path(config_home),
+        serde_json::to_vec_pretty(&registration).expect("registration json"),
+    )
+    .expect("write overwritten registration");
+    std::fs::write(
+        heartbeat_path(config_home),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": "stateroot.continuity-heartbeat.v1",
+            "pid": 0,
+            "beat_at": "2020-01-01T00:00:00Z",
+            "version": "0.3.0-dev.366",
+            "exe": exe.display().to_string(),
+            "config_home": config_home.display().to_string(),
+        }))
+        .expect("heartbeat json"),
+    )
+    .expect("write overwritten heartbeat");
+}
+
+fn status_json(config_home: &Path, user_home: &Path, project: &Path) -> serde_json::Value {
+    let status = stateroot(config_home, user_home, project)
+        .env("HOME", user_home)
+        .env("XDG_CONFIG_HOME", user_home.join("xdg"))
+        .args(["service", "status", "--json"])
+        .assert()
+        .success();
+    serde_json::from_slice(&status.get_output().stdout).expect("status json")
+}
+
+#[test]
+fn durable_cloud_owner_protects_overwritten_markers_and_reports_displaced() {
+    let (config_home, user_home) = homes();
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+    let settings = preserve_settings(config_home.path());
+    let cloud_exe = user_home.path().join(".local/bin/stateroot");
+    std::fs::create_dir_all(cloud_exe.parent().expect("cloud parent")).expect("cloud dir");
+    std::fs::write(&cloud_exe, b"cloud-binary-fixture").expect("cloud binary");
+    let displaced_by = user_home.path().join(".cargo/bin/stateroot");
+    write_overwritten_v1_records(config_home.path(), &displaced_by);
+    write_owner_record(
+        config_home.path(),
+        "cloud",
+        "running",
+        &cloud_exe,
+        config_home.path(),
+    );
+    let registration_before = std::fs::read(registration_path(config_home.path())).expect("reg");
+    let heartbeat_before = std::fs::read(heartbeat_path(config_home.path())).expect("beat");
+    let owner_before = std::fs::read(owner_path(config_home.path())).expect("owner");
+    assert!(stateroot_core::continuity::service_cloud_owned(
+        config_home.path()
+    ));
+
+    stateroot(config_home.path(), user_home.path(), project.path())
+        .args(["service", "run"])
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("Cloud-owned"));
+    for command in ["start", "restart"] {
+        stateroot(config_home.path(), user_home.path(), project.path())
+            .args(["service", command])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("Cloud-owned"));
+    }
+    let out = stateroot(config_home.path(), user_home.path(), project.path())
+        .env("HOME", user_home.path())
+        .env("XDG_CONFIG_HOME", user_home.path().join("xdg"))
+        .env("WSL_DISTRO_NAME", "Ubuntu-Fixture")
+        .arg("install")
+        .assert()
+        .success();
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).expect("utf8");
+    assert!(
+        stderr.contains("Cloud-owned (durable owner record"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Cloud distribution"), "{stderr}");
+    let payload = status_json(config_home.path(), user_home.path(), project.path());
+    assert_eq!(payload["owner"], "cloud");
+    assert_eq!(payload["ownership_status"], "displaced");
+    assert!(payload["recovery"]
+        .as_str()
+        .expect("recovery")
+        .contains("Cloud distribution"));
+    assert_eq!(
+        std::fs::read(registration_path(config_home.path())).expect("reg after"),
+        registration_before
+    );
+    assert_eq!(
+        std::fs::read(heartbeat_path(config_home.path())).expect("beat after"),
+        heartbeat_before
+    );
+    assert_eq!(
+        std::fs::read(owner_path(config_home.path())).expect("owner after"),
+        owner_before
+    );
+    assert_settings(config_home.path(), &settings);
+
+    let migrated = stateroot(config_home.path(), user_home.path(), project.path())
+        .env("HOME", user_home.path())
+        .env("XDG_CONFIG_HOME", user_home.path().join("xdg"))
+        .env("WSL_DISTRO_NAME", "Ubuntu-Fixture")
+        .args(["service", "install"])
+        .assert()
+        .success();
+    let migrate_err = String::from_utf8(migrated.get_output().stderr.clone()).expect("utf8");
+    assert!(
+        migrate_err.contains("migrating Cloud-owned (durable owner record"),
+        "{migrate_err}"
+    );
+    let owner: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(owner_path(config_home.path())).expect("owner"))
+            .expect("owner json");
+    assert_eq!(owner["owner"], "standalone");
+    assert_eq!(owner["desired_state"], "running");
+    assert_eq!(
+        owner["config_home"],
+        config_home.path().display().to_string()
+    );
+    assert!(!stateroot_core::continuity::service_cloud_owned(
+        config_home.path()
+    ));
+    assert_settings(config_home.path(), &settings);
+}
+
+#[test]
+fn missing_evidence_and_wrong_profile_stay_unknown_without_automatic_repair() {
+    for (label, write_wrong_profile, same_exe) in [
+        ("missing evidence", false, false),
+        (
+            "matching executable without ownership evidence",
+            false,
+            true,
+        ),
+        ("wrong profile", true, false),
+    ] {
+        let (config_home, user_home) = homes();
+        let project = tempfile::tempdir().expect("project");
+        init_project(config_home.path(), user_home.path(), project.path());
+        let settings = preserve_settings(config_home.path());
+        let legacy_exe = if same_exe {
+            assert_cmd::cargo::cargo_bin("stateroot")
+        } else {
+            user_home.path().join("legacy-stateroot")
+        };
+        write_overwritten_v1_records(config_home.path(), &legacy_exe);
+        if write_wrong_profile {
+            write_owner_record(
+                config_home.path(),
+                "cloud",
+                "running",
+                &legacy_exe,
+                Path::new("/other/profile"),
+            );
+        }
+        let registration_before =
+            std::fs::read(registration_path(config_home.path())).expect("registration");
+        let heartbeat_before =
+            std::fs::read(heartbeat_path(config_home.path())).expect("heartbeat");
+        let owner_before = std::fs::read(owner_path(config_home.path())).ok();
+
+        stateroot(config_home.path(), user_home.path(), project.path())
+            .args(["service", "run"])
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+            .success()
+            .stderr(predicates::str::contains("ownership unknown"));
+        let out = stateroot(config_home.path(), user_home.path(), project.path())
+            .env("HOME", user_home.path())
+            .env("XDG_CONFIG_HOME", user_home.path().join("xdg"))
+            .arg("install")
+            .assert()
+            .success();
+        let stderr = String::from_utf8(out.get_output().stderr.clone()).expect("utf8");
+        assert!(
+            stderr.contains("ownership unknown") || stderr.contains("Ownership is unknown"),
+            "{label}: {stderr}"
+        );
+        let payload = status_json(config_home.path(), user_home.path(), project.path());
+        assert_eq!(payload["owner"], "unknown", "{label}");
+        assert_eq!(payload["ownership_status"], "unknown", "{label}");
+        assert!(
+            payload["recovery"]
+                .as_str()
+                .expect("recovery")
+                .contains("owner distribution"),
+            "{label}: {payload}"
+        );
+        assert_eq!(
+            std::fs::read(registration_path(config_home.path())).expect("reg after"),
+            registration_before,
+            "{label}"
+        );
+        assert_eq!(
+            std::fs::read(heartbeat_path(config_home.path())).expect("beat after"),
+            heartbeat_before,
+            "{label}"
+        );
+        assert_eq!(
+            std::fs::read(owner_path(config_home.path())).ok(),
+            owner_before,
+            "{label}"
+        );
+        assert_settings(config_home.path(), &settings);
+
+        let recovered = stateroot(config_home.path(), user_home.path(), project.path())
+            .env("HOME", user_home.path())
+            .env("XDG_CONFIG_HOME", user_home.path().join("xdg"))
+            .env("WSL_DISTRO_NAME", "Ubuntu-Fixture")
+            .args(["service", "install"])
+            .assert()
+            .success();
+        let recover_err = String::from_utf8(recovered.get_output().stderr.clone()).expect("utf8");
+        assert!(
+            recover_err.contains("migrating continuity service ownership unknown"),
+            "{label}: {recover_err}"
+        );
+        let owner: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(owner_path(config_home.path())).expect("owner"))
+                .expect("owner json");
+        assert_eq!(owner["owner"], "standalone", "{label}");
+        assert_eq!(
+            owner["config_home"],
+            config_home.path().display().to_string(),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn explicit_stop_survives_automatic_install_repair_and_stale_run() {
+    let (config_home, user_home) = homes();
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+    let settings = preserve_settings(config_home.path());
+    let cli = || {
+        let mut command = stateroot(config_home.path(), user_home.path(), project.path());
+        command
+            .env("HOME", user_home.path())
+            .env("XDG_CONFIG_HOME", user_home.path().join("xdg"))
+            .env("WSL_DISTRO_NAME", "Ubuntu-Fixture");
+        command
+    };
+    cli().args(["service", "install"]).assert().success();
+    cli().args(["service", "stop"]).assert().success();
+    let owner_after_stop: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(owner_path(config_home.path())).expect("owner"))
+            .expect("owner json");
+    assert_eq!(owner_after_stop["owner"], "standalone");
+    assert_eq!(owner_after_stop["desired_state"], "stopped");
+    let registration_before =
+        std::fs::read(registration_path(config_home.path())).expect("registration");
+
+    cli()
+        .args(["service", "run"])
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("explicit intent"));
+    assert!(
+        !heartbeat_path(config_home.path()).exists(),
+        "stale run must not rewrite a heartbeat after explicit stop"
+    );
+    let out = cli().arg("install").assert().success();
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).expect("utf8");
+    assert!(stderr.contains("explicit intent"), "{stderr}");
+    let owner_after_auto: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(owner_path(config_home.path())).expect("owner"))
+            .expect("owner json");
+    assert_eq!(owner_after_auto["desired_state"], "stopped");
+    assert_eq!(
+        std::fs::read(registration_path(config_home.path())).expect("registration after auto"),
+        registration_before
+    );
+    let payload = status_json(config_home.path(), user_home.path(), project.path());
+    assert_eq!(payload["desired_state"], "stopped");
+    assert_settings(config_home.path(), &settings);
+
+    cli().args(["service", "start"]).assert().success();
+    let owner_after_start: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(owner_path(config_home.path())).expect("owner"))
+            .expect("owner json");
+    assert_eq!(owner_after_start["desired_state"], "running");
+}
+
+#[test]
+fn confirmed_standalone_upgrade_rearms_with_durable_owner_record() {
+    let (config_home, user_home) = homes();
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+    let expected_version =
+        current_build_version(config_home.path(), user_home.path(), project.path());
+    let old_exe = user_home.path().join(".local/bin/old-stateroot");
+    std::fs::create_dir_all(old_exe.parent().expect("old parent")).expect("old dir");
+    std::fs::write(&old_exe, b"old-standalone-binary").expect("old binary");
+    write_overwritten_v1_records(config_home.path(), &old_exe);
+    write_owner_record(
+        config_home.path(),
+        "standalone",
+        "running",
+        &old_exe,
+        config_home.path(),
+    );
+
+    let out = stateroot(config_home.path(), user_home.path(), project.path())
+        .env("HOME", user_home.path())
+        .env("XDG_CONFIG_HOME", user_home.path().join("xdg"))
+        .arg("install")
+        .assert()
+        .success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).expect("utf8");
+    assert!(
+        stdout.contains("re-registering continuity service"),
+        "{stdout}"
+    );
+    let registration: stateroot_core::continuity::ServiceRegistration = serde_json::from_slice(
+        &std::fs::read(registration_path(config_home.path())).expect("registration"),
+    )
+    .expect("registration schema");
+    assert_eq!(registration.build_version, expected_version);
+    let owner: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(owner_path(config_home.path())).expect("owner"))
+            .expect("owner json");
+    assert_eq!(owner["owner"], "standalone");
+    assert_eq!(owner["desired_state"], "running");
+}
+
+#[test]
+fn new_install_without_any_service_evidence_writes_standalone_owner() {
+    let (config_home, user_home) = homes();
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+    assert!(!owner_path(config_home.path()).exists());
+    stateroot(config_home.path(), user_home.path(), project.path())
+        .env("HOME", user_home.path())
+        .env("XDG_CONFIG_HOME", user_home.path().join("xdg"))
+        .env("WSL_DISTRO_NAME", "Ubuntu-Fixture")
+        .args(["service", "install"])
+        .assert()
+        .success();
+    let owner: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(owner_path(config_home.path())).expect("owner"))
+            .expect("owner json");
+    assert_eq!(owner["schema_version"], "stateroot.continuity-owner.v1");
+    assert_eq!(owner["owner"], "standalone");
+    assert_eq!(owner["desired_state"], "running");
+    assert_eq!(
+        owner["config_home"],
+        config_home.path().display().to_string()
+    );
 }
 
 /// Whether the spawned child has exited (test-local reaping probe).

@@ -31,11 +31,28 @@ fn cloud_owned(ctx: &Ctx) -> bool {
     super::service::protected_service(&ctx.config_dir)
 }
 
+fn schedule_skip_detail(ctx: &Ctx) -> String {
+    let assessment = super::service::ownership_assessment(&ctx.config_dir);
+    if assessment.marker_cloud {
+        CLOUD_OWNED_SCHEDULE_SKIP.to_string()
+    } else {
+        format!(
+            "skipped: {} continuity service is configured; standalone auto-update schedule left unchanged. {}",
+            if assessment.cloud {
+                "Cloud-owned (durable owner record)"
+            } else {
+                "unknown-ownership"
+            },
+            assessment.recovery
+        )
+    }
+}
+
 /// `stateroot install` hook point: register the daily schedule, best-effort.
 /// The caller owns reporting so machine-mode stdout stays a JSON document.
 pub fn ensure_registered(ctx: &Ctx) -> Option<Result<String>> {
     if cloud_owned(ctx) {
-        return Some(Ok(CLOUD_OWNED_SCHEDULE_SKIP.to_string()));
+        return Some(Ok(schedule_skip_detail(ctx)));
     }
     // Older updaters set NO_AUTO_UPDATE for the install subprocess to
     // prevent recursion. A re-arm may still replace its Windows task.
@@ -52,7 +69,7 @@ pub fn manage(ctx: &Ctx, action: ScheduleAction) -> Result<()> {
     match action {
         ScheduleAction::Install => {
             if cloud_owned(ctx) {
-                println!("auto-update schedule: {CLOUD_OWNED_SCHEDULE_SKIP}");
+                println!("auto-update schedule: {}", schedule_skip_detail(ctx));
                 return Ok(());
             }
             if skip(ctx, false) {
@@ -64,7 +81,7 @@ pub fn manage(ctx: &Ctx, action: ScheduleAction) -> Result<()> {
         }
         ScheduleAction::Remove => {
             if cloud_owned(ctx) {
-                println!("auto-update schedule: {CLOUD_OWNED_SCHEDULE_SKIP}");
+                println!("auto-update schedule: {}", schedule_skip_detail(ctx));
                 return Ok(());
             }
             match remove(ctx)? {
@@ -219,7 +236,7 @@ fn launchd_plist_path() -> Option<PathBuf> {
 
 fn register(ctx: &Ctx) -> Result<String> {
     if cloud_owned(ctx) {
-        anyhow::bail!("{CLOUD_OWNED_SCHEDULE_SKIP}");
+        anyhow::bail!("{}", schedule_skip_detail(ctx));
     }
     let exe = std::env::current_exe()?;
     if cfg!(target_os = "windows") {
@@ -274,7 +291,7 @@ fn register(ctx: &Ctx) -> Result<String> {
 
 fn remove(ctx: &Ctx) -> Result<Option<String>> {
     if cloud_owned(ctx) {
-        anyhow::bail!("{CLOUD_OWNED_SCHEDULE_SKIP}");
+        anyhow::bail!("{}", schedule_skip_detail(ctx));
     }
     if cfg!(target_os = "windows") {
         match run_quiet("schtasks", ["/delete", "/f", "/tn", TASK_NAME]) {
@@ -316,7 +333,7 @@ fn remove(ctx: &Ctx) -> Result<Option<String>> {
 
 fn status(ctx: &Ctx) -> String {
     if cloud_owned(ctx) {
-        return CLOUD_OWNED_SCHEDULE_SKIP.to_string();
+        return schedule_skip_detail(ctx);
     }
     if cfg!(target_os = "windows") {
         match run_quiet("schtasks", ["/query", "/tn", TASK_NAME]) {
@@ -579,5 +596,42 @@ mod tests {
             );
             assert!(!dir.path().join(WINDOWS_LAUNCHER).exists(), "{label}");
         }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            continuity::service_registration_path(dir.path()),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema_version": "stateroot.continuity-registration.v1",
+                "kind": "detached",
+                "installed_at": "2026-01-01T00:00:00Z",
+                "exe": "/cloud/bin/stateroot",
+                "config_home": dir.path().display().to_string(),
+                "build_version": "0.3.0-dev.366",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        continuity::write_continuity_owner(
+            dir.path(),
+            &continuity::new_owner_record(
+                dir.path(),
+                continuity::OWNER_CLOUD,
+                continuity::DESIRED_RUNNING,
+                Path::new("/cloud/bin/stateroot"),
+            ),
+        )
+        .unwrap();
+        let ctx = Ctx {
+            cwd: dir.path().to_path_buf(),
+            config_dir: dir.path().to_path_buf(),
+            config: Default::default(),
+        };
+        assert!(
+            skip(&ctx, true),
+            "durable cloud blocks schedule even after marker overwrite"
+        );
+        let error = register(&ctx).unwrap_err().to_string();
+        assert!(error.contains("durable owner record"), "{error}");
+        assert!(status(&ctx).contains("durable owner record"));
     }
 }

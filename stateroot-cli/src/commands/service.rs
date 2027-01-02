@@ -78,11 +78,33 @@ enum MutationOrigin {
     Automatic,
 }
 
+fn current_exe_path() -> Option<PathBuf> {
+    std::env::current_exe().ok()
+}
+
+pub(super) fn ownership_assessment(config_dir: &Path) -> continuity::ServiceOwnershipAssessment {
+    continuity::assess_service_ownership(config_dir)
+}
+
+fn protection_label(assessment: &continuity::ServiceOwnershipAssessment) -> String {
+    if assessment.marker_cloud {
+        "Cloud-owned (+cloud marker)".into()
+    } else if assessment.cloud && assessment.status == "displaced" {
+        "Cloud-owned (durable owner record; displaced)".into()
+    } else if assessment.cloud {
+        "Cloud-owned (durable owner record)".into()
+    } else {
+        "continuity service ownership unknown".into()
+    }
+}
+
 /// Compare the running build separately from the persisted service owner.
 /// A service started by its own distribution must remain able to run.
+/// Durable Cloud/unknown records and missing evidence also block automatic
+/// standalone takeover. PATH, liveness and a stopped connector are ignored.
 pub(super) fn protected_service(config_dir: &Path) -> bool {
     !continuity::is_cloud_owner_version(crate::cli::BUILD_VERSION)
-        && continuity::service_cloud_owned(config_dir)
+        && ownership_assessment(config_dir).automatic_blocked
 }
 
 fn cloud_takeover_guard(
@@ -91,11 +113,59 @@ fn cloud_takeover_guard(
     action: &str,
 ) -> anyhow::Result<()> {
     if origin == MutationOrigin::Automatic && protected_service(config_dir) {
+        let assessment = ownership_assessment(config_dir);
         return Err(anyhow!(
-            "Cloud-owned (+cloud marker) continuity service: {action} blocked, registration, heartbeat and descriptor retained. Run `stateroot service install` explicitly to migrate"
+            "{} continuity service: {action} blocked, registration, heartbeat and descriptor retained. {}",
+            protection_label(&assessment),
+            if assessment.recovery.is_empty() {
+                "Run `stateroot service install` explicitly to migrate".into()
+            } else {
+                assessment.recovery
+            }
         ));
     }
     Ok(())
+}
+
+// Serialize the full owner read/check/change interval. An automatic repair
+// cannot overtake a concurrent stop or a distribution switch.
+fn control_guard(config_dir: &Path) -> anyhow::Result<ResourceLock> {
+    std::fs::create_dir_all(config_dir)?;
+    ResourceLock::acquire(continuity::service_owner_lock_path(config_dir))
+        .map_err(|err| anyhow!("continuity owner control unavailable: {err}; controls retained"))
+}
+
+fn persist_owner_record(
+    config_dir: &Path,
+    owner: &str,
+    desired_state: &str,
+    exe: &Path,
+) -> anyhow::Result<()> {
+    let record = continuity::new_owner_record(config_dir, owner, desired_state, exe);
+    continuity::write_continuity_owner(config_dir, &record)?;
+    Ok(())
+}
+
+fn persist_standalone_intent(config_dir: &Path, desired_state: &str) -> anyhow::Result<()> {
+    if continuity::is_cloud_owner_version(crate::cli::BUILD_VERSION) {
+        return Ok(());
+    }
+    let assessment = ownership_assessment(config_dir);
+    if assessment.automatic_blocked {
+        return Ok(());
+    }
+    let exe = current_exe_path().unwrap_or_default();
+    persist_owner_record(
+        config_dir,
+        continuity::OWNER_STANDALONE,
+        desired_state,
+        &exe,
+    )
+}
+
+fn desired_stopped(config_dir: &Path) -> bool {
+    !continuity::is_cloud_owner_version(crate::cli::BUILD_VERSION)
+        && ownership_assessment(config_dir).desired_stopped
 }
 
 fn manager_run(program: &str, args: &[&str], capture: bool) -> Option<BoundedRun> {
@@ -384,6 +454,7 @@ fn clear_service_files(config_dir: &Path) {
     let _ = std::fs::remove_file(continuity::service_heartbeat_path(config_dir));
     let _ = std::fs::remove_file(launcher_path(config_dir));
     let _ = std::fs::remove_file(config_dir.join(TASK_DEFINITION_FILE));
+    continuity::remove_continuity_owner(config_dir);
 }
 
 /// Write the heartbeat. Failures are real (C5): the caller logs them — a
@@ -948,7 +1019,20 @@ pub async fn run_resident(ctx: &Ctx) -> anyhow::Result<()> {
     // Exit before claiming the resident lock or writing a standalone heartbeat.
     // An explicit migration starts the replacement after publishing its registration.
     if protected_service(&ctx.config_dir) {
-        note!("Cloud-owned continuity service retained. Use stateroot service install to migrate.");
+        let assessment = ownership_assessment(&ctx.config_dir);
+        note!(
+            "{} continuity service retained. {}",
+            protection_label(&assessment),
+            if assessment.recovery.is_empty() {
+                "Use stateroot service install to migrate.".into()
+            } else {
+                assessment.recovery.clone()
+            }
+        );
+        return Ok(());
+    }
+    if desired_stopped(&ctx.config_dir) {
+        note!("continuity service remains stopped by explicit intent — not starting from a stale manager/run request");
         return Ok(());
     }
     std::fs::create_dir_all(&ctx.config_dir)?;
@@ -1742,6 +1826,7 @@ fn validate_registration(ctx: &Ctx, exe: &Path, started_now: bool) -> Vec<String
 /// when the recorded exe has drifted (self-update rearm). `quiet` suppresses
 /// progress lines (machine-mode callers whose stdout is a JSON document).
 pub fn install(ctx: &Ctx) -> anyhow::Result<()> {
+    let _control = control_guard(&ctx.config_dir)?;
     install_quiet(ctx, false, MutationOrigin::Explicit)
 }
 
@@ -1756,12 +1841,17 @@ fn install_quiet(ctx: &Ctx, quiet: bool, origin: MutationOrigin) -> anyhow::Resu
         return Ok(());
     }
     cloud_takeover_guard(&ctx.config_dir, origin, "install/re-registration")?;
+    let assessment = ownership_assessment(&ctx.config_dir);
     let cloud_migration = origin == MutationOrigin::Explicit && protected_service(&ctx.config_dir);
     if cloud_migration {
-        note!("explicit service install: migrating Cloud-owned (+cloud marker) continuity service to this binary");
+        note!(
+            "explicit service install: migrating {} continuity service to this binary",
+            protection_label(&assessment)
+        );
     }
     let exe = std::env::current_exe()?;
     let prior = continuity::read_service_registration(&ctx.config_dir);
+    let preserve_stop = origin == MutationOrigin::Automatic && desired_stopped(&ctx.config_dir);
     if prior.is_none() && cloud_migration {
         stop_quiet(ctx, quiet, origin)?;
     }
@@ -1771,8 +1861,17 @@ fn install_quiet(ctx: &Ctx, quiet: bool, origin: MutationOrigin) -> anyhow::Resu
                 "continuity service already registered ({}) for this binary",
                 reg.kind
             );
-            // Registered-but-stopped still gets started by install.
+            // Registered-but-stopped still gets started by explicit install.
+            // Automatic repair must preserve an explicit stop.
             let (live, _) = service_live(ctx);
+            if origin == MutationOrigin::Explicit {
+                persist_standalone_intent(&ctx.config_dir, continuity::DESIRED_RUNNING)?;
+            }
+            if preserve_stop {
+                persist_standalone_intent(&ctx.config_dir, continuity::DESIRED_STOPPED)?;
+                say!("continuity service remains stopped by explicit intent");
+                return Ok(());
+            }
             if !live {
                 start_quiet(ctx, quiet, origin)?;
             }
@@ -1835,6 +1934,18 @@ fn install_quiet(ctx: &Ctx, quiet: bool, origin: MutationOrigin) -> anyhow::Resu
             .into();
     }
     write_registration(&ctx.config_dir, kind, &detail, &exe)?;
+    if !continuity::is_cloud_owner_version(crate::cli::BUILD_VERSION) {
+        persist_owner_record(
+            &ctx.config_dir,
+            continuity::OWNER_STANDALONE,
+            if preserve_stop {
+                continuity::DESIRED_STOPPED
+            } else {
+                continuity::DESIRED_RUNNING
+            },
+            &exe,
+        )?;
+    }
     if matches!(kind, "schtasks" | "wsl-schtasks")
         && !probes_disabled()
         && !registration_current(ctx, &exe)
@@ -1852,6 +1963,11 @@ fn install_quiet(ctx: &Ctx, quiet: bool, origin: MutationOrigin) -> anyhow::Resu
             format!(" — {detail}")
         }
     );
+
+    if preserve_stop {
+        say!("continuity service remains stopped by explicit intent");
+        return Ok(());
+    }
 
     // Start now: OS managers were started above (enable --now / bootstrap /
     // onlogon is next-logon) — for schtasks kinds and the detached fallback,
@@ -1877,7 +1993,27 @@ fn install_quiet(ctx: &Ctx, quiet: bool, origin: MutationOrigin) -> anyhow::Resu
 /// Start the service through its registered manager, or detached when the
 /// registration says so / is absent.
 pub fn start(ctx: &Ctx) -> anyhow::Result<()> {
-    start_quiet(ctx, false, MutationOrigin::Automatic)
+    let _control = control_guard(&ctx.config_dir)?;
+    start_explicit(ctx)
+}
+
+fn start_explicit(ctx: &Ctx) -> anyhow::Result<()> {
+    if protected_service(&ctx.config_dir) {
+        let assessment = ownership_assessment(&ctx.config_dir);
+        return Err(anyhow!(
+            "{} continuity service: start blocked, registration, heartbeat and descriptor retained. {}",
+            protection_label(&assessment),
+            assessment.recovery
+        ));
+    }
+    if !ctx.config.continuity.enabled {
+        return Err(anyhow!("continuity is disabled; no service start"));
+    }
+    if continuity::read_service_registration(&ctx.config_dir).is_some() {
+        require_owned_manager(ctx)?;
+    }
+    persist_standalone_intent(&ctx.config_dir, continuity::DESIRED_RUNNING)?;
+    start_quiet(ctx, false, MutationOrigin::Explicit)
 }
 
 fn start_quiet(ctx: &Ctx, quiet: bool, origin: MutationOrigin) -> anyhow::Result<()> {
@@ -1885,6 +2021,11 @@ fn start_quiet(ctx: &Ctx, quiet: bool, origin: MutationOrigin) -> anyhow::Result
         return Err(anyhow!("continuity is disabled; no service start"));
     }
     cloud_takeover_guard(&ctx.config_dir, origin, "start/recovery")?;
+    if origin == MutationOrigin::Automatic && desired_stopped(&ctx.config_dir) {
+        return Err(anyhow!(
+            "continuity service remains stopped by explicit intent; automatic start/recovery left it stopped"
+        ));
+    }
     macro_rules! say {
         ($($arg:tt)*) => {
             if !quiet { println!($($arg)*); }
@@ -1967,7 +2108,38 @@ fn spawn_detached_service(ctx: &Ctx) -> anyhow::Result<u32> {
 /// Unverified ownership or unconfirmed stop retains heartbeat/registration
 /// and fails closed; restart/remove cannot silently duplicate or erase it.
 pub fn stop(ctx: &Ctx) -> anyhow::Result<()> {
-    stop_quiet(ctx, false, MutationOrigin::Explicit)
+    let _control = control_guard(&ctx.config_dir)?;
+    let assessment = ownership_assessment(&ctx.config_dir);
+    let stopped = if let Some(mut record) = continuity::read_continuity_owner(&ctx.config_dir) {
+        record.desired_state = continuity::DESIRED_STOPPED.to_owned();
+        record
+    } else if matches!(
+        assessment.source.as_str(),
+        "wrong-profile" | "invalid-owner-record"
+    ) {
+        return Err(anyhow!(
+            "cannot record an explicit stop: {}",
+            assessment.recovery
+        ));
+    } else {
+        // A heartbeat-only Cloud marker would otherwise be lost on stop.
+        // An explicit stop alone does not select a distribution.
+        let exe = continuity::read_service_registration(&ctx.config_dir)
+            .map(|reg| reg.exe)
+            .or_else(|| continuity::read_service_heartbeat(&ctx.config_dir).map(|beat| beat.exe))
+            .unwrap_or_default();
+        continuity::new_owner_record(
+            &ctx.config_dir,
+            &assessment.owner,
+            continuity::DESIRED_STOPPED,
+            Path::new(&exe),
+        )
+    };
+    // Verify the manager, process and shutdown before changing durable intent.
+    // Keep the original evidence in memory because stop removes a stale beat.
+    stop_quiet(ctx, false, MutationOrigin::Explicit)?;
+    continuity::write_continuity_owner(&ctx.config_dir, &stopped)?;
+    Ok(())
 }
 
 fn stop_quiet(ctx: &Ctx, quiet: bool, origin: MutationOrigin) -> anyhow::Result<()> {
@@ -2049,9 +2221,10 @@ fn stop_quiet(ctx: &Ctx, quiet: bool, origin: MutationOrigin) -> anyhow::Result<
 
 /// Restart the service.
 pub fn restart(ctx: &Ctx) -> anyhow::Result<()> {
+    let _control = control_guard(&ctx.config_dir)?;
     cloud_takeover_guard(&ctx.config_dir, MutationOrigin::Automatic, "restart")?;
-    stop(ctx)?;
-    start(ctx)
+    stop_quiet(ctx, false, MutationOrigin::Explicit)?;
+    start_explicit(ctx)
 }
 
 /// Unregister + stop. The registration, heartbeat and launcher files go
@@ -2061,6 +2234,7 @@ pub fn remove(ctx: &Ctx) -> anyhow::Result<()> {
 }
 
 fn remove_quiet(ctx: &Ctx, origin: MutationOrigin) -> anyhow::Result<()> {
+    let _control = control_guard(&ctx.config_dir)?;
     cloud_takeover_guard(&ctx.config_dir, origin, "remove")?;
     if continuity::read_service_registration(&ctx.config_dir).is_some() {
         require_owned_manager(ctx)?;
@@ -2141,6 +2315,7 @@ fn remove_quiet(ctx: &Ctx, origin: MutationOrigin) -> anyhow::Result<()> {
 pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     let registration = continuity::read_service_registration(&ctx.config_dir);
     let (live, last_beat) = service_live(ctx);
+    let assessment = ownership_assessment(&ctx.config_dir);
     if json {
         let payload = serde_json::json!({
             "schema_version": "stateroot.service-status.v1",
@@ -2152,6 +2327,11 @@ pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
             "running": live,
             "last_beat_at": last_beat,
             "poll_interval_seconds": ctx.config.continuity.poll_interval_seconds,
+            "owner": assessment.owner,
+            "desired_state": assessment.desired_state,
+            "ownership_status": assessment.status,
+            "ownership_source": assessment.source,
+            "recovery": assessment.recovery,
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
@@ -2177,6 +2357,16 @@ pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
             .map(|b| format!(" · last beat {b}"))
             .unwrap_or_default()
     );
+    println!(
+        "owner:      {} ({}; source {})",
+        assessment.owner, assessment.status, assessment.source
+    );
+    if let Some(desired) = &assessment.desired_state {
+        println!("desired:    {desired}");
+    }
+    if !assessment.recovery.is_empty() {
+        println!("recovery:   {}", assessment.recovery);
+    }
     Ok(())
 }
 
@@ -2185,11 +2375,31 @@ pub fn status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
 /// drifted — update rearm must repoint the descriptor at the new binary);
 /// never fails the caller. The owner's disabled setting is untouched.
 pub fn ensure_installed(ctx: &Ctx, quiet: bool) {
+    let _control = match control_guard(&ctx.config_dir) {
+        Ok(control) => control,
+        Err(error) => {
+            note!("continuity service setup deferred: {error}");
+            return;
+        }
+    };
     if !ctx.config.continuity.enabled {
         return;
     }
     if protected_service(&ctx.config_dir) {
-        note!("Cloud-owned (+cloud marker) continuity service: automatic install/update/recovery left service, registration and heartbeat unchanged — run `stateroot service install` explicitly to migrate");
+        let assessment = ownership_assessment(&ctx.config_dir);
+        if assessment.marker_cloud {
+            note!("Cloud-owned (+cloud marker) continuity service: automatic install/update/recovery left service, registration and heartbeat unchanged — run `stateroot service install` explicitly to migrate");
+        } else {
+            note!(
+                "{}: automatic install/update/recovery left service, registration and heartbeat unchanged — {}",
+                protection_label(&assessment),
+                assessment.recovery
+            );
+        }
+        return;
+    }
+    if desired_stopped(&ctx.config_dir) {
+        note!("continuity service remains stopped by explicit intent — automatic install/update/recovery did not start it");
         return;
     }
     let exe = match std::env::current_exe() {
@@ -2219,7 +2429,16 @@ pub fn ensure_installed(ctx: &Ctx, quiet: bool) {
 /// Best-effort removal used by uninstall.
 pub fn ensure_removed(ctx: &Ctx) {
     if protected_service(&ctx.config_dir) {
-        note!("Cloud-owned (+cloud marker) continuity service: automatic removal left service, registration and heartbeat unchanged — run `stateroot service remove` explicitly if intentional");
+        let assessment = ownership_assessment(&ctx.config_dir);
+        if assessment.marker_cloud {
+            note!("Cloud-owned (+cloud marker) continuity service: automatic removal left service, registration and heartbeat unchanged — run `stateroot service remove` explicitly if intentional");
+        } else {
+            note!(
+                "{}: automatic removal left service, registration and heartbeat unchanged — {}",
+                protection_label(&assessment),
+                assessment.recovery
+            );
+        }
         return;
     }
     if continuity::read_service_registration(&ctx.config_dir).is_none()

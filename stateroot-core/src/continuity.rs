@@ -22,6 +22,9 @@ use crate::plans::{self, PlanMeta, PlanStatus};
 use crate::safe_io;
 use crate::todo_federation;
 
+mod owner;
+pub use owner::*;
+
 pub const PROJECTION_REL: &str = "local/projections/continuity.v1.json";
 pub const ADVISORY_REL: &str = "local/projections/continuity-advisory.v1.json";
 pub const SCHEMA_CONTINUITY_V1: &str = "stateroot.continuity.v1";
@@ -228,9 +231,7 @@ fn read_delegations(project_dir: &Path) -> (Vec<DelegationView>, Vec<DegradedDel
 
 pub const SERVICE_REGISTRATION_FILE: &str = "continuity-service.registration.json";
 pub const SERVICE_HEARTBEAT_FILE: &str = "continuity-service.heartbeat.json";
-/// Build-metadata marker carried by Cloud continuity builds. Ownership is
-/// recognized only from the persisted registration/heartbeat version fields,
-/// never from executable names or paths.
+/// Positive fallback for profiles predating the independent owner record.
 pub const CLOUD_OWNER_MARKER: &str = "+cloud";
 
 /// True when a persisted build/version string carries the Cloud owner marker.
@@ -320,8 +321,14 @@ pub fn cloud_service_executables(config_dir: &Path) -> impl Iterator<Item = Stri
     })
 }
 
-pub fn service_cloud_owned(config_dir: &Path) -> bool {
+/// Marker-only Cloud recognition. Durable owner records are consulted by
+/// [`service_cloud_owned`]; this helper stays available for fallback checks.
+pub fn cloud_marker_owned(config_dir: &Path) -> bool {
     cloud_service_executables(config_dir).next().is_some()
+}
+
+pub fn service_cloud_owned(config_dir: &Path) -> bool {
+    durable_cloud_owner(config_dir) || cloud_marker_owned(config_dir)
 }
 
 pub fn service_registration_path(config_dir: &Path) -> PathBuf {
@@ -1363,6 +1370,55 @@ mod tests {
         )
         .unwrap();
         assert!(!service_cloud_owned(home.path()));
+    }
+
+    #[test]
+    fn durable_cloud_owner_record_protects_after_both_markers_are_overwritten() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            service_registration_path(home.path()),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": "stateroot.continuity-registration.v1",
+                "kind": "detached",
+                "installed_at": now_rfc3339(),
+                "exe": "/legacy/stateroot",
+                "config_home": home.path().display().to_string(),
+                "build_version": "0.3.0-dev.366",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            service_heartbeat_path(home.path()),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": "stateroot.continuity-heartbeat.v1",
+                "pid": 0,
+                "beat_at": "2020-01-01T00:00:00Z",
+                "version": "0.3.0-dev.366",
+                "exe": "/legacy/stateroot",
+                "config_home": home.path().display().to_string(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !service_cloud_owned(home.path()),
+            "overwritten unsuffixed versions are not Cloud proof by themselves"
+        );
+        write_continuity_owner(
+            home.path(),
+            &new_owner_record(
+                home.path(),
+                OWNER_CLOUD,
+                DESIRED_RUNNING,
+                Path::new("/cloud/bin/stateroot"),
+            ),
+        )
+        .unwrap();
+        assert!(service_cloud_owned(home.path()));
+        let assessment = assess_service_ownership(home.path());
+        assert_eq!(assessment.status, "displaced");
+        assert!(assessment.recovery.contains("Cloud distribution"));
     }
 
     #[test]

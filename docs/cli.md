@@ -569,7 +569,9 @@ Use the exchange ID from the question for the reply. The same fetch command, run
 
 StateRoot copies the bytes into the addressed local mailbox before sending the wake. The message carries the basename, size, digest, reference and expiry. It never needs the original path to fetch. A digest alone does not grant access. The same bytes share storage in that mailbox. On a retry, keep the same request UUID, text, files, order and names. Reusing a request ID does not extend its expiry. Older readers can show the message text. Both sides need attachment support to complete the file transfer.
 
-Each message can carry up to eight regular files, 16 MiB each and 32 MiB combined. Each recipient has a 256 MiB store with a 16,384-blob limit. Files expire after seven days. The next attachment write or expired fetch reclaims unreferenced blobs. Attachment storage stays outside portable project snapshots. A file you explicitly save in your project follows the normal snapshot rules.
+The standalone mailbox accepts up to eight regular files per message, 16 MiB each and 32 MiB combined. Each recipient has a 256 MiB store with a 16,384-blob limit. Files expire after seven days. The next attachment write or expired fetch reclaims unreferenced blobs. Attachment storage stays outside portable project snapshots. A file you explicitly save in your project follows the normal snapshot rules.
+
+The optional `attachments` array stays separate from the message text and project references. Each entry has `name`, `bytes`, `sha256`, `reference` and `expires_at`. Treat the reference as an opaque identifier scoped to the recipient. Only the issuing store can resolve it. Never use it as a URL or path. Use the SHA-256 digest to check integrity. A matching digest does not authorize access to a file. The limits above apply to local storage only.
 
 For supported local MCP sessions, `peer_message` accepts `action` (`ask`, `notify` or `reply`), `text`, an array of relative paths in `attach`, and either `to` or the reply `thread`. Pass `thread` to `peer_attachment` to list the files addressed to the current session. Add `index` and `out` to save one. The tools require an exact native session binding. MCP source paths must be non-hidden, non-ignored files under the current project. The stdio host must supply the matching Codex or ChatGPT Work thread, Claude Code session, Cursor conversation or CodeBuddy or WorkBuddy session. Use the CLI for other explicitly selected files or hosts without a session binding.
 
@@ -1639,32 +1641,33 @@ at `.stateroot/local/projections/continuity.v1.json`. It dispatches scheduled wo
   `EnvironmentVariables`, native Windows process environment, and explicit
   Linux `env` arguments through `wsl.exe`). Descriptors quote spaced / ampersand / Unicode paths (systemd
   `%`/quote escaping, launchd XML escaping, Windows command-line quoting).
-  Registration records the exact binary + config home; a registration is
-  "current" only while the on-disk descriptor CONTENT matches what this
-  binary + config home would generate (and the manager still runs it), and
-  `install` re-registers and replaces the verified running instance when
-  the binary drifts (self-update rearm). `stop` signals only a pid verified
-  end-to-end as ours — exact recorded binary running exactly `service run`,
-  same host namespace, the recorded process-start token (a reused pid
-  fails), and the pinned config home; a legacy or unverifiable identity is
-  never killed. A signalled service that does not exit within the shutdown
-  bound is a FAILED stop (nonzero exit, records preserved) — never a
-  printed "stopped" that a restart/remove would build on. The resident loop
-  distinguishes live-lock contention ("already running (pid N)"), an
-  unverifiable lock owner (held, not started, honestly worded), and lock
-  I/O failures (a hard error, never already-running). All OS manager
-  operations run with a wall-clock budget. `stateroot install`, self-update
-  rearm, and uninstall manage it automatically. When OS registration is
-  unavailable the service runs detached, hooks/CLI keep reconciling on
-  activity, and `doctor` reports degraded background coverage.
+  StateRoot checks the executable and config home against the registered
+  manager action. Automatic repair can update an eligible standalone service
+  after a binary upgrade. To stop a running process, StateRoot verifies its
+  executable, command, host namespace, start time and config home. If the
+  owner cannot be verified or the stop times out, StateRoot preserves the
+  service records and reports the failure. Manager calls have a time limit.
+  When no OS registration is available, the detached fallback covers only
+  the current session.
 
-  When the saved registration or heartbeat identifies a `+cloud` build,
-  automatic maintenance preserves that service, even if it is offline or
-  another executable comes first on PATH. A stale standalone launcher exits
-  before claiming the service. Use the owning CLI to manage the service.
-  To move ownership intentionally, run `stateroot service install` with the
-  desired binary. The usual manager and process ownership checks still apply.
-  Legacy records without the marker cannot identify a Cloud owner.
+  **Check service ownership before recovery.** Run `stateroot service status --json`
+  in the affected profile. The selected owner, requested state, installed
+  launcher and latest heartbeat answer different questions. A service can
+  be intentionally stopped. Automatic maintenance preserves that choice.
+
+  An independent record in the local configuration directory keeps ownership
+  and stop intent across changes to the launcher and heartbeat. An older
+  `+cloud` marker can identify a Cloud owner. If both records were already
+  overwritten and no independent evidence survives, the old owner is
+  unknown. PATH order, an installed executable and a stopped connector
+  cannot establish who should run the service.
+
+  When you intend to restore or switch ownership, invoke `service install`
+  with the exact binary you want to own the service, then check
+  `service status --json` again. Installation starts the service. Leave a
+  deliberately stopped profile alone until you want to start it. Existing
+  process and manager verification checks still apply.
+
 - Single-instance per user (lock + heartbeat in the config dir), capped
   log, per-project locks. `[continuity] enabled = false` disables the
   runtime; `[continuity] synthesis = true` (requires the existing

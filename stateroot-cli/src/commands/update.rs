@@ -841,13 +841,34 @@ fn same_executable_path(recorded: &str, target: &Path) -> bool {
 /// the refusal to the recorded service executable (standalone binaries at
 /// other paths may still update their own bytes, with rearm skipped).
 fn cloud_owned_executable_refusal(config_dir: &Path, target: &Path) -> Option<String> {
-    let recorded_match = stateroot_core::continuity::cloud_service_executables(config_dir)
+    let mut recorded_match = stateroot_core::continuity::cloud_service_executables(config_dir)
         .any(|path| same_executable_path(&path, target));
+    if !recorded_match && stateroot_core::continuity::durable_cloud_owner(config_dir) {
+        let owner_exe = stateroot_core::continuity::read_continuity_owner(config_dir)
+            .map(|record| record.exe)
+            .unwrap_or_default();
+        let registration_exe = stateroot_core::continuity::read_service_registration(config_dir)
+            .map(|record| record.exe)
+            .unwrap_or_default();
+        let heartbeat_exe = stateroot_core::continuity::read_service_heartbeat(config_dir)
+            .map(|record| record.exe)
+            .unwrap_or_default();
+        recorded_match = [&owner_exe, &registration_exe, &heartbeat_exe]
+            .into_iter()
+            .any(|path| same_executable_path(path, target));
+    }
     recorded_match.then(|| {
-        format!(
-            "refusing to self-replace the Cloud-owned (+cloud marker) continuity service executable ({}) — run `stateroot service install` explicitly to migrate",
-            target.display()
-        )
+        if stateroot_core::continuity::cloud_marker_owned(config_dir) {
+            format!(
+                "refusing to self-replace the Cloud-owned (+cloud marker) continuity service executable ({}) — run `stateroot service install` explicitly to migrate",
+                target.display()
+            )
+        } else {
+            format!(
+                "refusing to self-replace the Cloud-owned (durable owner record) continuity service executable ({}) — recover with the Cloud distribution, or run `stateroot service install` explicitly to migrate",
+                target.display()
+            )
+        }
     })
 }
 
@@ -911,11 +932,24 @@ fn rearm_install(config_dir: &Path, installed: &Path, quiet: bool) {
         return;
     }
     if super::service::protected_service(config_dir) {
-        let message = "Cloud-owned (+cloud marker) continuity service detected — updated binary without standalone install/rearm; service, registration, heartbeat and settings left unchanged (run `stateroot service install` explicitly to migrate)";
+        let assessment = super::service::ownership_assessment(config_dir);
+        let message = if assessment.marker_cloud {
+            "Cloud-owned (+cloud marker) continuity service detected — updated binary without standalone install/rearm; service, registration, heartbeat and settings left unchanged (run `stateroot service install` explicitly to migrate)".to_string()
+        } else {
+            format!(
+                "{} detected — updated binary without standalone install/rearm; service, registration, heartbeat and settings left unchanged. {}",
+                if assessment.cloud {
+                    "Cloud-owned (durable owner record)"
+                } else {
+                    "Unknown continuity service ownership"
+                },
+                assessment.recovery
+            )
+        };
         if quiet {
             tracing::info!("{message}");
         } else {
-            note_update(message);
+            note_update(&message);
         }
         return;
     }
@@ -1614,6 +1648,27 @@ mod tests {
             cloud_owned_executable_refusal(dir.path(), &target).is_some(),
             "heartbeat.version marker protects the recorded executable even offline"
         );
+        std::fs::remove_file(stateroot_core::continuity::service_heartbeat_path(
+            dir.path(),
+        ))
+        .expect("clear heartbeat");
+        std::fs::write(
+            &registration_path,
+            serde_json::to_vec(&registration("0.3.0-dev.366", &target)).unwrap(),
+        )
+        .expect("overwritten standalone registration");
+        stateroot_core::continuity::write_continuity_owner(
+            dir.path(),
+            &stateroot_core::continuity::new_owner_record(
+                dir.path(),
+                stateroot_core::continuity::OWNER_CLOUD,
+                stateroot_core::continuity::DESIRED_RUNNING,
+                &target,
+            ),
+        )
+        .expect("durable cloud owner");
+        let durable = cloud_owned_executable_refusal(dir.path(), &target).expect("durable refusal");
+        assert!(durable.contains("durable owner record"), "{durable}");
     }
 
     #[cfg(unix)]

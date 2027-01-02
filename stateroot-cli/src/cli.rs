@@ -181,8 +181,7 @@ pub enum Command {
         tag: Option<String>,
         /// Manage the OS-level daily auto-update schedule (Task Scheduler /
         /// cron / launchd). `install` registers it, `remove` unregisters,
-        /// `status` reports. Left unchanged while a Cloud-owned (+cloud)
-        /// continuity service is configured.
+        /// `status` reports. Automatic maintenance respects the existing service owner.
         #[arg(long, value_enum)]
         schedule: Option<crate::commands::update_schedule::ScheduleAction>,
     },
@@ -221,11 +220,9 @@ pub enum Command {
     Obligation(Box<ObligationArgs>),
     /// Schedule automatic agent work once, on an interval or using cron.
     Schedule(Box<ObligationArgs>),
-    /// Manage the per-user background continuity service (deterministic
-    /// reconciliation of every registered project). Automatic install,
-    /// self-update rearm, setup, scheduled updates and automatic recovery
-    /// never stop or re-register a Cloud-owned (+cloud marker) service;
-    /// an explicit `stateroot service install` is the migration path.
+    /// Manage the background continuity service for this profile.
+    /// Check service status before recovering a displaced owner.
+    /// Use the intended binary's service install to migrate explicitly.
     Service(ServiceArgs),
     /// Append-only adoption of session evidence between initialized projects.
     Transplant(TransplantArgs),
@@ -851,28 +848,20 @@ pub struct ServiceArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ServiceAction {
-    /// Register the continuity service with the OS (systemd user unit /
-    /// LaunchAgent / logon Scheduled Task; WSL registers a Windows-host task
-    /// when user-systemd is unavailable) and start it. An explicit
-    /// `service install` intentionally migrates a Cloud-owned (`+cloud`
-    /// marker in registration.build_version or heartbeat.version) continuity
-    /// service to this binary. Ownership is marker-based, not inferred from
-    /// PATH or executable paths, and an offline heartbeat remains protected.
-    /// Ordinary commands, install, self-update rearm and scheduled updates
-    /// never stop or re-register a Cloud-owned service. Existing platform
-    /// manager verification limitations still apply (for example native
-    /// launchd mutation remains fail-closed on this build).
+    /// Register and start continuity with this executable. This explicitly
+    /// selects the service owner. Use the intended distribution's binary
+    /// when recovering an unknown or displaced registration.
+    /// Existing manager and process ownership checks still apply.
     Install,
     /// Unregister the continuity service from the OS and stop it.
     Remove,
-    /// Start the service (OS manager when registered, else a detached
-    /// self-spawn).
+    /// Start the continuity service after a deliberate stop.
     Start,
-    /// Stop the running service.
+    /// Stop continuity and preserve that choice across automatic maintenance.
     Stop,
-    /// Restart the service.
+    /// Restart the service under its existing owner.
     Restart,
-    /// Report registration, liveness, and last heartbeat.
+    /// Inspect service ownership, requested state, registration and heartbeat.
     Status {
         /// Machine-readable JSON.
         #[arg(long)]

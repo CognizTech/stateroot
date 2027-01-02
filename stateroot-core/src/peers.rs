@@ -1571,7 +1571,7 @@ impl Mailbox {
                         .links
                         .as_ref()
                         .is_some_and(|links| invalid_links(links, &message.thread, message.kind))
-                    || !attachments::valid_list(&message.attachments)
+                    || !attachments::valid_metadata_list(&message.attachments)
                     || match message.kind {
                         Kind::Question => target != recipient,
                         Kind::Reply => target != message.from.address,
@@ -1877,6 +1877,13 @@ impl Mailbox {
                     return Err(io::Error::other("attachment expired; send a new request"));
                 }
                 if !prepared.is_empty() {
+                    for item in &message.attachments {
+                        if !attachments::is_local_reference(&dir, item)? {
+                            return Err(io::Error::other(
+                                "attachment is not bound to this local mailbox",
+                            ));
+                        }
+                    }
                     attachments::materialize(&dir, prepared, now)?;
                 }
                 return Ok((message, false));
@@ -2747,9 +2754,10 @@ mod tests {
         assert_eq!(message.attachments[0].name, "报告.bin");
         assert_eq!(message.attachments[1].name, "报告.bin");
         assert_eq!(message.attachments[0].sha256, message.attachments[1].sha256);
+        assert!(message.attachments[0].reference.starts_with("native:"));
         assert_eq!(
             message.attachments[0].reference,
-            format!("sha256:{}", message.attachments[0].sha256)
+            message.attachments[1].reference
         );
         let encoded = serde_json::to_value(&message)?;
         let text = encoded.to_string();

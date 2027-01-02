@@ -110,10 +110,10 @@ fn peer_attachments_round_trip_through_ask_notify_reply_and_fetch() {
     assert!(sha
         .bytes()
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-    assert_eq!(
-        question["attachments"][0]["reference"],
-        format!("sha256:{sha}")
-    );
+    assert!(question["attachments"][0]["reference"]
+        .as_str()
+        .unwrap()
+        .starts_with("native:"));
     assert!(question["attachments"][0]["bytes"].as_u64().is_some());
     assert!(question["attachments"][0]["expires_at"]
         .as_str()
