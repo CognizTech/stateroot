@@ -525,10 +525,15 @@ pub(super) async fn run_payload(
     if let (Some(root), Some((session, receipts))) = (&project_dir, launch_origin) {
         if peer_project_matches(quirk, root, &payload) {
             for receipt in receipts {
-                if let Err(error) =
-                    super::delegate::notifications::bind_launch(root, quirk.id, &session, receipt)
+                match super::delegate::notifications::bind_launch(root, quirk.id, &session, receipt)
                 {
-                    tracing::debug!("delegation parent could not be bound: {error:#}");
+                    Ok(Some((mailbox, message))) => {
+                        super::peer::wake_receipt(&mailbox, &message, true).await;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!("delegation parent could not be bound: {error:#}")
+                    }
                 }
             }
         }
@@ -1067,14 +1072,23 @@ fn cursor_peer_followup(quirk: &registry::HarnessQuirk, project_dir: &Path, payl
         let Some((mail, peer)) = super::peer::observed(project_dir, quirk.id, payload)? else {
             return Ok(());
         };
-        if let Some(message) = mail.inbox(&peer, 1)?.first() {
-            println!(
-                "{}",
-                json!({ "followup_message": format!(
-                "StateRoot peer exchange {} for your address {}. Inspect it once with `stateroot peer show {}` in this project. If you already handled it, continue your existing work.",
-                message.thread, peer.address, message.thread
-            ) })
-            );
+        let pending = mail
+            .inbox(&peer, usize::MAX)?
+            .into_iter()
+            .take(stateroot_core::peers::MAX_BATCH_MESSAGES)
+            .collect::<Vec<_>>();
+        if !pending.is_empty() {
+            let mut prompt = String::new();
+            for (index, message) in pending.iter().enumerate() {
+                if index > 0 {
+                    prompt.push('\n');
+                }
+                prompt.push_str(&format!(
+                    "StateRoot peer exchange {} for your address {}. Inspect it once with `stateroot peer show {}` in this project. If you already handled it, continue your existing work.",
+                    message.thread, peer.address, message.thread
+                ));
+            }
+            println!("{}", json!({ "followup_message": prompt }));
         }
         Ok(())
     })();
@@ -1398,14 +1412,21 @@ impl HookContext {
             None
         };
         let mut native_peer = false;
-        let presentation = peer.as_ref().and_then(|(mail, p)| {
+        let mut native_activation_batch: Option<String> = None;
+        let mut presentation = Vec::new();
+        if let Some((mail, p)) = peer.as_ref() {
             if matches!(quirk.id, "codex" | "kimi" | "kimi-code")
                 && canonical == "user_prompt_submit"
             {
                 match super::peer::received_native_input(mail, p, payload) {
                     Ok(true) => {
                         native_peer = true;
-                        return None;
+                        for thread in super::peer::received_native_threads(payload, p) {
+                            if let Ok(Some(record)) = mail.activation_for_thread(p, &thread) {
+                                native_activation_batch = Some(record.batch);
+                                break;
+                            }
+                        }
                     }
                     Err(err) => note!("native peer receipt unavailable: {err}"),
                     Ok(false) => {}
@@ -1416,24 +1437,28 @@ impl HookContext {
             let mode = (canonical == "post_tool_use"
                 && matches!(quirk.id, "commandcode" | "dsh" | "pi"))
             .then_some(stateroot_core::peers::DeliveryMode::Steer);
+            let mut opening_thread = None;
             if matches!(canonical, "session_start" | "user_prompt_submit") {
                 if let Some(thread) = super::peer::create::opening_exchange(mail, p) {
                     match mail.offer_thread(p, mode, &thread) {
-                        Ok(Some(offer)) => return Some(offer),
+                        Ok(Some(offer)) => {
+                            opening_thread = Some(thread);
+                            presentation.push(offer);
+                        }
                         Ok(None) => {}
                         Err(error) => note!("reopened peer exchange unavailable: {error}"),
                     }
                 }
             }
             let codex_tool_hook = canonical == "post_tool_use" && quirk.id == "codex";
-            mail.offer_where(p, mode, |msg| {
-                !(codex_tool_hook && msg.is_delegation_notice())
-            })
-            .unwrap_or_else(|err| {
-                note!("peer inbox unavailable: {err}");
-                None
-            })
-        });
+            match mail.offer_batch_where(p, mode, |msg| {
+                opening_thread.as_deref() != Some(msg.thread.as_str())
+                    && !(codex_tool_hook && msg.is_delegation_notice())
+            }) {
+                Ok(mut batch) => presentation.append(&mut batch),
+                Err(err) => note!("peer inbox unavailable: {err}"),
+            }
+        }
         let review = (identity_event_marks(quirk, canonical)
             && quirk.injection != Injection::None
             && !native_peer
@@ -1441,8 +1466,15 @@ impl HookContext {
             && peer_project_matches(quirk, project_dir, payload))
         .then(|| stateroot_core::roots::pending_merge_brief(project_dir))
         .flatten();
-        let pending = presentation.as_ref().map(|(_, message)| message);
-        let notice = pending.map(super::peer::notice);
+        let notices: Vec<String> = presentation
+            .iter()
+            .map(|(_, message)| super::peer::notice(message))
+            .collect();
+        let notice = if notices.len() <= 1 {
+            notices.first().cloned()
+        } else {
+            Some(notices.join("\n\n"))
+        };
         let mut block = String::new();
         if ordinary_context {
             if let Some((_, p)) = &peer {
@@ -1508,10 +1540,56 @@ impl HookContext {
                     note!("local merge review receipt unavailable: {err}");
                 }
             }
-            if let (Some((mail, p)), Some(message), Some(notice)) = (&peer, pending, &notice) {
-                if !delivery.retry && delivery.text.contains(notice) {
-                    if let Err(err) = mail.acknowledge(p, &message.thread) {
-                        note!("peer presentation receipt pending: {err}");
+            if let Some((mail, p)) = &peer {
+                if !delivery.retry {
+                    let mut accepted = Vec::new();
+                    for ((_, message), notice) in presentation.iter().zip(notices.iter()) {
+                        if delivery.text.contains(notice) {
+                            match mail.acknowledge(p, &message.thread) {
+                                Ok(()) => accepted.push(message.clone()),
+                                Err(err) => note!("peer presentation receipt pending: {err}"),
+                            }
+                        }
+                    }
+                    if !accepted.is_empty() {
+                        let route = format!("hook:{canonical}");
+                        if native_peer {
+                            if let Some(batch) = native_activation_batch.as_deref() {
+                                let threads = accepted
+                                    .iter()
+                                    .map(|message| message.thread.clone())
+                                    .collect::<Vec<_>>();
+                                if let Err(err) = mail.extend_activation(p, batch, &threads) {
+                                    note!("peer grouping evidence unavailable: {err}");
+                                }
+                            } else {
+                                let batch = uuid::Uuid::now_v7().to_string();
+                                if let Err(err) = mail.record_activation_messages(
+                                    p,
+                                    &batch,
+                                    &route,
+                                    &accepted,
+                                    "presented",
+                                    None,
+                                    None,
+                                ) {
+                                    note!("peer grouping evidence unavailable: {err}");
+                                }
+                            }
+                        } else {
+                            let batch = uuid::Uuid::now_v7().to_string();
+                            if let Err(err) = mail.record_activation_messages(
+                                p,
+                                &batch,
+                                &route,
+                                &accepted,
+                                "presented",
+                                None,
+                                None,
+                            ) {
+                                note!("peer grouping evidence unavailable: {err}");
+                            }
+                        }
                     }
                 }
             }

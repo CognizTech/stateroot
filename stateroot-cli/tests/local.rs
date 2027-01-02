@@ -978,3 +978,807 @@ fn doctor_names_heavy_dirs_with_sizes_and_ignore_lines() {
         "ignored heavy dir must not warn: {out}"
     );
 }
+
+fn isolate_codex(cmd: &mut assert_cmd::Command, user_home: &Path) {
+    cmd.env("CODEX_HOME", user_home.join(".codex"));
+}
+
+fn write_codex_rollout(user_home: &Path, project: &Path, session: &str, body: &str) {
+    let dir = user_home.join(".codex/sessions/2027/01/01");
+    std::fs::create_dir_all(&dir).expect("codex sessions");
+    let cwd = serde_json::to_string(&project.to_string_lossy()).expect("cwd json");
+    let text = format!(
+        "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{session}\",\"cwd\":{cwd},\"timestamp\":\"2027-01-01T00:00:00Z\"}}}}\n{body}"
+    );
+    std::fs::write(dir.join(format!("rollout-{session}.jsonl")), text).expect("rollout");
+}
+
+#[test]
+fn usage_json_reports_codex_tokens_without_prompt_text() {
+    let config_home = tempfile::tempdir().expect("config home");
+    seed_config_home(config_home.path());
+    let user_home = tempfile::tempdir().expect("user home");
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+    write_codex_rollout(
+        user_home.path(),
+        project.path(),
+        "ses-cli",
+        concat!(
+            "{\"timestamp\":\"2027-01-01T00:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hello user prompt\"}]}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:02Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":10,\"cached_input_tokens\":4,\"output_tokens\":3},\"total_token_usage\":{\"input_tokens\":10,\"cached_input_tokens\":4,\"output_tokens\":3}}}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:03Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":20,\"cached_input_tokens\":6,\"output_tokens\":4},\"total_token_usage\":{\"input_tokens\":30,\"cached_input_tokens\":10,\"output_tokens\":7}}}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:04Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"t-1\"}}\n"
+        ),
+    );
+
+    let mut cmd = stateroot(config_home.path(), user_home.path(), project.path());
+    isolate_codex(&mut cmd, user_home.path());
+    let out = cmd.args(["usage", "--json"]).assert().success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).expect("utf8");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("usage json");
+    assert_eq!(report["schema"], "stateroot.usage.v1");
+    assert_eq!(report["tokens"]["raw_input"], 30);
+    assert_eq!(report["tokens"]["cached_input"], 10);
+    assert_eq!(report["tokens"]["uncached_input"], 20);
+    assert_eq!(report["tokens"]["output"], 7);
+    assert_eq!(report["turns"]["human"], 1);
+    assert_eq!(report["turns"]["model_calls"], 2);
+    assert!(report.get("price").is_none());
+    assert!(!stdout.contains("hello user prompt"));
+}
+
+#[test]
+fn usage_empty_project_does_not_invent_zero_tokens() {
+    let config_home = tempfile::tempdir().expect("config home");
+    seed_config_home(config_home.path());
+    let user_home = tempfile::tempdir().expect("user home");
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+
+    let mut cmd = stateroot(config_home.path(), user_home.path(), project.path());
+    isolate_codex(&mut cmd, user_home.path());
+    let out = cmd.args(["usage", "--json"]).assert().success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).expect("utf8");
+    let report: serde_json::Value = serde_json::from_str(&stdout).expect("usage json");
+    assert!(report.get("tokens").is_none(), "stdout: {stdout}");
+    assert_eq!(report["coverage"]["tokens"], "unavailable");
+    assert!(report["turns"].get("human").is_none(), "stdout: {stdout}");
+    assert!(report["turns"].get("peer").is_none(), "stdout: {stdout}");
+
+    let mut human = stateroot(config_home.path(), user_home.path(), project.path());
+    isolate_codex(&mut human, user_home.path());
+    let human_out = human.arg("usage").assert().success();
+    let text = String::from_utf8(human_out.get_output().stdout.clone()).expect("utf8");
+    assert!(text.contains("tokens  unavailable"), "{text}");
+    assert!(!text.contains("raw_input=0"));
+}
+
+fn usage_json(
+    config_home: &Path,
+    user_home: &Path,
+    project: &Path,
+    args: &[&str],
+) -> serde_json::Value {
+    let mut cmd = stateroot(config_home, user_home, project);
+    isolate_codex(&mut cmd, user_home);
+    let out = cmd.args(args).assert().success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).expect("utf8");
+    serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("usage json: {stdout}"))
+}
+
+fn peer_json(
+    config_home: &Path,
+    user_home: &Path,
+    project: &Path,
+    args: &[&str],
+) -> serde_json::Value {
+    let mut cmd = stateroot(config_home, user_home, project);
+    isolate_codex(&mut cmd, user_home);
+    let mut full = vec!["peer", "--json"];
+    full.extend_from_slice(args);
+    let out = cmd.args(full).assert().success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).expect("utf8");
+    let value: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("peer json: {stdout}"));
+    value.get("data").cloned().unwrap_or(value)
+}
+
+fn join_peer(
+    config_home: &Path,
+    user_home: &Path,
+    project: &Path,
+    harness: &str,
+    session: &str,
+) -> String {
+    let data = peer_json(
+        config_home,
+        user_home,
+        project,
+        &["join", "--harness", harness, "--session", session],
+    );
+    data["peer"]["address"]
+        .as_str()
+        .or_else(|| data["address"].as_str())
+        .unwrap_or_else(|| panic!("peer address missing: {data}"))
+        .to_string()
+}
+
+#[test]
+fn usage_counts_presented_peer_legs_not_shared_thread_ids() {
+    let config_home = tempfile::tempdir().expect("config home");
+    seed_config_home(config_home.path());
+    let user_home = tempfile::tempdir().expect("user home");
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+
+    let cursor = join_peer(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        "cursor",
+        "11111111-1111-4111-8111-111111111111",
+    );
+    let workbuddy = join_peer(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        "workbuddy",
+        "22222222-2222-4222-8222-222222222222",
+    );
+
+    let asked = peer_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &[
+            "--as",
+            &cursor,
+            "ask",
+            &workbuddy,
+            "fixture question for usage legs",
+        ],
+    );
+    let thread = asked["thread"]
+        .as_str()
+        .unwrap_or_else(|| panic!("thread missing: {asked}"))
+        .to_string();
+
+    peer_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["--as", &workbuddy, "ack", &thread],
+    );
+    peer_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["--as", &workbuddy, "reply", &thread, "fixture reply"],
+    );
+    peer_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["--as", &cursor, "ack", &thread],
+    );
+    // Retry ack must not invent another presentation.
+    peer_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["--as", &cursor, "ack", &thread],
+    );
+
+    let shown = peer_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["show", &thread],
+    );
+    assert_eq!(shown["question"]["presented"], true, "show: {shown}");
+    assert_eq!(shown["reply"]["presented"], true, "show: {shown}");
+
+    let report = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["usage", "--json"],
+    );
+    assert_eq!(report["coordination"]["messages"], 2, "report: {report}");
+    assert_eq!(
+        report["coordination"]["presentations"], 2,
+        "report: {report}"
+    );
+    assert!(
+        report["coordination"]
+            .get("wake_requests")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            == 0
+            || report["coordination"].get("wake_requests").is_none(),
+        "queued desktop mail is not a unique model start: {report}"
+    );
+}
+
+#[test]
+fn usage_classifies_codex_peer_delivery_and_keeps_composer_followup_human() {
+    let config_home = tempfile::tempdir().expect("config home");
+    seed_config_home(config_home.path());
+    let user_home = tempfile::tempdir().expect("user home");
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+    write_codex_rollout(
+        user_home.path(),
+        project.path(),
+        "ses-delivery",
+        concat!(
+            "{\"timestamp\":\"2027-01-01T00:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"t-peer\",\"turn_trigger\":\"queue\"}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:02Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"StateRoot peer delivery abcdef0123456789abcdef0123456789@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa for aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\nquestion body\"}]}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:03Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":8,\"cached_input_tokens\":0,\"output_tokens\":1},\"total_token_usage\":{\"input_tokens\":8,\"cached_input_tokens\":0,\"output_tokens\":1}}}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:04Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"t-peer\"}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:05Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"t-human\",\"turn_trigger\":\"composer\"}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:06Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"continue after the delivery\"}]}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:07Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":4,\"cached_input_tokens\":0,\"output_tokens\":1},\"total_token_usage\":{\"input_tokens\":12,\"cached_input_tokens\":0,\"output_tokens\":2}}}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:08Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"t-human\"}}\n"
+        ),
+    );
+    write_codex_rollout(
+        user_home.path(),
+        project.path(),
+        "ses-quote",
+        concat!(
+            "{\"timestamp\":\"2027-01-01T00:00:01Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"t-quote\",\"turn_trigger\":\"composer\"}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:02Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"please inspect with `stateroot peer show abcdef`\"}]}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:03Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":3,\"cached_input_tokens\":0,\"output_tokens\":1},\"total_token_usage\":{\"input_tokens\":3,\"cached_input_tokens\":0,\"output_tokens\":1}}}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:04Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"t-quote\"}}\n"
+        ),
+    );
+
+    let delivery = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["usage", "--json", "--session", "ses-delivery"],
+    );
+    assert_eq!(delivery["turns"]["peer"], 1, "delivery: {delivery}");
+    assert_eq!(delivery["turns"]["human"], 1, "delivery: {delivery}");
+    assert_eq!(delivery["tokens"]["raw_input"], 12, "delivery: {delivery}");
+
+    let quote = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["usage", "--json", "--session", "ses-quote"],
+    );
+    assert_eq!(quote["turns"]["human"], 1, "quote: {quote}");
+    assert_eq!(quote["turns"]["peer"], 0, "quote: {quote}");
+
+    let report = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["usage", "--json"],
+    );
+    assert_eq!(report["turns"]["peer"], 1, "report: {report}");
+    assert_eq!(report["turns"]["human"], 2, "report: {report}");
+    assert_eq!(report["tokens"]["raw_input"], 15, "report: {report}");
+    let stdout = report.to_string();
+    assert!(!stdout.contains("question body"));
+    assert!(!stdout.contains("continue after the delivery"));
+    assert!(!stdout.contains("please inspect"));
+}
+
+#[test]
+fn usage_exchange_filter_does_not_sum_unrelated_codex_sessions() {
+    let config_home = tempfile::tempdir().expect("config home");
+    seed_config_home(config_home.path());
+    let user_home = tempfile::tempdir().expect("user home");
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+    write_codex_rollout(
+        user_home.path(),
+        project.path(),
+        "ses-a",
+        concat!(
+            "{\"timestamp\":\"2027-01-01T00:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"human a\"}]}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:02Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":120,\"cached_input_tokens\":0,\"output_tokens\":1},\"total_token_usage\":{\"input_tokens\":120,\"cached_input_tokens\":0,\"output_tokens\":1}}}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:03Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"t-a\"}}\n"
+        ),
+    );
+    write_codex_rollout(
+        user_home.path(),
+        project.path(),
+        "ses-b",
+        concat!(
+            "{\"timestamp\":\"2027-01-01T00:00:01Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"human b\"}]}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:02Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":240,\"cached_input_tokens\":0,\"output_tokens\":1},\"total_token_usage\":{\"input_tokens\":240,\"cached_input_tokens\":0,\"output_tokens\":1}}}}\n",
+            "{\"timestamp\":\"2027-01-01T00:00:03Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"t-b\"}}\n"
+        ),
+    );
+
+    let cursor = join_peer(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        "cursor",
+        "11111111-1111-4111-8111-111111111111",
+    );
+    let workbuddy = join_peer(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        "workbuddy",
+        "22222222-2222-4222-8222-222222222222",
+    );
+    let asked = peer_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["--as", &cursor, "ask", &workbuddy, "unrelated exchange"],
+    );
+    let thread = asked["thread"]
+        .as_str()
+        .unwrap_or_else(|| panic!("thread missing: {asked}"))
+        .to_string();
+
+    let unfiltered = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["usage", "--json"],
+    );
+    assert_eq!(
+        unfiltered["tokens"]["raw_input"], 360,
+        "unfiltered: {unfiltered}"
+    );
+
+    let filtered = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["usage", "--json", "--exchange", &thread],
+    );
+    assert!(
+        filtered.get("tokens").is_none(),
+        "unmapped exchange must not inherit global Codex totals: {filtered}"
+    );
+    assert_ne!(filtered["tokens"]["raw_input"], 360);
+    let prefix = &thread[..8.min(thread.len())];
+    let prefixed = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["usage", "--json", "--exchange", prefix],
+    );
+    assert!(
+        prefixed.get("tokens").is_none(),
+        "ambiguous exchange prefix must not match: {prefixed}"
+    );
+
+    let planned = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["usage", "--json", "--plan", "missing-plan"],
+    );
+    assert!(
+        planned.get("tokens").is_none(),
+        "unmapped plan must not inherit global Codex totals: {planned}"
+    );
+
+    let combined = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &[
+            "usage",
+            "--json",
+            "--harness",
+            "codex",
+            "--exchange",
+            &thread,
+        ],
+    );
+    assert!(
+        combined.get("tokens").is_none(),
+        "combined harness+exchange without mapping must omit tokens: {combined}"
+    );
+}
+
+fn exchange_group<'a>(report: &'a serde_json::Value, thread: &str) -> &'a serde_json::Value {
+    report["groups"]["exchange"]
+        .as_array()
+        .unwrap_or_else(|| panic!("exchange groups missing: {report}"))
+        .iter()
+        .find(|row| row["key"] == thread)
+        .unwrap_or_else(|| panic!("exchange group {thread} missing: {report}"))
+}
+
+#[test]
+fn usage_exchange_filter_attributes_only_the_peer_turn_in_a_mixed_session() {
+    let config_home = tempfile::tempdir().expect("config home");
+    seed_config_home(config_home.path());
+    let user_home = tempfile::tempdir().expect("user home");
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+
+    let cursor = join_peer(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        "cursor",
+        "11111111-1111-4111-8111-111111111111",
+    );
+    let workbuddy = join_peer(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        "workbuddy",
+        "22222222-2222-4222-8222-222222222222",
+    );
+    let asked = peer_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["--as", &cursor, "ask", &workbuddy, "mixed-turn question"],
+    );
+    let thread = asked["thread"]
+        .as_str()
+        .unwrap_or_else(|| panic!("thread missing: {asked}"))
+        .to_string();
+    let recipient = thread
+        .split_once('@')
+        .map(|(_, to)| to)
+        .unwrap_or_else(|| panic!("thread recipient missing: {thread}"));
+    let delivery = serde_json::to_string(&format!(
+        "StateRoot peer delivery {thread} for {recipient}\nqueued delivery"
+    ))
+    .expect("delivery json");
+    let body = format!(
+        concat!(
+            "{{\"timestamp\":\"2027-01-01T00:00:01Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"t-peer\",\"turn_trigger\":\"queue\"}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":{delivery}}}]}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:03Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":120,\"cached_input_tokens\":24,\"output_tokens\":10}},\"total_token_usage\":{{\"input_tokens\":120,\"cached_input_tokens\":24,\"output_tokens\":10}}}}}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:04Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"t-peer\"}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:05Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"t-human\",\"turn_trigger\":\"composer\"}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:06Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"continue after the delivery\"}}]}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:07Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":240,\"cached_input_tokens\":24,\"output_tokens\":10}},\"total_token_usage\":{{\"input_tokens\":360,\"cached_input_tokens\":48,\"output_tokens\":20}}}}}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:08Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"t-human\"}}}}\n"
+        ),
+        delivery = delivery,
+    );
+    write_codex_rollout(user_home.path(), project.path(), "ses-mixed", &body);
+
+    let unfiltered = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["usage", "--json"],
+    );
+    assert_eq!(
+        unfiltered["tokens"]["raw_input"], 360,
+        "unfiltered: {unfiltered}"
+    );
+    assert_eq!(
+        unfiltered["tokens"]["cached_input"], 48,
+        "unfiltered: {unfiltered}"
+    );
+    assert_eq!(
+        unfiltered["tokens"]["uncached_input"], 312,
+        "unfiltered: {unfiltered}"
+    );
+    assert_eq!(
+        unfiltered["tokens"]["output"], 20,
+        "unfiltered: {unfiltered}"
+    );
+    assert_eq!(unfiltered["turns"]["peer"], 1, "unfiltered: {unfiltered}");
+    assert_eq!(unfiltered["turns"]["human"], 1, "unfiltered: {unfiltered}");
+    let unfiltered_group = exchange_group(&unfiltered, &thread);
+    assert_eq!(
+        unfiltered_group["tokens"]["raw_input"], 120,
+        "groups.exchange must not inherit the composer follow-up: {unfiltered}"
+    );
+
+    let session_only = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["usage", "--json", "--session", "ses-mixed"],
+    );
+    assert_eq!(
+        session_only["tokens"]["raw_input"], 360,
+        "session: {session_only}"
+    );
+    assert_eq!(session_only["turns"]["human"], 1, "session: {session_only}");
+    assert_eq!(session_only["turns"]["peer"], 1, "session: {session_only}");
+
+    let filtered = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["usage", "--json", "--exchange", &thread],
+    );
+    assert_eq!(
+        filtered["tokens"]["raw_input"], 120,
+        "exchange filter must keep only the peer-turn delta: {filtered}"
+    );
+    assert_eq!(
+        filtered["tokens"]["cached_input"], 24,
+        "filtered: {filtered}"
+    );
+    assert_eq!(
+        filtered["tokens"]["uncached_input"], 96,
+        "filtered: {filtered}"
+    );
+    assert_eq!(filtered["tokens"]["output"], 10, "filtered: {filtered}");
+    assert_eq!(filtered["turns"]["peer"], 1, "filtered: {filtered}");
+    assert_eq!(filtered["turns"]["human"], 0, "filtered: {filtered}");
+    let filtered_group = exchange_group(&filtered, &thread);
+    assert_eq!(
+        filtered_group["tokens"]["raw_input"], 120,
+        "filtered groups.exchange: {filtered}"
+    );
+
+    let combined = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &[
+            "usage",
+            "--json",
+            "--harness",
+            "codex",
+            "--session",
+            "ses-mixed",
+            "--exchange",
+            &thread,
+        ],
+    );
+    assert_eq!(combined["tokens"]["raw_input"], 120, "combined: {combined}");
+    assert_eq!(combined["turns"]["peer"], 1, "combined: {combined}");
+    assert_eq!(combined["turns"]["human"], 0, "combined: {combined}");
+
+    let priced = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &[
+            "usage",
+            "--json",
+            "--exchange",
+            &thread,
+            "--input-rate",
+            "1",
+            "--output-rate",
+            "2",
+            "--cached-input-rate",
+            "0.5",
+        ],
+    );
+    let expected = 96.0 / 1_000_000.0 + 12.0 / 1_000_000.0 + 20.0 / 1_000_000.0;
+    let units = priced["price"]["currency_units"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("priced exchange missing: {priced}"));
+    assert!((units - expected).abs() < 1e-12, "priced: {priced}");
+
+    let stdout = unfiltered.to_string() + &filtered.to_string();
+    assert!(!stdout.contains("queued delivery"));
+    assert!(!stdout.contains("continue after the delivery"));
+}
+
+#[test]
+fn usage_composer_quote_of_old_delivery_stays_out_of_the_exchange() {
+    let config_home = tempfile::tempdir().expect("config home");
+    seed_config_home(config_home.path());
+    let user_home = tempfile::tempdir().expect("user home");
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+
+    let cursor = join_peer(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        "cursor",
+        "11111111-1111-4111-8111-111111111111",
+    );
+    let workbuddy = join_peer(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        "workbuddy",
+        "22222222-2222-4222-8222-222222222222",
+    );
+    let asked = peer_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["--as", &cursor, "ask", &workbuddy, "quote question"],
+    );
+    let thread = asked["thread"]
+        .as_str()
+        .unwrap_or_else(|| panic!("thread missing: {asked}"))
+        .to_string();
+    let recipient = thread
+        .split_once('@')
+        .map(|(_, to)| to)
+        .unwrap_or_else(|| panic!("thread recipient missing: {thread}"));
+    let delivery = serde_json::to_string(&format!(
+        "StateRoot peer delivery {thread} for {recipient}\nqueued delivery"
+    ))
+    .expect("delivery json");
+    let quote = serde_json::to_string(&format!(
+        "StateRoot peer delivery {thread} for {recipient}\ncomposer quote of the old delivery"
+    ))
+    .expect("quote json");
+    let body = format!(
+        concat!(
+            "{{\"timestamp\":\"2027-01-01T00:00:01Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"t-peer\",\"turn_trigger\":\"queue\"}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":{delivery}}}]}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:03Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":120,\"cached_input_tokens\":24,\"output_tokens\":10}},\"total_token_usage\":{{\"input_tokens\":120,\"cached_input_tokens\":24,\"output_tokens\":10}}}}}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:04Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"t-peer\"}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:05Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"t-quote\",\"turn_trigger\":\"composer\"}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:06Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":{quote}}}]}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:07Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":30,\"cached_input_tokens\":0,\"output_tokens\":2}},\"total_token_usage\":{{\"input_tokens\":150,\"cached_input_tokens\":24,\"output_tokens\":12}}}}}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:08Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"t-quote\"}}}}\n"
+        ),
+        delivery = delivery,
+        quote = quote,
+    );
+    write_codex_rollout(user_home.path(), project.path(), "ses-quote-mixed", &body);
+
+    let unfiltered = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["usage", "--json"],
+    );
+    assert_eq!(unfiltered["turns"]["peer"], 1, "unfiltered: {unfiltered}");
+    assert_eq!(unfiltered["turns"]["human"], 1, "unfiltered: {unfiltered}");
+    assert_eq!(
+        unfiltered["tokens"]["raw_input"], 150,
+        "unfiltered: {unfiltered}"
+    );
+
+    let filtered = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["usage", "--json", "--exchange", &thread],
+    );
+    assert_eq!(filtered["tokens"]["raw_input"], 120, "filtered: {filtered}");
+    assert_eq!(filtered["turns"]["peer"], 1, "filtered: {filtered}");
+    assert_eq!(filtered["turns"]["human"], 0, "filtered: {filtered}");
+    let stdout = unfiltered.to_string() + &filtered.to_string();
+    assert!(!stdout.contains("composer quote of the old delivery"));
+}
+
+#[test]
+fn usage_joined_deliveries_in_one_turn_are_not_split_or_multiplied() {
+    let config_home = tempfile::tempdir().expect("config home");
+    seed_config_home(config_home.path());
+    let user_home = tempfile::tempdir().expect("user home");
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+
+    let cursor = join_peer(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        "cursor",
+        "11111111-1111-4111-8111-111111111111",
+    );
+    let workbuddy = join_peer(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        "workbuddy",
+        "22222222-2222-4222-8222-222222222222",
+    );
+    let first = peer_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["--as", &cursor, "ask", &workbuddy, "joined first"],
+    );
+    let second = peer_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["--as", &cursor, "ask", &workbuddy, "joined second"],
+    );
+    let thread_a = first["thread"]
+        .as_str()
+        .unwrap_or_else(|| panic!("thread a missing: {first}"))
+        .to_string();
+    let thread_b = second["thread"]
+        .as_str()
+        .unwrap_or_else(|| panic!("thread b missing: {second}"))
+        .to_string();
+    let recipient_a = thread_a.split_once('@').map(|(_, to)| to).unwrap();
+    let recipient_b = thread_b.split_once('@').map(|(_, to)| to).unwrap();
+    let joined = serde_json::to_string(&format!(
+        "StateRoot peer delivery {thread_a} for {recipient_a}\nfirst notice\n\nStateRoot peer delivery {thread_b} for {recipient_b}\nsecond notice"
+    ))
+    .expect("joined json");
+    let body = format!(
+        concat!(
+            "{{\"timestamp\":\"2027-01-01T00:00:01Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"t-join\",\"turn_trigger\":\"queue\"}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:02Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":{joined}}}]}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:03Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"last_token_usage\":{{\"input_tokens\":80,\"cached_input_tokens\":10,\"output_tokens\":4}},\"total_token_usage\":{{\"input_tokens\":80,\"cached_input_tokens\":10,\"output_tokens\":4}}}}}}}}\n",
+            "{{\"timestamp\":\"2027-01-01T00:00:04Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"t-join\"}}}}\n"
+        ),
+        joined = joined,
+    );
+    write_codex_rollout(user_home.path(), project.path(), "ses-join", &body);
+
+    let unfiltered = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["usage", "--json"],
+    );
+    assert_eq!(
+        unfiltered["tokens"]["raw_input"], 80,
+        "unfiltered: {unfiltered}"
+    );
+    assert_eq!(
+        unfiltered["tokens"]["cached_input"], 10,
+        "unfiltered: {unfiltered}"
+    );
+    assert_eq!(
+        unfiltered["tokens"]["output"], 4,
+        "unfiltered: {unfiltered}"
+    );
+    let group_a = exchange_group(&unfiltered, &thread_a);
+    let group_b = exchange_group(&unfiltered, &thread_b);
+    assert!(
+        group_a.get("tokens").is_none(),
+        "joined turn must not assign the shared charge to exchange A: {unfiltered}"
+    );
+    assert!(
+        group_b.get("tokens").is_none(),
+        "joined turn must not assign the shared charge to exchange B: {unfiltered}"
+    );
+    let notes = unfiltered["coverage"]["notes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.as_str().unwrap_or("").contains("non-attributable")),
+        "joined turn needs a coverage note: {unfiltered}"
+    );
+
+    let filtered_a = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &["usage", "--json", "--exchange", &thread_a],
+    );
+    assert!(
+        filtered_a.get("tokens").is_none(),
+        "joined exchange filter must omit guessed tokens: {filtered_a}"
+    );
+    assert_ne!(filtered_a["tokens"]["raw_input"], 80);
+    let priced = usage_json(
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+        &[
+            "usage",
+            "--json",
+            "--exchange",
+            &thread_a,
+            "--input-rate",
+            "1",
+            "--output-rate",
+            "2",
+        ],
+    );
+    assert!(
+        priced.get("price").is_none(),
+        "non-attributable exchange must not invent a price: {priced}"
+    );
+}

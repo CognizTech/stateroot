@@ -585,6 +585,7 @@ async fn codex_wake_targets_the_bound_thread_once_and_leaves_presentation_pendin
     let socket = runtime.path().join("codex.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let cwd = project.path().canonicalize().unwrap();
+    let hook_cwd = cwd.clone();
     let other = runtime.path().canonicalize().unwrap();
     let submissions = Arc::new(AtomicUsize::new(0));
     let total = submissions.clone();
@@ -733,7 +734,8 @@ async fn codex_wake_targets_the_bound_thread_once_and_leaves_presentation_pendin
         .success()
         .stdout(predicates::str::contains(r#""status":"queued""#));
     // Reading alone is passive. Replying acknowledges the question and
-    // withdraws its queued reminder, leaving an independent notice intact.
+    // withdraws its queued reminder. A new follow-up that arrives while the
+    // accepted activation is still unpresented is coalesced and retained.
     let notify = |text: &str| {
         let out = command()
             .args(["peer", "notify", &receiver, text, "--as", &sender, "--json"])
@@ -741,26 +743,48 @@ async fn codex_wake_targets_the_bound_thread_once_and_leaves_presentation_pendin
             .success();
         serde_json::from_slice::<Value>(&out.get_output().stdout).unwrap()
     };
-    let notice = notify("Continue");
-    assert_eq!(queue.lock().unwrap().len(), 2);
+    let coalesced = notify("Continue while active");
+    assert_eq!(coalesced["presented"], false);
+    assert!(coalesced["native"].is_null());
+    assert!(coalesced["wake_detail"]
+        .as_str()
+        .unwrap()
+        .contains("Coalesced with the in-flight activation"));
+    assert_eq!(queue.lock().unwrap().len(), 1);
+    assert_eq!(submissions.load(Ordering::Relaxed), 2);
     command()
         .args(["peer", "reply", thread, "Done", "--as", &receiver])
         .assert()
         .success();
-    {
-        let items = queue.lock().unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0]["id"], notice["native"]["native_id"]);
-    }
+    assert!(queue.lock().unwrap().is_empty());
+    // The earlier coalesced follow-up is still independently pending for a
+    // later hook/native opportunity, not silently lost or presented.
+    let coalesced_thread = coalesced["thread"].as_str().unwrap();
+    let mail = stateroot_core::peers::Mailbox::open(project.path()).unwrap();
+    let coalesced_msg = mail.thread(coalesced_thread).unwrap().question;
+    assert!(!coalesced_msg.presented);
+    assert_eq!(coalesced_msg.state, "queued");
+    assert_eq!(submissions.load(Ordering::Relaxed), 2);
+    let next_hook = command()
+        .args(["hook", "UserPromptSubmit", "--harness", "codex"])
+        .write_stdin(
+            json!({"session_id":"thread-receiver","cwd":hook_cwd,"prompt":"next turn"}).to_string(),
+        )
+        .assert()
+        .success();
+    let hook_text = String::from_utf8_lossy(&next_hook.get_output().stdout);
+    assert!(hook_text.contains(coalesced_thread));
+    let coalesced_delivery = mail.thread(coalesced_thread).unwrap().question;
+    assert!(coalesced_delivery.presented);
+    assert_eq!(coalesced_delivery.state, "presented");
+    assert_eq!(submissions.load(Ordering::Relaxed), 2);
+    assert!(queue.lock().unwrap().is_empty());
     let ack = |thread: &str| {
         command()
             .args(["peer", "ack", thread, "--as", &receiver])
             .assert()
             .success();
     };
-    ack(notice["thread"].as_str().unwrap());
-    ack(notice["thread"].as_str().unwrap());
-    assert!(queue.lock().unwrap().is_empty());
 
     // Incoming replies use the same thread as the outgoing question,
     // but their native receipt belongs to the other leg.
@@ -794,6 +818,446 @@ async fn codex_wake_targets_the_bound_thread_once_and_leaves_presentation_pendin
     ack(foreign["thread"].as_str().unwrap());
     assert_eq!(queue.lock().unwrap().len(), 2);
     server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_native_queue_guards_active_batches_recovers_and_preserves_steer() {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use tokio::net::UnixListener;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    struct FixtureServer {
+        tag: &'static str,
+        accepted: AtomicUsize,
+        attempts: AtomicUsize,
+        fail_next: AtomicBool,
+        queue: Mutex<Vec<Value>>,
+    }
+
+    async fn serve(listener: UnixListener, cwd: std::path::PathBuf, state: Arc<FixtureServer>) {
+        while let Ok((socket, _)) = listener.accept().await {
+            let cwd = cwd.clone();
+            let state = state.clone();
+            tokio::spawn(async move {
+                let mut socket = accept_async(socket).await.unwrap();
+                while let Some(Ok(Message::Text(line))) = socket.next().await {
+                    let call: Value = serde_json::from_str(&line).unwrap();
+                    let id = &call["id"];
+                    let result = match call["method"].as_str() {
+                        Some("initialize") => json!({}),
+                        Some("initialized") => continue,
+                        Some("thread/read") => {
+                            let thread = &call["params"]["threadId"];
+                            json!({"thread":{"id":thread,"cwd":cwd,"status":{"type":"active"}}})
+                        }
+                        Some("thread/queue/add") => {
+                            assert_eq!(call["params"]["threadId"], "thread-receiver");
+                            state.attempts.fetch_add(1, Ordering::SeqCst);
+                            if state.fail_next.swap(false, Ordering::SeqCst) {
+                                socket
+                                    .send(Message::text(
+                                        json!({"id":id,"error":{"code":-32000,"message":"fixture rejected"}})
+                                            .to_string(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                continue;
+                            }
+                            let count = state.accepted.fetch_add(1, Ordering::SeqCst) + 1;
+                            let mut item = call["params"].clone();
+                            item["id"] = json!(format!("{}-submission-{count}", state.tag));
+                            item["input"][0]["text_elements"] = json!([]);
+                            state.queue.lock().unwrap().push(item.clone());
+                            json!({"queuedSubmission":item})
+                        }
+                        Some("thread/queue/list") => {
+                            assert_eq!(call["params"]["threadId"], "thread-receiver");
+                            let items = state.queue.lock().unwrap().clone();
+                            json!({"data":items})
+                        }
+                        Some("thread/queue/delete") => {
+                            let key = &call["params"]["queuedSubmissionId"];
+                            let mut items = state.queue.lock().unwrap();
+                            items.retain(|item| item["id"] != *key);
+                            json!({"deleted":true})
+                        }
+                        _ => panic!("unexpected method: {}", call["method"]),
+                    };
+                    socket
+                        .send(Message::text(json!({"id":id,"result":result}).to_string()))
+                        .await
+                        .unwrap();
+                }
+            });
+        }
+    }
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let socket = runtime.path().join("codex.sock");
+    let cwd = project.path().canonicalize().unwrap();
+    let old = Arc::new(FixtureServer {
+        tag: "old",
+        accepted: AtomicUsize::new(0),
+        attempts: AtomicUsize::new(0),
+        fail_next: AtomicBool::new(false),
+        queue: Mutex::new(Vec::new()),
+    });
+    let listener = UnixListener::bind(&socket).unwrap();
+    let old_task = tokio::spawn(serve(listener, cwd.clone(), old.clone()));
+    let command = || stateroot(config.path(), user.path(), project.path());
+    let json_run = |args: &[&str]| -> Value {
+        let out = command().args(args).assert().success();
+        serde_json::from_slice(&out.get_output().stdout).unwrap()
+    };
+    let join = |harness: &str, session: &str| -> String {
+        let value = json_run(&[
+            "peer",
+            "join",
+            "--harness",
+            harness,
+            "--session",
+            session,
+            "--json",
+        ]);
+        value["peer"]["address"].as_str().unwrap().to_owned()
+    };
+    let receiver = join("codex", "thread-receiver");
+    let sender = join("cursor", "sender");
+    command()
+        .args(["peer", "bind-codex", "--as", &receiver, "--socket"])
+        .arg(&socket)
+        .assert()
+        .success();
+    let mail = stateroot_core::peers::Mailbox::open(project.path()).unwrap();
+    let receiver_peer = mail
+        .session_peer("codex", "thread-receiver")
+        .unwrap()
+        .unwrap();
+    let hook_prompt = |prompt: String| -> String {
+        let out = command()
+            .args(["hook", "UserPromptSubmit", "--harness", "codex"])
+            .write_stdin(
+                json!({"session_id":"thread-receiver","cwd":project.path(),"prompt":prompt})
+                    .to_string(),
+            )
+            .assert()
+            .success();
+        String::from_utf8_lossy(&out.get_output().stdout).into_owned()
+    };
+
+    // A is accepted natively but remains unpresented.
+    let request_a = uuid::Uuid::now_v7().to_string();
+    let a = json_run(&[
+        "peer",
+        "ask",
+        &receiver,
+        "A first",
+        "--as",
+        &sender,
+        "--request-id",
+        &request_a,
+        "--json",
+    ]);
+    let thread_a = a["thread"].as_str().unwrap().to_owned();
+    assert_eq!(a["presented"], false);
+    assert!(a["native"].is_object(), "{a}");
+    assert_eq!(old.accepted.load(Ordering::SeqCst), 1);
+
+    // B arrives while A is accepted but unpresented: no second native add.
+    let b = json_run(&[
+        "peer",
+        "notify",
+        &receiver,
+        "B followup",
+        "--as",
+        &sender,
+        "--json",
+    ]);
+    let thread_b = b["thread"].as_str().unwrap().to_owned();
+    assert_eq!(b["presented"], false);
+    assert!(b["native"].is_null());
+    assert!(b["wake_detail"]
+        .as_str()
+        .unwrap()
+        .contains("Coalesced with the in-flight activation"));
+    assert_eq!(old.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(old.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(old.queue.lock().unwrap().len(), 1);
+
+    // Actual delivery of A's native prompt acknowledges A; the matching hook
+    // also presents retained B independently. Native requests stay at one.
+    let prompt_a = old.queue.lock().unwrap()[0]["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let hook_text = hook_prompt(prompt_a);
+    assert!(hook_text.contains(&thread_b));
+    let a_delivery = mail.thread(&thread_a).unwrap().question;
+    let b_delivery = mail.thread(&thread_b).unwrap().question;
+    assert!(a_delivery.presented && b_delivery.presented);
+    assert!(a_delivery.native.is_some());
+    assert!(b_delivery.native.is_none());
+    assert_ne!(a_delivery.message.thread, b_delivery.message.thread);
+    assert_eq!(
+        a_delivery.grouping.as_ref().unwrap().batch,
+        b_delivery.grouping.as_ref().unwrap().batch
+    );
+    assert_eq!(a_delivery.grouping.as_ref().unwrap().threads.len(), 2);
+    assert_eq!(b_delivery.grouping.as_ref().unwrap().threads.len(), 2);
+    assert!(a_delivery
+        .grouping
+        .as_ref()
+        .unwrap()
+        .threads
+        .contains(&thread_a));
+    assert!(b_delivery
+        .grouping
+        .as_ref()
+        .unwrap()
+        .threads
+        .contains(&thread_b));
+    assert_eq!(old.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(old.attempts.load(Ordering::SeqCst), 1);
+
+    // Crash/restart: C is accepted by the old host but unpresented.
+    let request_c = uuid::Uuid::now_v7().to_string();
+    let c = json_run(&[
+        "peer",
+        "ask",
+        &receiver,
+        "C before restart",
+        "--as",
+        &sender,
+        "--request-id",
+        &request_c,
+        "--json",
+    ]);
+    let thread_c = c["thread"].as_str().unwrap().to_owned();
+    assert_eq!(old.accepted.load(Ordering::SeqCst), 2);
+    old_task.abort();
+    let _ = std::fs::remove_file(&socket);
+    let new = Arc::new(FixtureServer {
+        tag: "new",
+        accepted: AtomicUsize::new(0),
+        attempts: AtomicUsize::new(0),
+        fail_next: AtomicBool::new(false),
+        queue: Mutex::new(Vec::new()),
+    });
+    let listener = UnixListener::bind(&socket).unwrap();
+    let new_task = tokio::spawn(serve(listener, cwd.clone(), new.clone()));
+    let d = json_run(&[
+        "peer",
+        "notify",
+        &receiver,
+        "D after restart",
+        "--as",
+        &sender,
+        "--json",
+    ]);
+    let thread_d = d["thread"].as_str().unwrap().to_owned();
+    assert_eq!(new.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(new.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(old.accepted.load(Ordering::SeqCst), 2);
+    let new_item = new.queue.lock().unwrap()[0].clone();
+    let new_prompt = new_item["input"][0]["text"].as_str().unwrap().to_owned();
+    assert!(new_prompt.contains(&thread_c) && new_prompt.contains(&thread_d));
+    let c_delivery = mail.thread(&thread_c).unwrap().question;
+    let d_delivery = mail.thread(&thread_d).unwrap().question;
+    assert!(!c_delivery.presented && !d_delivery.presented);
+    assert!(c_delivery.native.is_some() && d_delivery.native.is_some());
+    assert_eq!(
+        c_delivery.native.as_ref().unwrap().native_id,
+        d_delivery.native.as_ref().unwrap().native_id
+    );
+    hook_prompt(new_prompt);
+    assert!(mail.thread(&thread_c).unwrap().question.presented);
+    assert!(mail.thread(&thread_d).unwrap().question.presented);
+
+    // A definite native rejection clears the attempt receipt; the same
+    // request retries once and is accepted, not duplicated.
+    new.fail_next.store(true, Ordering::SeqCst);
+    let request_e = uuid::Uuid::now_v7().to_string();
+    let rejected = json_run(&[
+        "peer",
+        "ask",
+        &receiver,
+        "E rejected",
+        "--as",
+        &sender,
+        "--request-id",
+        &request_e,
+        "--json",
+    ]);
+    assert_eq!(rejected["presented"], false);
+    assert!(rejected["native"].is_null());
+    assert!(rejected["wake_detail"]
+        .as_str()
+        .unwrap()
+        .contains("retained"));
+    assert_eq!(new.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(new.attempts.load(Ordering::SeqCst), 2);
+    let thread_e = rejected["thread"].as_str().unwrap().to_owned();
+    let retried = json_run(&[
+        "peer",
+        "ask",
+        &receiver,
+        "E rejected",
+        "--as",
+        &sender,
+        "--request-id",
+        &request_e,
+        "--json",
+    ]);
+    assert_eq!(retried["thread"], thread_e);
+    assert!(retried["native"].is_object(), "{retried}");
+    assert_eq!(new.accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(new.attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        new.queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|item| {
+                item["input"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(&thread_e))
+            })
+            .count(),
+        1
+    );
+    let prompt_e = new
+        .queue
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|item| {
+            item["input"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(&thread_e))
+        })
+        .unwrap()["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    hook_prompt(prompt_e);
+    assert!(mail.thread(&thread_e).unwrap().question.presented);
+
+    // Explicit steering bypasses coalescing while the earlier accepted batch
+    // stays unresolved, and its evidence is preserved separately.
+    let f = json_run(&[
+        "peer", "ask", &receiver, "F active", "--as", &sender, "--json",
+    ]);
+    let thread_f = f["thread"].as_str().unwrap().to_owned();
+    assert_eq!(new.accepted.load(Ordering::SeqCst), 3);
+    let g = json_run(&[
+        "peer",
+        "notify",
+        &receiver,
+        "G urgent steer",
+        "--as",
+        &sender,
+        "--mode",
+        "steer",
+        "--json",
+    ]);
+    let thread_g = g["thread"].as_str().unwrap().to_owned();
+    assert_eq!(g["presented"], false);
+    assert!(g["native"].is_object(), "{g}");
+    assert_eq!(new.accepted.load(Ordering::SeqCst), 4);
+    assert_eq!(new.queue.lock().unwrap().len(), 4);
+    assert_eq!(
+        new.queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|item| {
+                item["input"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(&thread_g))
+            })
+            .count(),
+        1
+    );
+    let f_delivery = mail.thread(&thread_f).unwrap().question;
+    let g_delivery = mail.thread(&thread_g).unwrap().question;
+    assert!(!f_delivery.presented);
+    let f_batch = f_delivery.grouping.as_ref().unwrap().batch.clone();
+    let g_batch = g_delivery.grouping.as_ref().unwrap().batch.clone();
+    assert_ne!(f_batch, g_batch);
+    let activations = mail
+        .pending_dir(&receiver_peer)
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("activations");
+    let f_record: Value = serde_json::from_slice(
+        &std::fs::read(activations.join(format!("{f_batch}.json"))).unwrap(),
+    )
+    .unwrap();
+    let g_record: Value = serde_json::from_slice(
+        &std::fs::read(activations.join(format!("{g_batch}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(f_record["state"], "accepted");
+    assert!(f_record["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t == &json!(thread_f)));
+    assert_eq!(g_record["state"], "accepted");
+    assert!(g_record["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t == &json!(thread_g)));
+    let prompt_g = new
+        .queue
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|item| {
+            item["input"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(&thread_g))
+        })
+        .unwrap()["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    hook_prompt(prompt_g);
+    assert!(mail.thread(&thread_g).unwrap().question.presented);
+    assert!(!mail.thread(&thread_f).unwrap().question.presented);
+    let prompt_f = new
+        .queue
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|item| {
+            item["input"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(&thread_f))
+        })
+        .unwrap()["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    hook_prompt(prompt_f);
+    assert!(mail.thread(&thread_f).unwrap().question.presented);
+    assert_eq!(new.accepted.load(Ordering::SeqCst), 4);
+    assert_eq!(new.attempts.load(Ordering::SeqCst), 5);
+    new_task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -875,7 +1339,7 @@ async fn kimi_web_wake_uses_the_bound_profile_and_keeps_the_delivery_receipt_sep
                 "code":0,"data":{"prompt_id":submitted["prompt_id"],"status":"running"}
             }))
         })
-        .expect(1)
+        .expect(3)
         .mount(&server)
         .await;
     stateroot(config.path(), user.path(), project.path())
@@ -930,17 +1394,155 @@ async fn kimi_web_wake_uses_the_bound_profile_and_keeps_the_delivery_receipt_sep
             .assert()
             .success();
     };
+    // B arrives while A is accepted but unpresented: no second native prompt.
+    let uuid_b = "01890b00-0000-7000-8000-000000000001";
+    let b = request(&[
+        "peer",
+        "notify",
+        target,
+        "B while active",
+        "--as",
+        sender,
+        "--request-id",
+        uuid_b,
+        "--json",
+    ]);
+    assert_eq!(b["presented"], false);
+    assert!(b["native"].is_null());
+    assert!(b["wake_detail"]
+        .as_str()
+        .unwrap()
+        .contains("Coalesced with the in-flight activation"));
+    let prompts = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path().ends_with("/prompts"))
+        .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(prompts.len(), 1);
     let part = &prompts[0]["content"][0];
     submit_hook(json!([part, {"type":"text","text":"another message"}]));
     assert_eq!(
         request(&["peer", "show", thread, "--json"])["question"]["presented"],
         false
     );
-    submit_hook(json!([part]));
+    // The matching hook releases the retained follow-up through hook context
+    // without a second native prompt.
+    let b_thread = b["thread"].as_str().unwrap();
+    assert_eq!(
+        request(&["peer", "show", b_thread, "--json"])["question"]["presented"],
+        true
+    );
+    let still_one = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path().ends_with("/prompts"))
+        .count();
+    assert_eq!(still_one, 1);
+    submit_hook(json!([&prompts[0]["content"][0]]));
     assert_eq!(
         request(&["peer", "show", thread, "--json"])["question"]["presented"],
         true
     );
+    // After the earlier activation settles, new mail uses a fresh native prompt.
+    let c_settled = request(&[
+        "peer",
+        "notify",
+        target,
+        "C after settle",
+        "--as",
+        sender,
+        "--json",
+    ]);
+    assert!(c_settled["native"].is_object(), "{c_settled}");
+    let prompts = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path().ends_with("/prompts"))
+        .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(prompts.len(), 2);
+    assert_ne!(prompts[0]["prompt_id"], prompts[1]["prompt_id"]);
+    submit_hook(json!([prompts[1]["content"][0]]));
+    assert_eq!(
+        request(&[
+            "peer",
+            "show",
+            c_settled["thread"].as_str().unwrap(),
+            "--json"
+        ])["question"]["presented"],
+        true
+    );
+    // A requested activation left by a crash/retry is retried with the same
+    // stable prompt ID instead of staying stuck and blocking delivery.
+    let mail = stateroot_core::peers::Mailbox::open(project.path()).unwrap();
+    let receiver = mail.session_peer("kimi", session).unwrap().unwrap();
+    let sender_peer = mail.session_peer("codex", "sender").unwrap().unwrap();
+    let route = mail.kimi_web_target(target).unwrap().unwrap().1;
+    let host = match &route.owner {
+        Some(owner) => format!(
+            "{}:{}:{}:{}:{}:{}",
+            route.server_id,
+            route.port,
+            owner.registry_id,
+            owner.lease_digest,
+            owner.receiver_bound,
+            session
+        ),
+        None => format!("{}:{}:direct:{}", route.server_id, route.port, session),
+    };
+    let uuid_c = uuid::Uuid::parse_str("01890b00-0000-7000-8000-000000000002").unwrap();
+    let c = mail
+        .start_linked(
+            &sender_peer,
+            target,
+            "C requested recovery",
+            uuid_c,
+            stateroot_core::peers::DeliveryMode::Followup,
+            true,
+            None,
+        )
+        .unwrap();
+    mail.record_receiver_attempt(&c).unwrap();
+    mail.record_activation_messages(
+        &receiver,
+        &uuid::Uuid::now_v7().to_string(),
+        "kimi-web",
+        std::slice::from_ref(&c),
+        "requested",
+        Some(&host),
+        None,
+    )
+    .unwrap();
+    let c_retry = request(&[
+        "peer",
+        "notify",
+        target,
+        "C requested recovery",
+        "--as",
+        sender,
+        "--request-id",
+        &uuid_c.to_string(),
+        "--json",
+    ]);
+    assert_eq!(c_retry["thread"], c.thread);
+    assert!(c_retry["native"].is_object(), "{c_retry}");
+    let prompts = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path().ends_with("/prompts"))
+        .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(prompts.len(), 3);
+    assert_eq!(prompts[2]["prompt_id"], c_retry["native"]["native_id"]);
 }
 
 /// A pi session fixture about `cwd`; returns the agent dir to point
@@ -2076,6 +2678,24 @@ fn claude_rewake_requires_exact_native_transcript_evidence() {
         mail.thread(&msg.thread).unwrap().question.state,
         "uncertain"
     );
+    // New mail arriving while the first Claude notification activation is
+    // accepted but unpresented is retained, not turned into a second activation.
+    let coalesced_b = mail
+        .start(
+            &sender,
+            &receiver.address,
+            "B while Claude activation is active",
+            Uuid::now_v7(),
+            DeliveryMode::Followup,
+            true,
+        )
+        .unwrap();
+    let blocked = hook("FileChanged", Some(signal)).assert().success();
+    assert!(!String::from_utf8_lossy(&blocked.get_output().stderr).contains(&coalesced_b.thread));
+    assert_eq!(
+        mail.thread(&coalesced_b.thread).unwrap().question.state,
+        "queued"
+    );
 
     assert!(!transcripts.exists());
     std::fs::create_dir_all(&transcripts).unwrap();
@@ -2102,12 +2722,17 @@ fn claude_rewake_requires_exact_native_transcript_evidence() {
     );
     writeln!(stream, "{row}").unwrap();
     stream.flush().unwrap();
-    hook("FileChanged", Some(signal)).assert().success();
+    let b_issued = hook("FileChanged", Some(signal)).assert().code(2);
+    assert!(String::from_utf8_lossy(&b_issued.get_output().stderr).contains(&coalesced_b.thread));
     let delivery = mail.thread(&msg.thread).unwrap().question;
     assert!(delivery.presented);
     assert_eq!(
         delivery.native.unwrap().native_id.as_deref(),
         Some(native.as_str())
+    );
+    assert_eq!(
+        mail.thread(&coalesced_b.thread).unwrap().question.state,
+        "uncertain"
     );
     hook("FileChanged", Some(signal)).assert().success();
     let scope = |command: &str, old: &Path, new: &Path| {
@@ -2229,6 +2854,65 @@ fn claude_rewake_requires_exact_native_transcript_evidence() {
     assert_eq!(mail.thread(&later.thread).unwrap().question.state, "queued");
     hook("SessionStart", None).assert().success();
     hook("FileChanged", Some(signal)).assert().code(2);
+
+    // A requested Claude activation left by a crashed hook is released as
+    // uncertain evidence; a new follow-up wakes normally without blindly
+    // resubmitting the uncertain message.
+    mail.acknowledge(&receiver, &later.thread).unwrap();
+    let state_dir = signal.parent().unwrap();
+    let host =
+        String::from_utf8_lossy(&std::fs::read(state_dir.join("claude-watch.json")).unwrap())
+            .trim()
+            .to_owned();
+    let uncertain = mail
+        .start(
+            &sender,
+            &receiver.address,
+            "C requested crash",
+            Uuid::now_v7(),
+            DeliveryMode::Followup,
+            true,
+        )
+        .unwrap();
+    mail.record_receiver_attempt(&uncertain).unwrap();
+    let batch = Uuid::now_v7().to_string();
+    mail.record_activation_messages(
+        &receiver,
+        &batch,
+        "claude-async-rewake",
+        std::slice::from_ref(&uncertain),
+        "requested",
+        Some(&host),
+        None,
+    )
+    .unwrap();
+    let d_out = stateroot(config.path(), user.path(), project.path())
+        .env("CLAUDE_CONFIG_DIR", &claude)
+        .args([
+            "peer",
+            "notify",
+            &receiver.address,
+            "D after requested crash",
+            "--as",
+            &sender.address,
+            "--json",
+        ])
+        .assert()
+        .success();
+    let d: Value = serde_json::from_slice(&d_out.get_output().stdout).unwrap();
+    let d_thread = d["thread"].as_str().unwrap();
+    let issued = hook("FileChanged", Some(signal)).assert().code(2);
+    assert!(String::from_utf8_lossy(&issued.get_output().stderr).contains(d_thread));
+    assert_eq!(
+        mail.thread(&uncertain.thread).unwrap().question.state,
+        "uncertain"
+    );
+    let released = mail
+        .activation_for_thread(&receiver, &uncertain.thread)
+        .unwrap()
+        .expect("retained activation evidence");
+    assert_eq!(released.state, "released");
+    assert_eq!(mail.thread(d_thread).unwrap().question.state, "uncertain");
 }
 
 #[cfg(unix)]
@@ -2865,4 +3549,1463 @@ fn peer_brief_preserves_results_and_independent_receipts_across_restart() {
         .as_array()
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn peer_delivery_batch_fixture_reports_deterministic_measurements() {
+    use serde_json::{json, Value};
+    use stateroot_core::peers::{DeliveryMode, Mailbox};
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let mail = Mailbox::open(project.path()).unwrap();
+    let receiver = mail.join("codex", "batch-receiver").unwrap();
+    let sender = mail.join("cursor", "batch-sender").unwrap();
+    let other = mail.join("cursor", "batch-other").unwrap();
+    let mut messages = Vec::new();
+    messages.push(
+        mail.ask(
+            &sender,
+            &receiver.address,
+            "question one",
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap(),
+    );
+    messages.push(
+        mail.ask(
+            &sender,
+            &receiver.address,
+            "question two",
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap(),
+    );
+    messages.push(
+        mail.start(
+            &sender,
+            &receiver.address,
+            "one-way notice",
+            uuid::Uuid::now_v7(),
+            DeliveryMode::Followup,
+            true,
+        )
+        .unwrap(),
+    );
+    let outgoing = mail
+        .ask(
+            &receiver,
+            &sender.address,
+            "question to sender",
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+    messages.push(
+        mail.reply(&sender, &outgoing.thread, "reply to receiver")
+            .unwrap(),
+    );
+    messages.push(
+        mail.delegation_notice(
+            &receiver.address,
+            "delegation outcome",
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(mail.inbox(&receiver, 16).unwrap().len(), 5);
+    let started = std::time::Instant::now();
+    // This fixture drives manual UserPromptSubmit hook boundaries only. It
+    // has no native transport, so it counts hook calls and hook-printed
+    // presentations separately from native activation requests.
+    let mut hook_calls = 0usize;
+    let native_requests = 0usize;
+    loop {
+        if mail.inbox(&receiver, 16).unwrap().is_empty() {
+            break;
+        }
+        assert!(hook_calls < 8, "bounded fixture hook loop");
+        hook_calls += 1;
+        let payload = json!({
+            "session_id": "batch-receiver",
+            "cwd": project.path(),
+            "prompt": format!("fixture turn {hook_calls}"),
+        });
+        stateroot(config.path(), user.path(), project.path())
+            .args(["hook", "UserPromptSubmit", "--harness", "codex"])
+            .write_stdin(payload.to_string())
+            .assert()
+            .success();
+    }
+    let elapsed_ms = started.elapsed().as_millis();
+    let presented = messages
+        .iter()
+        .filter(|message| {
+            mail.delivery(message)
+                .is_ok_and(|delivery| delivery.presented)
+        })
+        .count();
+    let unresolved = mail.inbox(&receiver, 16).unwrap().len();
+    let report: Value = json!({
+        "messages": messages.len(),
+        "manual_user_prompt_submit_hook_calls": hook_calls,
+        "hook_printed_presentations": presented,
+        "native_activation_requests": native_requests,
+        "unresolved": unresolved,
+        "latency_ms": elapsed_ms,
+    });
+    println!(
+        "PEER_BATCH_FIXTURE {}",
+        serde_json::to_string(&report).unwrap()
+    );
+    // All five eligible messages coalesce into the one matching hook print.
+    assert_eq!(
+        hook_calls, 1,
+        "expected exactly one batched hook presentation"
+    );
+    assert_eq!(native_requests, 0);
+    assert_eq!(presented, 5);
+    assert_eq!(unresolved, 0);
+    assert!(mail.inbox(&other, 16).unwrap().is_empty());
+}
+
+#[test]
+fn concurrent_senders_idempotent_retries_and_completion_records_stay_independent() {
+    use serde_json::{json, Value};
+    use stateroot_core::peers::{DeliveryMode, Mailbox};
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let mail = Mailbox::open(project.path()).unwrap();
+    let receiver = mail.join("codex", "batch-receiver").unwrap();
+    let other = mail.join("codex", "other-receiver").unwrap();
+    let sender = mail.join("cursor", "concurrent-sender").unwrap();
+    let request_a = uuid::Uuid::now_v7().to_string();
+    let request_b = uuid::Uuid::now_v7().to_string();
+    let binary = assert_cmd::cargo::cargo_bin("stateroot");
+    let run_send = |request: &str, text: &str| -> Value {
+        let output = std::process::Command::new(&binary)
+            .current_dir(project.path())
+            .env("STATEROOT_HOME", config.path())
+            .env("STATEROOT_TEST_HOME", user.path())
+            .env("STATEROOT_TEST_CMD_PROBES", "")
+            .args([
+                "peer",
+                "notify",
+                &receiver.address,
+                text,
+                "--as",
+                &sender.address,
+                "--request-id",
+                request,
+                "--json",
+            ])
+            .output()
+            .expect("send process");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("send json")
+    };
+    let (first_a, first_b, retry_a, retry_b) = std::thread::scope(|scope| {
+        let a1 = scope.spawn(|| run_send(&request_a, "same request A"));
+        let b1 = scope.spawn(|| run_send(&request_b, "same request B"));
+        let a2 = scope.spawn(|| run_send(&request_a, "same request A"));
+        let b2 = scope.spawn(|| run_send(&request_b, "same request B"));
+        (
+            a1.join().unwrap(),
+            b1.join().unwrap(),
+            a2.join().unwrap(),
+            b2.join().unwrap(),
+        )
+    });
+    assert_eq!(first_a["thread"], retry_a["thread"]);
+    assert_eq!(first_b["thread"], retry_b["thread"]);
+    assert_ne!(first_a["thread"], first_b["thread"]);
+    assert_eq!(mail.inbox(&receiver, 16).unwrap().len(), 2);
+    let other_message = mail
+        .start(
+            &sender,
+            &other.address,
+            "other recipient only",
+            uuid::Uuid::now_v7(),
+            DeliveryMode::Followup,
+            true,
+        )
+        .unwrap();
+    let payload = json!({
+        "session_id": "batch-receiver",
+        "cwd": project.path(),
+        "prompt": "normal prompt",
+    });
+    let output = stateroot(config.path(), user.path(), project.path())
+        .args(["hook", "UserPromptSubmit", "--harness", "codex"])
+        .write_stdin(payload.to_string())
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&output.get_output().stdout);
+    let thread_a = first_a["thread"].as_str().unwrap();
+    let thread_b = first_b["thread"].as_str().unwrap();
+    assert!(stdout.contains(thread_a) && stdout.contains(thread_b));
+    assert!(stdout.contains("same request A") && stdout.contains("same request B"));
+    assert!(!stdout.contains(other_message.thread.as_str()));
+    let delivery_a = mail
+        .delivery(&first_a_message(&mail, &receiver, thread_a))
+        .unwrap();
+    let delivery_b = mail
+        .delivery(&first_b_message(&mail, &receiver, thread_b))
+        .unwrap();
+    assert!(delivery_a.presented && delivery_b.presented);
+    let group_a = delivery_a.grouping.expect("group A");
+    let group_b = delivery_b.grouping.expect("group B");
+    assert_eq!(group_a.batch, group_b.batch);
+    assert_eq!(group_a.threads.len(), 2);
+    assert!(group_a.threads.contains(&thread_a.to_owned()));
+    assert!(group_a.threads.contains(&thread_b.to_owned()));
+    assert_eq!(mail.inbox(&other, 16).unwrap().len(), 1);
+    let activations = mail
+        .pending_dir(&receiver)
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("activations");
+    let count = std::fs::read_dir(activations)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .count();
+    assert_eq!(
+        count, 1,
+        "one coalesced activation for both pending messages"
+    );
+}
+
+fn first_a_message(
+    mail: &stateroot_core::peers::Mailbox,
+    peer: &stateroot_core::peers::Peer,
+    thread: &str,
+) -> stateroot_core::peers::Message {
+    mail.inbox(peer, usize::MAX)
+        .unwrap()
+        .into_iter()
+        .find(|message| message.thread == thread)
+        .or_else(|| {
+            // Presented mail is no longer in the inbox; recover the leg from
+            // the retained exchange.
+            let exchange = mail.thread(thread).unwrap();
+            if exchange.question.message.to == peer.address {
+                Some(exchange.question.message)
+            } else {
+                exchange.reply.map(|reply| reply.message)
+            }
+        })
+        .expect("retained message")
+}
+
+fn first_b_message(
+    mail: &stateroot_core::peers::Mailbox,
+    peer: &stateroot_core::peers::Peer,
+    thread: &str,
+) -> stateroot_core::peers::Message {
+    first_a_message(mail, peer, thread)
+}
+
+#[test]
+fn steer_and_sibling_checkout_keep_separate_delivery_receipts() {
+    use serde_json::{json, Value};
+    use stateroot_core::peers::{DeliveryMode, Mailbox};
+
+    let (config, user) = homes();
+    let base = tempfile::tempdir().unwrap();
+    let trunk = base.path().join("trunk");
+    let fork = base.path().join("sibling");
+    init_project(config.path(), user.path(), &trunk);
+    stateroot(config.path(), user.path(), &trunk)
+        .args(["snap", "--reason", "base"])
+        .assert()
+        .success();
+    let root = stateroot_core::roots::latest_root(&trunk).unwrap().unwrap();
+    stateroot(config.path(), user.path(), &trunk)
+        .args(["fork", &root, "--name", "sibling", "--worktree"])
+        .arg(&fork)
+        .assert()
+        .success();
+    let mail = Mailbox::open(&trunk).unwrap();
+    let side = Mailbox::open(&fork).unwrap();
+    let commandcode = mail.join("commandcode", "steer-target").unwrap();
+    let trunk_codex = mail.join("codex", "trunk-session").unwrap();
+    let fork_codex = side.join("codex", "sibling-session").unwrap();
+    let sender = mail.join("cursor", "sender").unwrap();
+    let followup = mail
+        .start(
+            &sender,
+            &commandcode.address,
+            "ordinary followup",
+            uuid::Uuid::now_v7(),
+            DeliveryMode::Followup,
+            true,
+        )
+        .unwrap();
+    let steer = mail
+        .start(
+            &sender,
+            &commandcode.address,
+            "urgent correction",
+            uuid::Uuid::now_v7(),
+            DeliveryMode::Steer,
+            true,
+        )
+        .unwrap();
+    let sibling_message = mail
+        .ask(
+            &sender,
+            &fork_codex.address,
+            "sibling checkout only",
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+    let trunk_message = mail
+        .ask(
+            &sender,
+            &trunk_codex.address,
+            "trunk checkout only",
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+    // During an active turn only explicit steering enters the tool hook.
+    let steer_payload = json!({"session_id": "steer-target", "cwd": trunk});
+    let steer_output = stateroot(config.path(), user.path(), &trunk)
+        .args(["hook", "PostToolUse", "--harness", "commandcode"])
+        .write_stdin(steer_payload.to_string())
+        .assert()
+        .success();
+    let steer_text = String::from_utf8_lossy(&steer_output.get_output().stdout).to_string();
+    assert!(steer_text.contains(&steer.thread) && steer_text.contains("urgent correction"));
+    assert!(!steer_text.contains(&followup.thread));
+    assert!(mail.delivery(&steer).unwrap().presented);
+    assert!(!mail.delivery(&followup).unwrap().presented);
+    let followup_output = stateroot(config.path(), user.path(), &trunk)
+        .args(["hook", "SessionStart", "--harness", "commandcode"])
+        .write_stdin(json!({"session_id":"steer-target","cwd":trunk}).to_string())
+        .assert()
+        .success();
+    let followup_text = String::from_utf8_lossy(&followup_output.get_output().stdout).to_string();
+    assert!(followup_text.contains(&followup.thread));
+    assert!(mail.delivery(&followup).unwrap().presented);
+    // A sibling checkout has its own address and mailbox; a trunk hook must
+    // not present the fork's mail, and the fork hook presents only its own.
+    let trunk_output = stateroot(config.path(), user.path(), &trunk)
+        .args(["hook", "UserPromptSubmit", "--harness", "codex"])
+        .write_stdin(
+            json!({"session_id":"trunk-session","cwd":trunk,"prompt":"work here"}).to_string(),
+        )
+        .assert()
+        .success();
+    let trunk_text = String::from_utf8_lossy(&trunk_output.get_output().stdout).to_string();
+    assert!(trunk_text.contains(&trunk_message.thread));
+    assert!(!trunk_text.contains(&sibling_message.thread));
+    assert!(mail.delivery(&trunk_message).unwrap().presented);
+    assert!(!side.delivery(&sibling_message).unwrap().presented);
+    let fork_output = stateroot(config.path(), user.path(), &fork)
+        .args(["hook", "UserPromptSubmit", "--harness", "codex"])
+        .write_stdin(
+            json!({"session_id":"sibling-session","cwd":fork,"prompt":"work there"}).to_string(),
+        )
+        .assert()
+        .success();
+    let fork_text = String::from_utf8_lossy(&fork_output.get_output().stdout).to_string();
+    assert!(fork_text.contains(&sibling_message.thread));
+    assert!(side.delivery(&sibling_message).unwrap().presented);
+    let _: Value = json!({});
+}
+
+#[cfg(unix)]
+mod codex_queue_fixture {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use std::{
+        path::{Path, PathBuf},
+        process::Stdio,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
+        time::{Duration, Instant},
+    };
+    use tokio::net::UnixListener;
+    use tokio::task::JoinHandle;
+    use tokio_tungstenite::{accept_async, tungstenite::Message as WsMessage};
+
+    #[derive(Clone)]
+    struct Inner {
+        cwd: PathBuf,
+        tag: &'static str,
+        accepted: Arc<AtomicUsize>,
+        attempts: Arc<AtomicUsize>,
+        list_calls: Arc<AtomicUsize>,
+        fail_list: Arc<AtomicBool>,
+        add_mode: Arc<AtomicUsize>,
+        queue: Arc<Mutex<Vec<Value>>>,
+        attempted: Arc<Mutex<Vec<Value>>>,
+    }
+
+    pub struct FakeQueue {
+        pub socket: PathBuf,
+        pub accepted: Arc<AtomicUsize>,
+        pub attempts: Arc<AtomicUsize>,
+        pub list_calls: Arc<AtomicUsize>,
+        pub fail_list: Arc<AtomicBool>,
+        pub add_mode: Arc<AtomicUsize>,
+        pub queue: Arc<Mutex<Vec<Value>>>,
+        pub attempted: Arc<Mutex<Vec<Value>>>,
+        task: JoinHandle<()>,
+    }
+
+    async fn serve(listener: UnixListener, inner: Inner) {
+        while let Ok((stream, _)) = listener.accept().await {
+            let inner = inner.clone();
+            tokio::spawn(async move {
+                let Ok(mut socket) = accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(WsMessage::Text(line))) = socket.next().await {
+                    let call: Value = match serde_json::from_str(&line) {
+                        Ok(value) => value,
+                        Err(_) => return,
+                    };
+                    let id = call["id"].clone();
+                    let result = match call["method"].as_str() {
+                        Some("initialize") => json!({}),
+                        Some("initialized") => continue,
+                        Some("thread/read") => {
+                            let thread = &call["params"]["threadId"];
+                            json!({"thread":{"id":thread,"cwd":inner.cwd,"status":{"type":"active"}}})
+                        }
+                        Some("thread/queue/add") => {
+                            inner.attempts.fetch_add(1, Ordering::SeqCst);
+                            inner.attempted.lock().unwrap().push(call["params"].clone());
+                            let mode = inner.add_mode.load(Ordering::SeqCst);
+                            if mode == 2 {
+                                return;
+                            }
+                            let count = inner.accepted.fetch_add(1, Ordering::SeqCst) + 1;
+                            let mut item = call["params"].clone();
+                            item["id"] = json!(format!("{}-submission-{count}", inner.tag));
+                            item["input"][0]["text_elements"] = json!([]);
+                            inner.queue.lock().unwrap().push(item.clone());
+                            if mode == 1 {
+                                return;
+                            }
+                            json!({"queuedSubmission":item})
+                        }
+                        Some("thread/queue/list") => {
+                            inner.list_calls.fetch_add(1, Ordering::SeqCst);
+                            if inner.fail_list.load(Ordering::SeqCst) {
+                                let error = json!({
+                                    "id":id,
+                                    "error":{"code":-32000,"message":"fixture list unavailable"}
+                                });
+                                let _ = socket.send(WsMessage::text(error.to_string())).await;
+                                continue;
+                            }
+                            let items = inner.queue.lock().unwrap().clone();
+                            json!({"data":items})
+                        }
+                        Some("thread/queue/delete") => {
+                            let key = &call["params"]["queuedSubmissionId"];
+                            let mut items = inner.queue.lock().unwrap();
+                            items.retain(|item| item["id"] != *key);
+                            json!({"deleted":true})
+                        }
+                        _ => panic!("unexpected method: {}", call["method"]),
+                    };
+                    if socket
+                        .send(WsMessage::text(
+                            json!({"id":id,"result":result}).to_string(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    }
+
+    impl FakeQueue {
+        pub fn start(socket: PathBuf, cwd: PathBuf, tag: &'static str) -> Self {
+            let listener = UnixListener::bind(&socket).expect("bind fake Codex socket");
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let list_calls = Arc::new(AtomicUsize::new(0));
+            let fail_list = Arc::new(AtomicBool::new(false));
+            let add_mode = Arc::new(AtomicUsize::new(0));
+            let queue = Arc::new(Mutex::new(Vec::new()));
+            let attempted = Arc::new(Mutex::new(Vec::new()));
+            let inner = Inner {
+                cwd,
+                tag,
+                accepted: accepted.clone(),
+                attempts: attempts.clone(),
+                list_calls: list_calls.clone(),
+                fail_list: fail_list.clone(),
+                add_mode: add_mode.clone(),
+                queue: queue.clone(),
+                attempted: attempted.clone(),
+            };
+            let task = tokio::spawn(serve(listener, inner));
+            Self {
+                socket,
+                accepted,
+                attempts,
+                list_calls,
+                fail_list,
+                add_mode,
+                queue,
+                attempted,
+                task,
+            }
+        }
+
+        pub fn shutdown(self) {
+            self.task.abort();
+            let _ = std::fs::remove_file(&self.socket);
+        }
+    }
+
+    pub fn sweep_once(config: &Path, user: &Path, project: &Path) {
+        let heartbeat = config.join("continuity-service.heartbeat.json");
+        let _ = std::fs::remove_file(&heartbeat);
+        let mut service = std::process::Command::new(assert_cmd::cargo::cargo_bin("stateroot"))
+            .current_dir(project)
+            .env("STATEROOT_HOME", config)
+            .env("STATEROOT_TEST_HOME", user)
+            .env("STATEROOT_TEST_CMD_PROBES", "")
+            .env_remove("STATEROOT_DELEGATION_DEPTH")
+            .env_remove("STATEROOT_PEER_START")
+            .args(["service", "run"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn service sweep");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if service.try_wait().expect("wait service").is_some() {
+                panic!("service exited before completing its scan");
+            }
+            if let Ok(bytes) = std::fs::read(&heartbeat) {
+                if let Ok(beat) = serde_json::from_slice::<Value>(&bytes) {
+                    if beat["projects_scanned"].as_u64().is_some_and(|n| n >= 1) {
+                        break;
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for a scan");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let lock = stateroot_core::local_store::root(project).join("local/peers-v1/recovery");
+        let mut finished = false;
+        while Instant::now() < deadline {
+            if let Some(guard) = stateroot_core::safe_io::ResourceMutationGuard::acquire(&lock)
+                .expect("recovery guard")
+            {
+                drop(guard);
+                finished = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = service.kill();
+        let _ = service.wait();
+        assert!(finished, "peer recovery sweep did not finish");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_pending_wake_prioritizes_eligible_steer_past_admitted_and_ordinary() {
+    use codex_queue_fixture::FakeQueue;
+    use serde_json::{json, Value};
+    use stateroot_core::peers::{DeliveryMode, Mailbox};
+    use std::sync::atomic::Ordering;
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let socket = runtime.path().join("codex.sock");
+    let cwd = project.path().canonicalize().unwrap();
+    let host = FakeQueue::start(socket.clone(), cwd, "prio");
+    let command = || stateroot(config.path(), user.path(), project.path());
+    let join = |harness: &str, session: &str| -> String {
+        let out = command()
+            .args([
+                "peer",
+                "join",
+                "--harness",
+                harness,
+                "--session",
+                session,
+                "--json",
+            ])
+            .assert()
+            .success();
+        let value: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        value["peer"]["address"].as_str().unwrap().to_owned()
+    };
+    let receiver = join("codex", "thread-receiver");
+    let sender = join("cursor", "sender");
+    let other = join("codex", "thread-other");
+    command()
+        .args(["peer", "bind-codex", "--as", &receiver, "--socket"])
+        .arg(&socket)
+        .assert()
+        .success();
+    let mail = Mailbox::open(project.path()).unwrap();
+    let sender_peer = mail.resolve_recipient(&sender).unwrap();
+    let receiver_peer = mail
+        .session_peer("codex", "thread-receiver")
+        .unwrap()
+        .unwrap();
+    let mut admitted = Vec::new();
+    for index in 0..16u128 {
+        let message = mail
+            .ask(
+                &sender_peer,
+                &receiver,
+                &format!("admitted {index}"),
+                uuid::Uuid::from_u128(1 + index),
+            )
+            .unwrap();
+        mail.record_native(
+            &message,
+            "codex",
+            DeliveryMode::Followup,
+            Some("prior-admitted"),
+        )
+        .unwrap();
+        admitted.push(message);
+    }
+    let mut ordinary = Vec::new();
+    for index in 0..16u128 {
+        ordinary.push(
+            mail.ask(
+                &sender_peer,
+                &receiver,
+                &format!("ordinary {index}"),
+                uuid::Uuid::from_u128(100 + index),
+            )
+            .unwrap(),
+        );
+    }
+    let other_message = mail
+        .ask(
+            &sender_peer,
+            &other,
+            "other recipient only",
+            uuid::Uuid::from_u128(999),
+        )
+        .unwrap();
+    let steer_request = uuid::Uuid::from_u128(1000).to_string();
+    let out = command()
+        .args([
+            "peer",
+            "notify",
+            &receiver,
+            "urgent steer",
+            "--as",
+            &sender,
+            "--mode",
+            "steer",
+            "--request-id",
+            &steer_request,
+            "--json",
+        ])
+        .assert()
+        .success();
+    let steer: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    let steer_thread = steer["thread"].as_str().unwrap().to_owned();
+    assert_eq!(steer["presented"], false);
+    assert!(steer["native"].is_object(), "{steer}");
+    assert_eq!(host.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(host.attempts.load(Ordering::SeqCst), 1);
+    let queue = host.queue.lock().unwrap().clone();
+    assert_eq!(queue.len(), 1);
+    let prompt = queue[0]["input"][0]["text"].as_str().unwrap();
+    assert_eq!(prompt.matches("StateRoot peer delivery ").count(), 1);
+    assert!(prompt.starts_with(&format!(
+        "StateRoot peer delivery {steer_thread} for {receiver}\n"
+    )));
+    assert_eq!(
+        queue[0]["clientUserMessageId"],
+        format!("stateroot-{steer_thread}-{receiver}")
+    );
+    for message in admitted
+        .iter()
+        .chain(ordinary.iter())
+        .chain(std::iter::once(&other_message))
+    {
+        assert!(
+            !prompt.contains(&message.thread),
+            "the steer batch must not carry ordinary or foreign mail"
+        );
+    }
+    let steer_delivery = mail
+        .delivery_by_thread(&receiver_peer, &steer_thread)
+        .unwrap()
+        .unwrap();
+    assert_eq!(steer_delivery.state, "accepted");
+    assert!(!steer_delivery.presented);
+    assert_eq!(
+        steer_delivery.native.as_ref().unwrap().native_id.as_deref(),
+        Some(queue[0]["id"].as_str().unwrap())
+    );
+    for message in &admitted {
+        let delivery = mail.delivery(message).unwrap();
+        assert_eq!(delivery.state, "accepted");
+        assert!(!delivery.presented);
+    }
+    for message in &ordinary {
+        let delivery = mail.delivery(message).unwrap();
+        assert_eq!(delivery.state, "queued");
+        assert!(!delivery.presented);
+        assert!(delivery.native.is_none());
+    }
+    let foreign = mail.delivery(&other_message).unwrap();
+    assert_eq!(foreign.state, "queued");
+    assert!(!foreign.presented);
+
+    // The actual steer turn presents the steer and releases retained ordinary
+    // mail independently, with no second native activation request.
+    let hook = command()
+        .args(["hook", "UserPromptSubmit", "--harness", "codex"])
+        .write_stdin(
+            json!({"session_id":"thread-receiver","cwd":project.path(),"prompt":prompt})
+                .to_string(),
+        )
+        .assert()
+        .success();
+    let hook_text = String::from_utf8_lossy(&hook.get_output().stdout).into_owned();
+    assert!(
+        mail.delivery_by_thread(&receiver_peer, &steer_thread)
+            .unwrap()
+            .unwrap()
+            .presented
+    );
+    for message in &ordinary {
+        let delivery = mail.delivery(message).unwrap();
+        assert!(
+            delivery.presented,
+            "ordinary mail {} must remain deliverable",
+            message.thread
+        );
+        assert!(hook_text.contains(&message.thread));
+    }
+    assert_eq!(host.accepted.load(Ordering::SeqCst), 1);
+    assert!(!mail.delivery(&other_message).unwrap().presented);
+    host.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_sweep_reconciles_uncertain_and_requested_without_new_send() {
+    use codex_queue_fixture::{sweep_once, FakeQueue};
+    use serde_json::Value;
+    use stateroot_core::peers::Mailbox;
+    use std::sync::atomic::Ordering;
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let socket = runtime.path().join("codex.sock");
+    let cwd = project.path().canonicalize().unwrap();
+    let host = FakeQueue::start(socket.clone(), cwd, "recover");
+    let command = || stateroot(config.path(), user.path(), project.path());
+    let join = |harness: &str, session: &str| -> String {
+        let out = command()
+            .args([
+                "peer",
+                "join",
+                "--harness",
+                harness,
+                "--session",
+                session,
+                "--json",
+            ])
+            .assert()
+            .success();
+        let value: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        value["peer"]["address"].as_str().unwrap().to_owned()
+    };
+    let receiver = join("codex", "thread-receiver");
+    let sender = join("cursor", "sender");
+    command()
+        .args(["peer", "bind-codex", "--as", &receiver, "--socket"])
+        .arg(&socket)
+        .assert()
+        .success();
+    let mail = Mailbox::open(project.path()).unwrap();
+    let sender_peer = mail.resolve_recipient(&sender).unwrap();
+    let receiver_peer = mail
+        .session_peer("codex", "thread-receiver")
+        .unwrap()
+        .unwrap();
+    let notify = |text: &str, request: &str| -> Value {
+        let out = command()
+            .args([
+                "peer",
+                "notify",
+                &receiver,
+                text,
+                "--as",
+                &sender,
+                "--request-id",
+                request,
+                "--json",
+            ])
+            .assert()
+            .success();
+        serde_json::from_slice(&out.get_output().stdout).unwrap()
+    };
+
+    // A host accepted the submission but the sender lost the response. The
+    // sweep must reconcile the existing queue item without another add.
+    host.add_mode.store(1, Ordering::SeqCst);
+    let request_a = uuid::Uuid::from_u128(1001).to_string();
+    let sent_a = notify("response lost after acceptance", &request_a);
+    let thread_a = sent_a["thread"].as_str().unwrap().to_owned();
+    assert_eq!(sent_a["presented"], false);
+    assert_eq!(sent_a["delivery_state"], "uncertain");
+    assert!(sent_a["native"].is_null(), "{sent_a}");
+    assert_eq!(host.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(host.accepted.load(Ordering::SeqCst), 1);
+    let item_a = host.queue.lock().unwrap()[0].clone();
+    let pending = mail.activation_pending(&receiver_peer).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].state, "requested");
+    host.add_mode.store(0, Ordering::SeqCst);
+    sweep_once(config.path(), user.path(), project.path());
+    assert!(host.list_calls.load(Ordering::SeqCst) >= 1);
+    assert_eq!(
+        host.attempts.load(Ordering::SeqCst),
+        1,
+        "queue reconciliation must not replay the accepted add"
+    );
+    assert_eq!(host.accepted.load(Ordering::SeqCst), 1);
+    let delivery_a = mail
+        .delivery_by_thread(&receiver_peer, &thread_a)
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivery_a.state, "accepted");
+    assert!(!delivery_a.presented);
+    assert_eq!(
+        delivery_a.native.as_ref().unwrap().native_id.as_deref(),
+        Some(item_a["id"].as_str().unwrap())
+    );
+    let pending = mail.activation_pending(&receiver_peer).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].state, "accepted");
+    assert_eq!(
+        pending[0].native_id.as_deref(),
+        Some(item_a["id"].as_str().unwrap())
+    );
+    mail.acknowledge(&receiver_peer, &thread_a).unwrap();
+    host.queue.lock().unwrap().clear();
+
+    // Transport loss before acceptance: the sweep proves absence with
+    // queue/list and retries the exact same payload and native identity once.
+    let attempts_before = host.attempts.load(Ordering::SeqCst);
+    let accepted_before = host.accepted.load(Ordering::SeqCst);
+    host.add_mode.store(2, Ordering::SeqCst);
+    let request_b = uuid::Uuid::from_u128(1002).to_string();
+    let sent_b = notify("transport loss before acceptance", &request_b);
+    let thread_b = sent_b["thread"].as_str().unwrap().to_owned();
+    assert_eq!(sent_b["delivery_state"], "uncertain");
+    assert!(sent_b["native"].is_null(), "{sent_b}");
+    assert_eq!(host.attempts.load(Ordering::SeqCst), attempts_before + 1);
+    assert_eq!(host.accepted.load(Ordering::SeqCst), accepted_before);
+    let failed_b = host.attempted.lock().unwrap().last().unwrap().clone();
+    let lists_before = host.list_calls.load(Ordering::SeqCst);
+    host.add_mode.store(0, Ordering::SeqCst);
+    sweep_once(config.path(), user.path(), project.path());
+    assert!(host.list_calls.load(Ordering::SeqCst) > lists_before);
+    assert_eq!(
+        host.attempts.load(Ordering::SeqCst),
+        attempts_before + 2,
+        "exactly one retry after proving absence"
+    );
+    assert_eq!(
+        host.accepted.load(Ordering::SeqCst),
+        accepted_before + 1,
+        "at most once acceptance"
+    );
+    let queue = host.queue.lock().unwrap().clone();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(
+        queue[0]["clientUserMessageId"], failed_b["clientUserMessageId"],
+        "retry must keep the deterministic native identity"
+    );
+    assert_eq!(
+        queue[0]["input"][0]["text"], failed_b["input"][0]["text"],
+        "retry must keep the exact prompt payload"
+    );
+    assert!(queue[0]["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(&thread_b));
+    let delivery_b = mail
+        .delivery_by_thread(&receiver_peer, &thread_b)
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivery_b.state, "accepted");
+    assert_eq!(
+        delivery_b.native.as_ref().unwrap().native_id.as_deref(),
+        Some(queue[0]["id"].as_str().unwrap())
+    );
+    mail.acknowledge(&receiver_peer, &thread_b).unwrap();
+    host.queue.lock().unwrap().clear();
+
+    // When queue/list itself is unavailable the outcome remains explicit and
+    // uncertain; no add is attempted until a later sweep can prove absence.
+    let attempts_c = host.attempts.load(Ordering::SeqCst);
+    let accepted_c = host.accepted.load(Ordering::SeqCst);
+    host.add_mode.store(2, Ordering::SeqCst);
+    let request_c = uuid::Uuid::from_u128(1003).to_string();
+    let sent_c = notify("queue list unavailable", &request_c);
+    let thread_c = sent_c["thread"].as_str().unwrap().to_owned();
+    assert_eq!(sent_c["delivery_state"], "uncertain");
+    assert!(sent_c["native"].is_null(), "{sent_c}");
+    assert_eq!(host.attempts.load(Ordering::SeqCst), attempts_c + 1);
+    assert_eq!(host.accepted.load(Ordering::SeqCst), accepted_c);
+    let failed_c = host.attempted.lock().unwrap().last().unwrap().clone();
+    host.add_mode.store(0, Ordering::SeqCst);
+    host.fail_list.store(true, Ordering::SeqCst);
+    let lists_c = host.list_calls.load(Ordering::SeqCst);
+    sweep_once(config.path(), user.path(), project.path());
+    assert!(host.list_calls.load(Ordering::SeqCst) > lists_c);
+    assert_eq!(
+        host.attempts.load(Ordering::SeqCst),
+        attempts_c + 1,
+        "unknown host readback must not blind-replay"
+    );
+    assert_eq!(host.accepted.load(Ordering::SeqCst), accepted_c);
+    let delivery_c = mail
+        .delivery_by_thread(&receiver_peer, &thread_c)
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivery_c.state, "uncertain");
+    assert!(!delivery_c.presented);
+    assert!(delivery_c.native.is_none());
+    let pending = mail.activation_pending(&receiver_peer).unwrap();
+    assert!(pending
+        .iter()
+        .any(|record| { record.state == "requested" && record.threads.contains(&thread_c) }));
+    host.fail_list.store(false, Ordering::SeqCst);
+    sweep_once(config.path(), user.path(), project.path());
+    assert_eq!(host.attempts.load(Ordering::SeqCst), attempts_c + 2);
+    assert_eq!(host.accepted.load(Ordering::SeqCst), accepted_c + 1);
+    let queue = host.queue.lock().unwrap().clone();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(
+        queue[0]["clientUserMessageId"],
+        failed_c["clientUserMessageId"]
+    );
+    assert_eq!(queue[0]["input"][0]["text"], failed_c["input"][0]["text"]);
+    mail.acknowledge(&receiver_peer, &thread_c).unwrap();
+    host.queue.lock().unwrap().clear();
+
+    // A changed unpresented subset never reuses the original multi-message
+    // identity: only the retained message is retried under its own identity.
+    let first = mail
+        .start(
+            &sender_peer,
+            &receiver,
+            "subset first",
+            uuid::Uuid::from_u128(2001),
+            stateroot_core::peers::DeliveryMode::Followup,
+            false,
+        )
+        .unwrap();
+    let attempts_d = host.attempts.load(Ordering::SeqCst);
+    let accepted_d = host.accepted.load(Ordering::SeqCst);
+    host.add_mode.store(2, Ordering::SeqCst);
+    let request_d = uuid::Uuid::from_u128(2002).to_string();
+    let sent_d = notify("subset second", &request_d);
+    let second_thread = sent_d["thread"].as_str().unwrap().to_owned();
+    assert_eq!(sent_d["delivery_state"], "uncertain");
+    assert_eq!(host.attempts.load(Ordering::SeqCst), attempts_d + 1);
+    assert_eq!(host.accepted.load(Ordering::SeqCst), accepted_d);
+    let batch_d = host.attempted.lock().unwrap().last().unwrap().clone();
+    let batch_prompt = batch_d["input"][0]["text"].as_str().unwrap();
+    assert!(batch_prompt.contains(&first.thread) && batch_prompt.contains(&second_thread));
+    mail.acknowledge(&receiver_peer, &first.thread).unwrap();
+    host.add_mode.store(0, Ordering::SeqCst);
+    sweep_once(config.path(), user.path(), project.path());
+    assert_eq!(host.attempts.load(Ordering::SeqCst), attempts_d + 2);
+    assert_eq!(host.accepted.load(Ordering::SeqCst), accepted_d + 1);
+    let queue = host.queue.lock().unwrap().clone();
+    assert_eq!(queue.len(), 1);
+    let retry_prompt = queue[0]["input"][0]["text"].as_str().unwrap();
+    assert!(!retry_prompt.contains(&first.thread));
+    assert!(retry_prompt.contains(&second_thread));
+    assert_ne!(
+        queue[0]["clientUserMessageId"], batch_d["clientUserMessageId"],
+        "changed subset must not reuse the original batch identity"
+    );
+    assert_eq!(
+        queue[0]["clientUserMessageId"],
+        format!("stateroot-{second_thread}-{receiver}")
+    );
+    let first_delivery = mail
+        .delivery_by_thread(&receiver_peer, &first.thread)
+        .unwrap()
+        .unwrap();
+    assert!(first_delivery.presented);
+    let second_delivery = mail
+        .delivery_by_thread(&receiver_peer, &second_thread)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_delivery.state, "accepted");
+    assert!(!second_delivery.presented);
+    host.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_sweep_handles_absence_restart_and_same_host_accepted() {
+    use codex_queue_fixture::{sweep_once, FakeQueue};
+    use serde_json::Value;
+    use stateroot_core::peers::Mailbox;
+    use std::sync::atomic::Ordering;
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let socket = runtime.path().join("codex.sock");
+    let cwd = project.path().canonicalize().unwrap();
+    let old = FakeQueue::start(socket.clone(), cwd.clone(), "old");
+    let command = || stateroot(config.path(), user.path(), project.path());
+    let join = |harness: &str, session: &str| -> String {
+        let out = command()
+            .args([
+                "peer",
+                "join",
+                "--harness",
+                harness,
+                "--session",
+                session,
+                "--json",
+            ])
+            .assert()
+            .success();
+        let value: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        value["peer"]["address"].as_str().unwrap().to_owned()
+    };
+    let receiver = join("codex", "thread-receiver");
+    let sender = join("cursor", "sender");
+    command()
+        .args(["peer", "bind-codex", "--as", &receiver, "--socket"])
+        .arg(&socket)
+        .assert()
+        .success();
+    let mail = Mailbox::open(project.path()).unwrap();
+    let receiver_peer = mail
+        .session_peer("codex", "thread-receiver")
+        .unwrap()
+        .unwrap();
+    let request = uuid::Uuid::from_u128(3001).to_string();
+    let out = command()
+        .args([
+            "peer",
+            "notify",
+            &receiver,
+            "accepted before restart",
+            "--as",
+            &sender,
+            "--request-id",
+            &request,
+            "--json",
+        ])
+        .assert()
+        .success();
+    let sent: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    let thread = sent["thread"].as_str().unwrap().to_owned();
+    assert_eq!(sent["delivery_state"], "accepted");
+    assert_eq!(old.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(old.accepted.load(Ordering::SeqCst), 1);
+    let old_item = old.queue.lock().unwrap()[0].clone();
+    let old_native = old_item["id"].as_str().unwrap().to_owned();
+
+    // Same-host accepted requests must not cause extra activations on sweep.
+    sweep_once(config.path(), user.path(), project.path());
+    assert_eq!(old.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(old.accepted.load(Ordering::SeqCst), 1);
+    let delivery = mail
+        .delivery_by_thread(&receiver_peer, &thread)
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivery.state, "accepted");
+    assert!(!delivery.presented);
+    assert_eq!(
+        delivery.native.as_ref().unwrap().native_id.as_deref(),
+        Some(old_native.as_str())
+    );
+
+    // Transient host absence is not a restart: keep the exact acceptance
+    // evidence untouched instead of releasing or replaying it.
+    let old_accepted = old.accepted.clone();
+    let old_attempts = old.attempts.clone();
+    old.shutdown();
+    sweep_once(config.path(), user.path(), project.path());
+    assert_eq!(old_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(old_accepted.load(Ordering::SeqCst), 1);
+    let delivery = mail
+        .delivery_by_thread(&receiver_peer, &thread)
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivery.state, "accepted");
+    assert!(!delivery.presented);
+    assert_eq!(
+        delivery.native.as_ref().unwrap().native_id.as_deref(),
+        Some(old_native.as_str())
+    );
+    let pending = mail.activation_pending(&receiver_peer).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].state, "accepted");
+    assert_ne!(pending[0].host.as_deref(), None);
+
+    // A newer live host identity proves the old in-memory queue is gone; the
+    // sweep resubmits the exact same payload and identity without a new send.
+    let new_host = FakeQueue::start(socket.clone(), cwd.clone(), "new");
+    sweep_once(config.path(), user.path(), project.path());
+    assert_eq!(new_host.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(new_host.accepted.load(Ordering::SeqCst), 1);
+    let queue = new_host.queue.lock().unwrap().clone();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(
+        queue[0]["clientUserMessageId"], old_item["clientUserMessageId"],
+        "unchanged retained payload keeps its exact native identity"
+    );
+    assert_eq!(queue[0]["input"][0]["text"], old_item["input"][0]["text"]);
+    let delivery = mail
+        .delivery_by_thread(&receiver_peer, &thread)
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivery.state, "accepted");
+    assert!(!delivery.presented);
+    assert_eq!(
+        delivery.native.as_ref().unwrap().native_id.as_deref(),
+        Some(queue[0]["id"].as_str().unwrap())
+    );
+    let pending = mail.activation_pending(&receiver_peer).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].state, "accepted");
+    assert_eq!(
+        pending[0].native_id.as_deref(),
+        Some(queue[0]["id"].as_str().unwrap())
+    );
+
+    // Another sweep against the same exact accepted host does nothing.
+    sweep_once(config.path(), user.path(), project.path());
+    assert_eq!(new_host.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(new_host.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(new_host.queue.lock().unwrap().len(), 1);
+    let delivery = mail
+        .delivery_by_thread(&receiver_peer, &thread)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        delivery.native.as_ref().unwrap().native_id.as_deref(),
+        Some(queue[0]["id"].as_str().unwrap())
+    );
+    new_host.shutdown();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_socket_generation_handles_same_inode_creation_touch_legacy_and_unknown() {
+    use codex_queue_fixture::FakeQueue;
+    use serde_json::Value;
+    use stateroot_core::peers::{DeliveryMode, Mailbox};
+    use std::{
+        ffi::CString,
+        os::unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, PermissionsExt},
+        },
+        sync::atomic::Ordering,
+    };
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let socket = runtime.path().join("codex.sock");
+    let cwd = project.path().canonicalize().unwrap();
+    let host = FakeQueue::start(socket.clone(), cwd, "generation");
+    let command = || stateroot(config.path(), user.path(), project.path());
+    let join = |harness: &str, session: &str| -> String {
+        let out = command()
+            .args([
+                "peer",
+                "join",
+                "--harness",
+                harness,
+                "--session",
+                session,
+                "--json",
+            ])
+            .assert()
+            .success();
+        let value: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        value["peer"]["address"].as_str().unwrap().to_owned()
+    };
+    let sender = join("cursor", "sender");
+    let mail = Mailbox::open(project.path()).unwrap();
+    let sender_peer = mail.resolve_recipient(&sender).unwrap();
+    let bind = |address: &str| {
+        command()
+            .args(["peer", "bind-codex", "--as", address, "--socket"])
+            .arg(&socket)
+            .assert()
+            .success();
+    };
+    let notify = |address: &str, text: &str, request: &str| -> Value {
+        let out = command()
+            .args([
+                "peer",
+                "notify",
+                address,
+                text,
+                "--as",
+                &sender,
+                "--request-id",
+                request,
+                "--json",
+            ])
+            .assert()
+            .success();
+        serde_json::from_slice(&out.get_output().stdout).unwrap()
+    };
+    let seed = |session: &str, text: &str, host_key: &str| -> (String, String, String) {
+        let receiver = join("codex", session);
+        bind(&receiver);
+        let receiver_peer = mail.session_peer("codex", session).unwrap().unwrap();
+        let message = mail
+            .start(
+                &sender_peer,
+                &receiver,
+                text,
+                uuid::Uuid::now_v7(),
+                DeliveryMode::Followup,
+                false,
+            )
+            .unwrap();
+        mail.record_native(
+            &message,
+            "codex-app-server",
+            DeliveryMode::Followup,
+            Some("old-submission"),
+        )
+        .unwrap();
+        let batch = uuid::Uuid::now_v7().to_string();
+        mail.record_activation_messages(
+            &receiver_peer,
+            &batch,
+            "codex-app-server",
+            std::slice::from_ref(&message),
+            "accepted",
+            Some(host_key),
+            None,
+        )
+        .unwrap();
+        (receiver, message.thread, batch)
+    };
+
+    // An unchanged live socket stays unchanged across chmod/atime/mtime touches.
+    let unchanged = join("codex", "thread-unchanged");
+    bind(&unchanged);
+    let unchanged_peer = mail
+        .session_peer("codex", "thread-unchanged")
+        .unwrap()
+        .unwrap();
+    let first = notify(
+        &unchanged,
+        "C unchanged live host",
+        &uuid::Uuid::from_u128(9101).to_string(),
+    );
+    let first_thread = first["thread"].as_str().unwrap().to_owned();
+    assert!(first["native"].is_object(), "{first}");
+    assert_eq!(host.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(host.attempts.load(Ordering::SeqCst), 1);
+    let host_before = mail.activation_pending(&unchanged_peer).unwrap()[0]
+        .host
+        .clone();
+    assert_ne!(host_before, None);
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let path_c = CString::new(socket.as_os_str().as_bytes()).unwrap();
+    let times = [
+        libc::timespec {
+            tv_sec: 1_700_000_000,
+            tv_nsec: 111_111_111,
+        },
+        libc::timespec {
+            tv_sec: 1_700_000_001,
+            tv_nsec: 222_222_222,
+        },
+    ];
+    assert_eq!(
+        unsafe { libc::utimensat(libc::AT_FDCWD, path_c.as_ptr(), times.as_ptr(), 0) },
+        0
+    );
+    let second = notify(
+        &unchanged,
+        "D unchanged follow-up",
+        &uuid::Uuid::from_u128(9102).to_string(),
+    );
+    let second_thread = second["thread"].as_str().unwrap().to_owned();
+    assert_eq!(second["presented"], false);
+    assert!(second["native"].is_null(), "{second}");
+    assert_eq!(host.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(host.attempts.load(Ordering::SeqCst), 1);
+    let pending = mail.activation_pending(&unchanged_peer).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].host, host_before);
+    assert_eq!(pending[0].state, "accepted");
+    let first_delivery = mail
+        .delivery_by_thread(&unchanged_peer, &first_thread)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_delivery.state, "accepted");
+    assert!(!first_delivery.presented);
+    assert!(first_delivery.native.is_some());
+    let second_delivery = mail
+        .delivery_by_thread(&unchanged_peer, &second_thread)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_delivery.state, "queued");
+    assert!(!second_delivery.presented);
+    assert!(second_delivery.native.is_none());
+    host.queue.lock().unwrap().clear();
+
+    let metadata = std::fs::symlink_metadata(&socket).unwrap();
+    let legacy_host = format!(
+        "socket:{}:{}:{}",
+        socket.display(),
+        metadata.dev(),
+        metadata.ino()
+    );
+    let unknown_host = format!(
+        "socket:{}:{}:{}:btime=unknown",
+        socket.display(),
+        metadata.dev(),
+        metadata.ino()
+    );
+    let changed_host = format!(
+        "socket:{}:{}:{}:btime=1.1",
+        socket.display(),
+        metadata.dev(),
+        metadata.ino()
+    );
+    let cases = [
+        ("thread-legacy", "C legacy accepted", legacy_host.clone()),
+        ("thread-unknown", "C unknown accepted", unknown_host.clone()),
+    ];
+    for (session, text, seeded_host) in cases {
+        let (receiver, c_thread, batch) = seed(session, text, &seeded_host);
+        let receiver_peer = mail.session_peer("codex", session).unwrap().unwrap();
+        let accepted_before = host.accepted.load(Ordering::SeqCst);
+        let attempts_before = host.attempts.load(Ordering::SeqCst);
+        let followup = notify(
+            &receiver,
+            "D after legacy or unknown evidence",
+            &uuid::Uuid::now_v7().to_string(),
+        );
+        assert_eq!(followup["presented"], false);
+        assert!(followup["native"].is_null(), "{followup}");
+        assert_eq!(host.accepted.load(Ordering::SeqCst), accepted_before);
+        assert_eq!(host.attempts.load(Ordering::SeqCst), attempts_before);
+        let delivery = mail
+            .delivery_by_thread(&receiver_peer, &c_thread)
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivery.state, "accepted");
+        assert!(!delivery.presented);
+        assert_eq!(
+            delivery.native.as_ref().unwrap().native_id.as_deref(),
+            Some("old-submission")
+        );
+        let pending = mail.activation_pending(&receiver_peer).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].batch, batch);
+        assert_eq!(pending[0].state, "accepted");
+        assert_eq!(pending[0].host.as_deref(), Some(seeded_host.as_str()));
+    }
+
+    let (receiver, c_thread, old_batch) =
+        seed("thread-generation", "C restart generation", &changed_host);
+    let receiver_peer = mail
+        .session_peer("codex", "thread-generation")
+        .unwrap()
+        .unwrap();
+    let accepted_before = host.accepted.load(Ordering::SeqCst);
+    let attempts_before = host.attempts.load(Ordering::SeqCst);
+    let followup = notify(
+        &receiver,
+        "D after generation change",
+        &uuid::Uuid::now_v7().to_string(),
+    );
+    let d_thread = followup["thread"].as_str().unwrap().to_owned();
+    if metadata.created().is_ok() {
+        assert_eq!(host.accepted.load(Ordering::SeqCst), accepted_before + 1);
+        assert_eq!(host.attempts.load(Ordering::SeqCst), attempts_before + 1);
+        let queue = host.queue.lock().unwrap().clone();
+        assert_eq!(queue.len(), 1);
+        let prompt = queue[0]["input"][0]["text"].as_str().unwrap();
+        assert!(prompt.contains(&c_thread) && prompt.contains(&d_thread));
+        let c_delivery = mail
+            .delivery_by_thread(&receiver_peer, &c_thread)
+            .unwrap()
+            .unwrap();
+        let d_delivery = mail
+            .delivery_by_thread(&receiver_peer, &d_thread)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_delivery.state, "accepted");
+        assert_eq!(d_delivery.state, "accepted");
+        assert_eq!(
+            c_delivery.native.as_ref().unwrap().native_id,
+            d_delivery.native.as_ref().unwrap().native_id
+        );
+        let pending = mail.activation_pending(&receiver_peer).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].state, "accepted");
+        assert_ne!(pending[0].batch, old_batch);
+        assert_ne!(pending[0].host.as_deref(), Some(changed_host.as_str()));
+    } else {
+        assert_eq!(host.accepted.load(Ordering::SeqCst), accepted_before);
+        assert_eq!(host.attempts.load(Ordering::SeqCst), attempts_before);
+        assert_eq!(followup["presented"], false);
+        assert!(followup["native"].is_null(), "{followup}");
+        let c_delivery = mail
+            .delivery_by_thread(&receiver_peer, &c_thread)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_delivery.state, "accepted");
+        assert_eq!(
+            c_delivery.native.as_ref().unwrap().native_id.as_deref(),
+            Some("old-submission")
+        );
+        let pending = mail.activation_pending(&receiver_peer).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].batch, old_batch);
+        assert_eq!(pending[0].host.as_deref(), Some(changed_host.as_str()));
+    }
+    host.shutdown();
 }

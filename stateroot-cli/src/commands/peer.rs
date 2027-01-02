@@ -22,6 +22,11 @@ const WAKE_NOT_CONFIRMED: &str = "Queued for the receiving session. No native wa
 const ACTIVE_READER: &str = "The addressed inbox listener is active. Awaiting a native receipt.";
 const NEXT_READ: &str = "Queued for the addressed session. Awaiting its next hook or inbox read.";
 
+pub(super) const COALESCED_WAKE: &str =
+    "Coalesced with the in-flight activation for this recipient; retained for the next delivery opportunity.";
+pub(super) const SUPPRESSED_WAKE: &str =
+    "Explicit return for this outcome was already handled; no redundant wake.";
+
 fn listener_detail(mail: &Mailbox, peer: &Peer) -> &'static str {
     if has_receiver(mail, peer) {
         ACTIVE_READER
@@ -155,45 +160,127 @@ pub(super) fn native_input(msg: &Message) -> String {
     )
 }
 
-/// A native submit can itself be the model-visible user message. Correlate
-/// it to the retained exchange before issuing a presentation receipt.
-pub(super) fn received_native_input(mail: &Mailbox, peer: &Peer, payload: &Value) -> Result<bool> {
+/// A coalesced activation carries each independent delivery block verbatim.
+/// Single-message input stays byte-identical for existing hosts and fixtures.
+pub(super) fn native_input_batch(messages: &[Message]) -> String {
+    if messages.len() == 1 {
+        return native_input(&messages[0]);
+    }
+    messages
+        .iter()
+        .map(native_input)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn native_prompt_text<'a>(payload: &'a Value, peer: &Peer) -> Option<&'a str> {
     let prompt = &payload["prompt"];
-    let text = prompt
+    prompt
         .as_str()
         .or_else(|| match prompt.as_array()?.as_slice() {
             [part] if peer.harness == "kimi" && part["type"] == "text" => part["text"].as_str(),
             _ => None,
-        });
-    let Some(prompt) = text else {
+        })
+}
+
+fn native_delivery_blocks(prompt: &str) -> Option<Vec<&str>> {
+    if !prompt.starts_with("StateRoot peer delivery ") {
+        return None;
+    }
+    let mut blocks = Vec::new();
+    let mut rest = prompt;
+    loop {
+        let next = rest[1..]
+            .find("\n\nStateRoot peer delivery ")
+            .map(|index| index + 1);
+        match next {
+            Some(position) => {
+                blocks.push(&rest[..position]);
+                rest = &rest[position + 2..];
+            }
+            None => {
+                blocks.push(rest);
+                break;
+            }
+        }
+    }
+    Some(blocks)
+}
+
+pub(super) fn received_native_threads(payload: &Value, peer: &Peer) -> Vec<String> {
+    let Some(prompt) = native_prompt_text(payload, peer) else {
+        return Vec::new();
+    };
+    let Some(blocks) = native_delivery_blocks(prompt) else {
+        return Vec::new();
+    };
+    blocks
+        .into_iter()
+        .filter_map(|block| {
+            let header = block
+                .lines()
+                .next()?
+                .strip_prefix("StateRoot peer delivery ")?;
+            let (thread, to) = header.split_once(" for ")?;
+            (to == peer.address).then(|| thread.to_owned())
+        })
+        .collect()
+}
+
+/// A native submit can itself be the model-visible user message. Correlate
+/// it to the retained exchange before issuing a presentation receipt. A
+/// coalesced prompt proves presentation only for blocks whose exact retained
+/// text matches; edited or truncated blocks stay pending.
+pub(super) fn received_native_input(mail: &Mailbox, peer: &Peer, payload: &Value) -> Result<bool> {
+    let Some(prompt) = native_prompt_text(payload, peer) else {
         return Ok(false);
     };
-    let Some(header) = prompt
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix("StateRoot peer delivery "))
-    else {
+    let Some(blocks) = native_delivery_blocks(prompt) else {
         return Ok(false);
     };
-    let Some((thread, to)) = header.split_once(" for ") else {
-        return Ok(false);
-    };
-    if to != peer.address {
+    let mut recognized = true;
+    let mut matched = Vec::new();
+    for block in blocks {
+        let Some(header) = block
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("StateRoot peer delivery "))
+        else {
+            recognized = false;
+            continue;
+        };
+        let Some((thread, to)) = header.split_once(" for ") else {
+            recognized = false;
+            continue;
+        };
+        if to != peer.address {
+            recognized = false;
+            continue;
+        }
+        let exchange = mail.thread(thread)?;
+        let leg = if exchange.question.message.to == to {
+            exchange.question
+        } else if let Some(reply) = exchange.reply.filter(|r| r.message.to == to) {
+            reply
+        } else {
+            recognized = false;
+            continue;
+        };
+        if native_input(&leg.message) != block {
+            recognized = false;
+            continue;
+        }
+        matched.push((thread.to_owned(), leg.presented));
+    }
+    if !recognized {
+        // The prompt looks like our delivery envelope but one block was
+        // altered or incomplete. Keep all unproven mail pending.
         return Ok(false);
     }
-    let exchange = mail.thread(thread)?;
-    let leg = if exchange.question.message.to == to {
-        exchange.question
-    } else if let Some(reply) = exchange.reply.filter(|r| r.message.to == to) {
-        reply
-    } else {
-        return Ok(false);
-    };
-    if native_input(&leg.message) != prompt {
-        return Ok(false);
-    }
-    if !leg.presented {
-        mail.acknowledge(peer, thread)?;
+    for (thread, presented) in matched {
+        if !presented {
+            mail.acknowledge(peer, &thread)?;
+        }
     }
     Ok(true)
 }
@@ -424,43 +511,102 @@ fn has_receiver(mail: &Mailbox, peer: &Peer) -> bool {
             })
 }
 
+fn pending_for_wake(mail: &Mailbox, recipient: &Peer) -> Result<Vec<Message>> {
+    let mut steers = Vec::new();
+    let mut ordinary = Vec::new();
+    for message in mail.inbox(recipient, usize::MAX)? {
+        if mail.wake_suppressed(&message)?.is_some() {
+            continue;
+        }
+        let Ok(delivery) = mail.delivery(&message) else {
+            continue;
+        };
+        if delivery.presented || delivery.native.is_some() || delivery.state != "queued" {
+            continue;
+        }
+        if message.mode == DeliveryMode::Steer {
+            steers.push(message);
+        } else {
+            ordinary.push(message);
+        }
+    }
+    let mut pending = steers;
+    pending.truncate(stateroot_core::peers::MAX_BATCH_MESSAGES);
+    let remaining = stateroot_core::peers::MAX_BATCH_MESSAGES.saturating_sub(pending.len());
+    pending.extend(ordinary.into_iter().take(remaining));
+    Ok(pending)
+}
+
 pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'static str>> {
     let recipient = mail.resolve_recipient(&msg.to)?;
     if recipient.harness == "codebuddy" {
-        return codebuddy::wake(mail, &recipient, msg).await;
+        let pending = pending_for_wake(mail, &recipient)?;
+        if pending.is_empty() {
+            if mail.wake_suppressed(msg)?.is_some() {
+                return Ok(Some(SUPPRESSED_WAKE));
+            }
+            return Ok(None);
+        }
+        return codebuddy::wake_batch(mail, &recipient, &pending).await;
     }
     if recipient.harness == "claude" {
+        if mail.wake_suppressed(msg)?.is_some() {
+            let pending = pending_for_wake(mail, &recipient)?;
+            let Some(first) = pending.first() else {
+                return Ok(Some(SUPPRESSED_WAKE));
+            };
+            return Ok(
+                super::peer_claude::signal(mail, first)?.or_else(|| hook_delivery_detail("claude"))
+            );
+        }
         return Ok(
             super::peer_claude::signal(mail, msg)?.or_else(|| hook_delivery_detail("claude"))
         );
     }
     if !matches!(recipient.harness.as_str(), "codex" | "kimi") {
+        if pending_for_wake(mail, &recipient)?.is_empty() && mail.wake_suppressed(msg)?.is_some() {
+            return Ok(Some(SUPPRESSED_WAKE));
+        }
         return Ok(Some(listener_detail(mail, &recipient)));
     }
-    let Some(_guard) = mail.try_dispatch(msg)? else {
+    let Some(_guard) = mail.try_peer_wake(&recipient)? else {
         return Ok(Some(
-            "A receiver is processing this message. Check its presentation receipt.",
+            "Another sender is checking native wake for this session. The message is retained.",
         ));
     };
+    let pending = pending_for_wake(mail, &recipient)?;
+    let has_activations = !mail.activation_pending(&recipient)?.is_empty();
+    if pending.is_empty() && !has_activations {
+        if mail.wake_suppressed(msg)?.is_some() {
+            return Ok(Some(SUPPRESSED_WAKE));
+        }
+        return Ok(None);
+    }
     #[cfg(unix)]
-    if let Some(receipt) = super::peer_codex::wake(mail, msg).await? {
+    if let Some(receipt) = super::peer_codex::wake_batch(mail, &recipient, &pending).await? {
         return Ok(Some(receipt));
     }
-    super::peer_kimi_web::wake(mail, msg).await
+    super::peer_kimi_web::wake_batch(mail, &recipient, &pending).await
 }
 
-async fn wake_receipt(mail: &Mailbox, msg: &Message, allow_reopen: bool) -> String {
+pub(crate) async fn wake_receipt(mail: &Mailbox, msg: &Message, allow_reopen: bool) -> String {
     let native = wake(mail, msg).await.map(|v| v.map(str::to_owned));
-    let result =
-        if allow_reopen && !matches!(native, Ok(Some(ref detail)) if detail == ACTIVE_READER) {
-            match reopen::try_start(mail, msg) {
-                Ok(Some(detail)) => Ok(Some(detail)),
-                Ok(None) => native,
-                Err(error) => Err(error),
-            }
-        } else {
-            native
-        };
+    let skip_reopen = matches!(
+        native,
+        Ok(Some(ref detail))
+            if detail == ACTIVE_READER
+                || detail == COALESCED_WAKE
+                || detail == SUPPRESSED_WAKE
+    );
+    let result = if allow_reopen && !skip_reopen {
+        match reopen::try_start(mail, msg) {
+            Ok(Some(detail)) => Ok(Some(detail)),
+            Ok(None) => native,
+            Err(error) => Err(error),
+        }
+    } else {
+        native
+    };
     let report = match result {
         Ok(Some(receipt)) => format!("\n{receipt}"),
         Ok(None) => format!("\n{WAKE_NOT_CONFIRMED}"),
@@ -534,6 +680,7 @@ async fn recover(project: &Path) -> Result<()> {
             if delivery.state == "queued"
                 || (matches!(peer.harness.as_str(), "kimi" | "claude")
                     && delivery.state == "uncertain")
+                || (peer.harness == "codex" && matches!(delivery.state, "accepted" | "uncertain"))
             {
                 // One outstanding admission attempt per recipient per sweep.
                 // Offline routes retain their mail for the next sweep.
@@ -977,6 +1124,17 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
             for (peer, checkout, m) in messages {
                 let notice = notice(&m);
                 let mut item = json!({"thread":m.thread,"kind":m.kind,"from":m.from.address,"to":m.to,"notice":notice,"mode":m.mode,"one_way":m.one_way});
+                if let Ok(delivery) = mail.delivery(&m) {
+                    if let Some(suppressed) = &delivery.wake_suppressed {
+                        item["wake_suppressed"] = suppressed.clone();
+                    }
+                    if let Some(handled) = &delivery.handled {
+                        item["handled"] = handled.clone();
+                    }
+                    if let Some(grouping) = &delivery.grouping {
+                        item["grouping"] = json!(grouping);
+                    }
+                }
                 if let Some(project) = &m.from_project {
                     item["from_project"] = json!(project);
                     item["from"] = json!(project.sender.address);
@@ -1015,11 +1173,11 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
         }
         PeerAction::Ack { thread } => {
             let recipient = own()?;
-            mail.acknowledge(&recipient, &thread)?;
+            let handled = mail.acknowledge_handled(&recipient, &thread)?;
             #[cfg(unix)]
             super::peer_codex::acknowledged(&mail, &recipient, &thread).await;
             print(
-                json!({"thread":thread,"presented":true}),
+                json!({"thread":thread,"presented":true,"handled":true,"handling":handled}),
                 format!("Acknowledged {thread}"),
             )
         }
@@ -1236,6 +1394,176 @@ mod pointer_tests {
         assert!(!mail.delivery(&reply)?.presented);
         mail.acknowledge(&other, &reply.thread)?;
         assert!(mail.delivery(&reply)?.presented);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("project");
+        stateroot_core::local_store::init_skeleton(dir.path(), "test", "test", "owner")
+            .expect("skeleton");
+        stateroot_core::roots::create_root(dir.path(), "cli", "base", None).expect("root");
+        dir
+    }
+
+    #[test]
+    fn native_block_proof_requires_exact_retained_text_and_preserves_pending() -> Result<()> {
+        let dir = project();
+        let mail = Mailbox::open(dir.path())?;
+        let receiver = mail.join("codex", "receiver")?;
+        let sender = mail.join("cursor", "sender")?;
+        let first = mail.ask(&sender, &receiver.address, "first", uuid::Uuid::now_v7())?;
+        let second = mail.ask(&sender, &receiver.address, "second", uuid::Uuid::now_v7())?;
+        let prompt = native_input_batch(&[first.clone(), second.clone()]);
+        let edited = prompt.replacen("second", "changed", 1);
+        assert!(!received_native_input(
+            &mail,
+            &receiver,
+            &json!({"prompt": edited})
+        )?);
+        assert!(!mail.delivery(&first)?.presented);
+        assert!(!mail.delivery(&second)?.presented);
+        assert!(received_native_input(
+            &mail,
+            &receiver,
+            &json!({"prompt": prompt})
+        )?);
+        assert!(mail.delivery(&first)?.presented);
+        assert!(mail.delivery(&second)?.presented);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_wake_prioritizes_steer_after_skipping_admitted_and_bounds_each_class() -> Result<()>
+    {
+        let dir = project();
+        let mail = Mailbox::open(dir.path())?;
+        let receiver = mail.join("codex", "receiver")?;
+        let sender = mail.join("cursor", "sender")?;
+        let mut admitted = Vec::new();
+        for index in 0..16u128 {
+            let message = mail.ask(
+                &sender,
+                &receiver.address,
+                &format!("admitted {index}"),
+                uuid::Uuid::from_u128(1 + index),
+            )?;
+            mail.record_native(
+                &message,
+                "codex",
+                DeliveryMode::Followup,
+                Some("prior-admitted"),
+            )?;
+            admitted.push(message);
+        }
+        let mut ordinary = Vec::new();
+        for index in 0..16u128 {
+            ordinary.push(mail.ask(
+                &sender,
+                &receiver.address,
+                &format!("ordinary {index}"),
+                uuid::Uuid::from_u128(100 + index),
+            )?);
+        }
+        let steer = mail.start(
+            &sender,
+            &receiver.address,
+            "urgent correction",
+            uuid::Uuid::from_u128(1000),
+            DeliveryMode::Steer,
+            false,
+        )?;
+        let pending = pending_for_wake(&mail, &receiver)?;
+        assert_eq!(
+            pending.len(),
+            stateroot_core::peers::MAX_BATCH_MESSAGES,
+            "one bounded batch"
+        );
+        assert_eq!(
+            pending[0].thread, steer.thread,
+            "eligible steering must bypass admitted and ordinary mail"
+        );
+        assert!(pending
+            .iter()
+            .all(|message| admitted.iter().all(|old| old.thread != message.thread)));
+        let ordinary_threads = pending[1..]
+            .iter()
+            .map(|message| message.thread.clone())
+            .collect::<Vec<_>>();
+        let expected = ordinary[..pending.len() - 1]
+            .iter()
+            .map(|message| message.thread.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ordinary_threads, expected,
+            "ordinary mail keeps its delivery order within the bounded batch"
+        );
+        assert_eq!(mail.inbox(&receiver, usize::MAX)?.len(), 33);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn suppressed_wake_creates_no_activation_request() -> Result<()> {
+        let dir = project();
+        let mail = Mailbox::open(dir.path())?;
+        let receiver = mail.join("codex", "receiver")?;
+        let sender = mail.join("cursor", "sender")?;
+        let message = mail.ask(
+            &sender,
+            &receiver.address,
+            "same outcome",
+            uuid::Uuid::now_v7(),
+        )?;
+        mail.suppress_wake(
+            &message,
+            &json!({"schema":"stateroot.peer.wake_suppressed.v1",
+                    "reason":"explicit_return_already_handled"}),
+        )?;
+        assert_eq!(wake(&mail, &message).await?, Some(SUPPRESSED_WAKE));
+        let activations = mail
+            .pending_dir(&receiver)?
+            .parent()
+            .unwrap()
+            .join("activations");
+        assert!(
+            !activations.exists() || std::fs::read_dir(activations)?.next().is_none(),
+            "suppression must not request a native activation"
+        );
+        assert!(!mail.delivery(&message)?.presented);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn codebuddy_recipient_wake_guard_retains_mail_during_a_race() -> Result<()> {
+        let dir = project();
+        let mail = Mailbox::open(dir.path())?;
+        let receiver = mail.join("codebuddy", "receiver")?;
+        let sender = mail.join("cursor", "sender")?;
+        let message = mail.ask(
+            &sender,
+            &receiver.address,
+            "race follow-up",
+            uuid::Uuid::now_v7(),
+        )?;
+        let guard = mail
+            .try_peer_wake(&receiver)?
+            .context("peer wake guard available in fixture")?;
+        let detail = wake(&mail, &message).await?;
+        assert_eq!(
+            detail,
+            Some(
+                "Another sender is checking native wake for this session. The message is retained."
+            )
+        );
+        drop(guard);
+        let delivery = mail.delivery(&message)?;
+        assert!(!delivery.presented);
+        assert!(delivery.native.is_none());
+        assert_eq!(mail.inbox(&receiver, 10)?.len(), 1);
         Ok(())
     }
 }

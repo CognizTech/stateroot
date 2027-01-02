@@ -7,6 +7,7 @@ use stateroot_core::skill_federation::HarnessEntry;
 use crate::cli::DelegateArgs;
 
 pub(crate) const RUNTIME_SCHEMA: &str = "stateroot.delegation-runtime.v1";
+pub(crate) const COORDINATION_SCHEMA: &str = "stateroot.delegation-coordination.v1";
 const INSPECTION_SCHEMA: &str = "stateroot.delegation-runtime-inspection.v1";
 const AUDIT_SCHEMA: &str = "stateroot.delegation-runtime-audit.v1";
 
@@ -1065,6 +1066,76 @@ pub(crate) fn inspect_record(record: &Value) -> Value {
     })
 }
 
+/// Compact decision support beside the raw record: which selector addresses
+/// this attempt, whether the existing worker link is verified, the recorded
+/// depth allowance, runtime evidence status and every explicit unknown.
+/// Facts only — the agent chooses its coordination surface.
+pub(crate) fn coordination(record: &Value, worker: &Value) -> Value {
+    let runtime = inspect_record(record);
+    let runtime_status = runtime["status"].as_str().unwrap_or("unknown");
+    let selector = record["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("delegate:{id}"));
+    let address = worker.get("address").and_then(Value::as_str);
+    let worker_reason = worker
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("no verified worker address available");
+    let worker_link = json!({
+        "status": if address.is_some() { "verified" } else { "unknown" },
+        "address": address,
+        "reason": if address.is_some() { Value::Null } else { json!(worker_reason) },
+    });
+    let depth = match (
+        record["worker_depth"].as_u64(),
+        record["max_depth"].as_u64(),
+    ) {
+        (Some(worker_depth), Some(max_depth)) => json!({
+            "worker_depth": worker_depth,
+            "max_depth": max_depth,
+            "remaining": max_depth.saturating_sub(worker_depth),
+        }),
+        _ => Value::Null,
+    };
+    let mut unknowns = Vec::new();
+    if address.is_none() {
+        unknowns.push(format!("worker link unknown: {worker_reason}"));
+    }
+    if depth.is_null() {
+        unknowns.push(
+            "delegation depth allowance is unknown (older record omits worker_depth/max_depth)"
+                .to_string(),
+        );
+    }
+    if record["attempt"].as_u64().is_none() {
+        unknowns.push(
+            "delegation attempt identity is unknown (older record omits attempt)".to_string(),
+        );
+    }
+    match runtime_status {
+        "unknown" => unknowns.push(format!(
+            "runtime evidence unknown: {}",
+            runtime["reason"]
+                .as_str()
+                .unwrap_or("runtime evidence unavailable")
+        )),
+        "mismatch" => unknowns.push(
+            "recorded launch observation differs from requested runtime; do not rely on results as the requested selection"
+                .to_string(),
+        ),
+        _ => {}
+    }
+    json!({
+        "schema_version": COORDINATION_SCHEMA,
+        "selector": selector,
+        "worker_link": worker_link,
+        "depth": depth,
+        "runtime_status": runtime_status,
+        "unknowns": unknowns,
+    })
+}
+
 pub(crate) fn summary_line(inspection: &Value) -> String {
     match inspection["status"].as_str().unwrap_or("unknown") {
         "mismatch" => {
@@ -1321,5 +1392,89 @@ mod tests {
                 .get("runtime")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn coordination_reports_verified_worker_link_and_depth() {
+        let record = json!({
+            "id": "worker-a",
+            "attempt": 2,
+            "worker_depth": 1,
+            "max_depth": 2,
+            "remaining": 1,
+            "harness": "claude"
+        });
+        let worker = json!({
+            "address": "abc123",
+            "session": "native-a",
+            "fork": null,
+            "source": "launch",
+            "route": "native queue"
+        });
+        let report = coordination(&record, &worker);
+        assert_eq!(report["schema_version"], COORDINATION_SCHEMA);
+        assert_eq!(report["selector"], "delegate:worker-a");
+        assert_eq!(report["worker_link"]["status"], "verified");
+        assert_eq!(report["worker_link"]["address"], "abc123");
+        assert_eq!(report["worker_link"]["reason"], Value::Null);
+        assert_eq!(report["depth"]["remaining"], 1);
+        assert_eq!(report["runtime_status"], "unknown");
+        let unknowns = report["unknowns"].as_array().unwrap();
+        assert!(unknowns.iter().any(|n| n
+            .as_str()
+            .unwrap_or("")
+            .contains("runtime evidence unknown")));
+        assert!(!unknowns
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").contains("worker link unknown")));
+    }
+
+    #[test]
+    fn coordination_makes_older_unknowns_explicit() {
+        let record = json!({"harness": "claude"});
+        let worker = json!({"reason": "no native session observed for this attempt"});
+        let report = coordination(&record, &worker);
+        assert_eq!(report["selector"], Value::Null);
+        assert_eq!(report["worker_link"]["status"], "unknown");
+        assert_eq!(report["worker_link"]["address"], Value::Null);
+        assert_eq!(report["depth"], Value::Null);
+        let unknowns = report["unknowns"].as_array().unwrap();
+        for needle in [
+            "worker link unknown: no native session observed for this attempt",
+            "depth allowance is unknown",
+            "attempt identity is unknown",
+            "runtime evidence unknown",
+        ] {
+            assert!(
+                unknowns
+                    .iter()
+                    .any(|n| n.as_str().unwrap_or("").contains(needle)),
+                "missing {needle}: {report}"
+            );
+        }
+    }
+
+    #[test]
+    fn coordination_surfaces_runtime_mismatch_as_an_unknown() {
+        let record = json!({
+            "id": "mismatch",
+            "attempt": 1,
+            "worker_depth": 1,
+            "max_depth": 4,
+            "harness": "claude",
+            "runtime": {
+                "schema_version": RUNTIME_SCHEMA,
+                "requested": {"model": "expected", "provider": null, "reasoning": null},
+                "observed": {"applied": [{"option": "model", "value": "other"}]},
+                "adapter": {"harness": "claude", "evidence_id": "claude/2.1.337"}
+            }
+        });
+        let report = coordination(&record, &json!({"address": "peer-a"}));
+        assert_eq!(report["runtime_status"], "mismatch");
+        assert!(report["unknowns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").contains("do not rely")));
     }
 }

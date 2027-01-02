@@ -1886,6 +1886,42 @@ printf '{"session_id":"worker-abc","hook_event_name":"SessionStart"}' | "$TEST_C
         .success();
     let data: serde_json::Value = serde_json::from_slice(&status.get_output().stdout).unwrap();
     assert_eq!(data["worker"]["session"], "worker-abc", "{data}");
+    assert_eq!(
+        data["coordination"]["schema_version"],
+        "stateroot.delegation-coordination.v1"
+    );
+    assert_eq!(data["coordination"]["selector"], "delegate:ab-worker");
+    assert_eq!(data["coordination"]["worker_link"]["status"], "verified");
+    assert_eq!(
+        data["coordination"]["worker_link"]["address"],
+        data["worker"]["address"]
+    );
+    assert!(data["coordination"]["worker_link"]["reason"].is_null());
+    assert_eq!(data["coordination"]["depth"]["worker_depth"], 1);
+    assert_eq!(data["coordination"]["depth"]["remaining"], 3);
+    assert!(!data["coordination"]["unknowns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|note| note.as_str().unwrap_or("").contains("worker link unknown")));
+    let listed = cli()
+        .args(["delegate", "list", "--json"])
+        .assert()
+        .success();
+    let listed: serde_json::Value = serde_json::from_slice(&listed.get_output().stdout).unwrap();
+    let row = listed["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "ab-worker")
+        .expect("worker row");
+    assert_eq!(row["worker_link"]["status"], "verified");
+    assert_eq!(row["worker_link"]["address"], data["worker"]["address"]);
+    assert!(listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|session| session["address"] != data["worker"]["address"]));
     let worker = mail
         .resolve_recipient(data["worker"]["address"].as_str().unwrap())
         .unwrap();
@@ -2489,6 +2525,634 @@ fn status_surfaces_recorded_model_mismatch_and_rejects_stale_runtime_evidence() 
         .as_str()
         .unwrap_or("")
         .contains("older record"));
+}
+
+#[cfg(unix)]
+#[test]
+fn delegation_reporting_makes_unknown_worker_links_explicit() {
+    use stateroot_core::peers::Mailbox;
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    init_project(config.path(), user.path(), project.path());
+    let mail = Mailbox::open(project.path()).unwrap();
+    let dir = delegations(project.path());
+    std::fs::create_dir_all(&dir).unwrap();
+    let unobserved = uuid::Uuid::new_v4();
+    let ambiguous = uuid::Uuid::new_v4();
+    for (id, launch, task) in [
+        ("unobserved-link", unobserved, "unobserved worker"),
+        ("ambiguous-link", ambiguous, "ambiguous worker"),
+    ] {
+        let record = serde_json::json!({
+            "schema_version": "stateroot.delegation.v2",
+            "id": id,
+            "attempt": 1,
+            "harness": "claude",
+            "task": task,
+            "worker_launch": launch.to_string(),
+            "status": "running"
+        });
+        std::fs::write(dir.join(format!("{id}.json")), record.to_string()).unwrap();
+    }
+    let ambiguous_path = mail.worker_path(ambiguous);
+    std::fs::create_dir_all(ambiguous_path.parent().unwrap()).unwrap();
+    std::fs::write(ambiguous_path, "null").unwrap();
+    let cli = || stateroot(config.path(), user.path(), project.path());
+
+    let list = cli()
+        .args(["delegate", "list", "--json"])
+        .assert()
+        .success();
+    let list: serde_json::Value = serde_json::from_slice(&list.get_output().stdout).unwrap();
+    let row = |id: &str| {
+        list["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("missing row {id}: {list}"))
+    };
+    let unobserved_row = row("unobserved-link");
+    assert_eq!(unobserved_row["worker_link"]["status"], "unknown");
+    assert!(unobserved_row["worker_link"]["address"].is_null());
+    assert!(unobserved_row["worker_link"]["reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("no native session observed"));
+    let ambiguous_row = row("ambiguous-link");
+    assert_eq!(ambiguous_row["worker_link"]["status"], "unknown");
+    assert!(ambiguous_row["worker_link"]["address"].is_null());
+    assert!(ambiguous_row["worker_link"]["reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("multiple native sessions"));
+
+    let status = cli()
+        .args(["delegate", "status", "unobserved-link", "--json"])
+        .assert()
+        .success();
+    let data: serde_json::Value = serde_json::from_slice(&status.get_output().stdout).unwrap();
+    assert_eq!(data["coordination"]["selector"], "delegate:unobserved-link");
+    assert_eq!(data["coordination"]["worker_link"]["status"], "unknown");
+    assert!(data["coordination"]["worker_link"]["address"].is_null());
+    assert!(data["coordination"]["depth"].is_null());
+    let unknowns = data["coordination"]["unknowns"].as_array().unwrap();
+    for needle in [
+        "worker link unknown",
+        "depth allowance is unknown",
+        "runtime evidence unknown",
+    ] {
+        assert!(
+            unknowns
+                .iter()
+                .any(|note| note.as_str().unwrap_or("").contains(needle)),
+            "missing {needle}: {data}"
+        );
+    }
+
+    let status = cli()
+        .args(["delegate", "status", "ambiguous-link", "--json"])
+        .assert()
+        .success();
+    let data: serde_json::Value = serde_json::from_slice(&status.get_output().stdout).unwrap();
+    assert_eq!(data["coordination"]["worker_link"]["status"], "unknown");
+    assert!(data["coordination"]["worker_link"]["reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("multiple native sessions"));
+
+    let legacy = serde_json::json!({
+        "schema_version": "stateroot.delegation.v1",
+        "id": "legacy-no-link",
+        "ts": "2026-08-26T00:00:00Z",
+        "depth": 0,
+        "harness": "claude",
+        "task": "legacy task",
+        "command": "claude",
+        "status": "running",
+        "pid": 4_000_000u32,
+        "log": ".stateroot/delegations/legacy-no-link.log"
+    });
+    std::fs::write(dir.join("legacy-no-link.json"), legacy.to_string()).unwrap();
+    let status = cli()
+        .args(["delegate", "status", "legacy-no-link", "--json"])
+        .assert()
+        .success();
+    let data: serde_json::Value = serde_json::from_slice(&status.get_output().stdout).unwrap();
+    assert_eq!(data["coordination"]["worker_link"]["status"], "unknown");
+    assert!(data["worker"]["reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("legacy delegation"));
+    let unknowns = data["coordination"]["unknowns"].as_array().unwrap();
+    for needle in [
+        "worker link unknown",
+        "depth allowance is unknown",
+        "attempt identity is unknown",
+    ] {
+        assert!(
+            unknowns
+                .iter()
+                .any(|note| note.as_str().unwrap_or("").contains(needle)),
+            "missing {needle}: {data}"
+        );
+    }
+    let text = cli()
+        .args(["delegate", "status", "legacy-no-link"])
+        .assert()
+        .success();
+    let text = String::from_utf8(text.get_output().stdout.clone()).unwrap();
+    assert!(text.contains("worker depth: unknown"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn parked_fork_worker_link_agrees_unknown_in_list_and_status() {
+    use stateroot_core::peers::Mailbox;
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path();
+    init_project(config.path(), user.path(), cwd);
+    std::fs::write(cwd.join("seed.txt"), "seed\n").unwrap();
+    let snap = stateroot(config.path(), user.path(), cwd)
+        .args(["snap", "--reason", "base"])
+        .assert()
+        .success();
+    let snap_text = String::from_utf8(snap.get_output().stdout.clone()).unwrap();
+    let root = snap_text
+        .split_whitespace()
+        .find(|token| token.len() >= 12 && token.chars().all(|ch| ch.is_ascii_hexdigit()))
+        .expect("root hash in snap output")
+        .to_string();
+    let fork_parent = tempfile::tempdir().unwrap();
+    let worktree = fork_parent.path().join("checkout");
+    stateroot(config.path(), user.path(), cwd)
+        .args([
+            "fork",
+            &root,
+            "--name",
+            "parked-fork",
+            "--worktree",
+            &worktree.to_string_lossy(),
+        ])
+        .assert()
+        .success();
+    let (_bin, path) = fake_isolated_bin(&[(
+        "claude",
+        r#"#!/bin/sh
+set -eu
+printf '{"session_id":"parked-worker","hook_event_name":"SessionStart"}' | "$TEST_CLI" hook session_start --harness claude-code
+"#,
+    )]);
+    let cli = || stateroot(config.path(), user.path(), cwd);
+    cli()
+        .env("PATH", &path)
+        .env("TEST_CLI", env!("CARGO_BIN_EXE_stateroot"))
+        .args([
+            "delegate",
+            "--to",
+            "claude",
+            "--task",
+            "parked fork worker",
+            "--worktree",
+            &worktree.to_string_lossy(),
+            "--key",
+            "parked-link",
+        ])
+        .assert()
+        .success();
+    let record = wait_for_outcome(cwd, 40);
+    assert_eq!(record["outcome"], "completed", "{record}");
+    let status = cli()
+        .args(["delegate", "status", "parked-link", "--json"])
+        .assert()
+        .success();
+    let before: serde_json::Value = serde_json::from_slice(&status.get_output().stdout).unwrap();
+    assert_eq!(before["worker"]["session"], "parked-worker", "{before}");
+    assert_eq!(before["coordination"]["worker_link"]["status"], "verified");
+    let address = before["coordination"]["worker_link"]["address"]
+        .as_str()
+        .expect("verified address")
+        .to_owned();
+    assert_eq!(before["worker"]["address"].as_str(), Some(address.as_str()));
+    let listed = cli()
+        .args(["delegate", "list", "--json"])
+        .assert()
+        .success();
+    let before_list: serde_json::Value =
+        serde_json::from_slice(&listed.get_output().stdout).unwrap();
+    let row = |list: &serde_json::Value, section: &str, id: &str| -> serde_json::Value {
+        list[section]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing {section} row {id}: {list}"))
+    };
+    let before_row = row(&before_list, "records", "parked-link");
+    assert_eq!(before_row["worker_link"]["status"], "verified");
+    assert_eq!(
+        before_row["worker_link"]["address"].as_str(),
+        Some(address.as_str())
+    );
+    assert!(before_list["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|session| session["address"] != address.as_str()));
+    // The registration stays usable for routing; only the recorded worker
+    // link loses verified evidence when its checkout is parked.
+    assert_eq!(
+        Mailbox::open(cwd)
+            .unwrap()
+            .resolve_recipient(&address)
+            .unwrap()
+            .fork
+            .as_deref(),
+        Some("parked-fork")
+    );
+
+    cli()
+        .args(["fork", "--park", "parked-fork"])
+        .assert()
+        .success();
+    assert!(!worktree.exists(), "park removes the checkout");
+    let status = cli()
+        .args(["delegate", "status", "parked-link", "--json"])
+        .assert()
+        .success();
+    let after: serde_json::Value = serde_json::from_slice(&status.get_output().stdout).unwrap();
+    assert!(after["worker"]["address"].is_null(), "{after}");
+    assert_eq!(after["worker"]["session"], serde_json::Value::Null);
+    assert_eq!(after["coordination"]["worker_link"]["status"], "unknown");
+    assert!(after["coordination"]["worker_link"]["address"].is_null());
+    let listed = cli()
+        .args(["delegate", "list", "--json"])
+        .assert()
+        .success();
+    let after_list: serde_json::Value =
+        serde_json::from_slice(&listed.get_output().stdout).unwrap();
+    let after_row = row(&after_list, "records", "parked-link");
+    assert_eq!(after_row["worker_link"]["status"], "unknown");
+    assert!(after_row["worker_link"]["address"].is_null());
+    let reason = after_row["worker_link"]["reason"]
+        .as_str()
+        .expect("unknown reason");
+    assert!(!reason.is_empty());
+    assert_eq!(
+        after["coordination"]["worker_link"]["reason"].as_str(),
+        Some(reason),
+        "list and status must agree on the unknown reason"
+    );
+    assert!(reason.contains("checkout"), "unexpected reason: {reason}");
+    for private in [
+        cwd.to_string_lossy().into_owned(),
+        worktree.to_string_lossy().into_owned(),
+    ] {
+        assert!(
+            !reason.contains(&private),
+            "worker link reason leaked a private path: {reason}"
+        );
+    }
+    assert!(
+        after_list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["address"] == address.as_str()),
+        "an unknown link must not hide the registered session: {after_list}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_link_requires_exact_peer_harness_checkout_and_attempt_context() {
+    use serde_json::{json, Value};
+    use stateroot_core::{peers::Mailbox, roots};
+
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path();
+    init_project(config.path(), user.path(), cwd);
+    std::fs::write(cwd.join("seed.txt"), "seed\n").unwrap();
+    let (base, _) = roots::create_root(cwd, "test", "base", None).unwrap();
+    roots::fork_root(cwd, &base.id, Some("related-fork"), "test").unwrap();
+    let fork_parent = tempfile::tempdir().unwrap();
+    let fork_path = fork_parent.path().join("checkout");
+    roots::fork_materialize(cwd, "related-fork", &fork_path, None).unwrap();
+
+    let mail = Mailbox::open(cwd).unwrap();
+    let valid_claude = mail.join("claude", "valid-worker").unwrap();
+    let old_claude = mail.join("claude", "retry-old-worker").unwrap();
+    let current_codex = mail.join("codex", "current-worker").unwrap();
+    let independent = mail.join("codex", "independent-session").unwrap();
+    let trunk_claude = mail.join("claude", "trunk-independent").unwrap();
+    let write_link = |launch: uuid::Uuid, address: &Value| {
+        let path = mail.worker_path(launch);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(address).unwrap()).unwrap();
+    };
+    let dir = delegations(cwd);
+    std::fs::create_dir_all(&dir).unwrap();
+    let launch_valid = uuid::Uuid::new_v4();
+    let launch_wrong = uuid::Uuid::new_v4();
+    let launch_unregistered = uuid::Uuid::new_v4();
+    let launch_malformed = uuid::Uuid::new_v4();
+    let launch_corrupt = uuid::Uuid::new_v4();
+    let launch_wrong_fork = uuid::Uuid::new_v4();
+    let launch_current = uuid::Uuid::new_v4();
+    let launch_old = uuid::Uuid::new_v4();
+    for (id, task, launch) in [
+        ("valid-link", "valid worker", launch_valid),
+        ("wrong-harness", "wrong harness peer", launch_wrong),
+        (
+            "unregistered-link",
+            "unregistered address",
+            launch_unregistered,
+        ),
+        ("malformed-link", "selector like link", launch_malformed),
+        ("corrupt-link", "corrupt link record", launch_corrupt),
+    ] {
+        std::fs::write(
+            dir.join(format!("{id}.json")),
+            json!({
+                "schema_version": "stateroot.delegation.v2",
+                "id": id,
+                "attempt": 1,
+                "harness": "claude",
+                "task": task,
+                "worker_launch": launch.to_string(),
+                "status": "completed",
+                "outcome": "completed"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        dir.join("wrong-fork.json"),
+        json!({
+            "schema_version": "stateroot.delegation.v2",
+            "id": "wrong-fork",
+            "attempt": 1,
+            "harness": "claude",
+            "task": "missing fork checkout",
+            "fork_id": "missing-fork",
+            "worker_launch": launch_wrong_fork.to_string(),
+            "status": "completed",
+            "outcome": "completed"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("retry-link.json"),
+        json!({
+            "schema_version": "stateroot.delegation.v2",
+            "id": "retry-link",
+            "attempt": 2,
+            "harness": "codex",
+            "task": "retried worker",
+            "worker_launch": launch_current.to_string(),
+            "status": "completed",
+            "outcome": "completed",
+            "retries": [{
+                "attempt": 1,
+                "harness": "claude",
+                "worker_launch": launch_old.to_string(),
+                "outcome": "failed"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("fork-owner.json"),
+        json!({
+            "schema_version": "stateroot.delegation.v2",
+            "id": "fork-owner",
+            "attempt": 1,
+            "harness": "claude",
+            "task": "fork owner row",
+            "fork_id": "related-fork",
+            "status": "completed",
+            "outcome": "completed"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    write_link(launch_valid, &json!(valid_claude.address));
+    write_link(launch_wrong, &json!(independent.address));
+    write_link(
+        launch_unregistered,
+        &json!("00000000000000000000000000000000"),
+    );
+    write_link(launch_malformed, &json!("fork:related-fork"));
+    write_link(launch_corrupt, &json!("ignored"));
+    write_link(launch_wrong_fork, &json!(independent.address));
+    write_link(launch_current, &json!(current_codex.address));
+    write_link(launch_old, &json!(old_claude.address));
+    let corrupt_path = mail.worker_path(launch_corrupt);
+    std::fs::write(&corrupt_path, b"{broken").unwrap();
+
+    let fork_mail = Mailbox::open(&fork_path).unwrap();
+    let fork_peer = fork_mail.join("claude", "fork-worker").unwrap();
+    let launch_fork_valid = uuid::Uuid::new_v4();
+    let launch_fork_wrong = uuid::Uuid::new_v4();
+    write_link(launch_fork_valid, &json!(fork_peer.address));
+    write_link(launch_fork_wrong, &json!(trunk_claude.address));
+    let fork_dir = fork_path.join(".stateroot/delegations");
+    std::fs::create_dir_all(&fork_dir).unwrap();
+    for (id, task, launch) in [
+        (
+            "fork-child-valid",
+            "valid related fork worker",
+            launch_fork_valid,
+        ),
+        (
+            "fork-child-wrong",
+            "trunk peer on fork row",
+            launch_fork_wrong,
+        ),
+    ] {
+        std::fs::write(
+            fork_dir.join(format!("{id}.json")),
+            json!({
+                "schema_version": "stateroot.delegation.v2",
+                "id": id,
+                "attempt": 1,
+                "harness": "claude",
+                "task": task,
+                "caller_fork": "related-fork",
+                "fork_id": "related-fork",
+                "worker_launch": launch.to_string(),
+                "status": "completed",
+                "outcome": "completed"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    let cli = || stateroot(config.path(), user.path(), cwd);
+    let listed = cli()
+        .args(["delegate", "list", "--json"])
+        .assert()
+        .success();
+    let list: Value = serde_json::from_slice(&listed.get_output().stdout).unwrap();
+    let row = |section: &str, id: &str| -> Value {
+        list[section]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing {section} row {id}: {list}"))
+    };
+    let valid = row("records", "valid-link");
+    assert_eq!(valid["worker_link"]["status"], "verified", "{valid}");
+    assert_eq!(
+        valid["worker_link"]["address"].as_str(),
+        Some(valid_claude.address.as_str())
+    );
+    let retry = row("records", "retry-link");
+    assert_eq!(retry["worker_link"]["status"], "verified", "{retry}");
+    assert_eq!(
+        retry["worker_link"]["address"].as_str(),
+        Some(current_codex.address.as_str())
+    );
+    let retries = retry["retries"].as_array().unwrap();
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0]["worker_link"]["status"], "verified", "{retry}");
+    assert_eq!(
+        retries[0]["worker_link"]["address"].as_str(),
+        Some(old_claude.address.as_str())
+    );
+    let related_valid = row("related", "fork-child-valid");
+    assert_eq!(
+        related_valid["worker_link"]["status"], "verified",
+        "{related_valid}"
+    );
+    assert_eq!(
+        related_valid["worker_link"]["address"].as_str(),
+        Some(fork_peer.address.as_str())
+    );
+    let expected_unknowns = [
+        (
+            "records",
+            "wrong-harness",
+            "worker identity or checkout changed",
+        ),
+        ("records", "unregistered-link", "not a registered peer"),
+        ("records", "malformed-link", "not a native session address"),
+        ("records", "corrupt-link", "not valid JSON"),
+        (
+            "records",
+            "wrong-fork",
+            "no longer matches the recorded fork",
+        ),
+        (
+            "related",
+            "fork-child-wrong",
+            "worker identity or checkout changed",
+        ),
+    ];
+    let private_paths = [
+        cwd.to_string_lossy().into_owned(),
+        fork_path.to_string_lossy().into_owned(),
+    ];
+    for (section, id, needle) in expected_unknowns {
+        let unknown = row(section, id);
+        assert_eq!(
+            unknown["worker_link"]["status"], "unknown",
+            "{id}: {unknown}"
+        );
+        assert!(
+            unknown["worker_link"]["address"].is_null(),
+            "{id}: {unknown}"
+        );
+        let reason = unknown["worker_link"]["reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains(needle),
+            "{id} reason {reason:?} missing {needle}"
+        );
+        for private in &private_paths {
+            assert!(
+                !reason.contains(private),
+                "{id} reason leaked a private path: {reason}"
+            );
+        }
+    }
+    let sessions = list["sessions"].as_array().unwrap();
+    let visible = |address: &str| sessions.iter().any(|session| session["address"] == address);
+    assert!(
+        visible(&independent.address),
+        "independent session hidden: {list}"
+    );
+    assert!(
+        visible(&trunk_claude.address),
+        "wrong-checkout link hid independent session: {list}"
+    );
+    for linked in [
+        &valid_claude.address,
+        &old_claude.address,
+        &current_codex.address,
+        &fork_peer.address,
+    ] {
+        assert!(
+            !visible(linked),
+            "verified link was not collected: {linked}"
+        );
+    }
+
+    let status = |cwd: &Path, id: &str| -> Value {
+        let output = stateroot(config.path(), user.path(), cwd)
+            .args(["delegate", "status", id, "--json"])
+            .assert()
+            .success();
+        serde_json::from_slice(&output.get_output().stdout).unwrap()
+    };
+    let valid_status = status(cwd, "valid-link");
+    assert_eq!(
+        valid_status["coordination"]["worker_link"]["status"],
+        "verified"
+    );
+    assert_eq!(
+        valid_status["coordination"]["worker_link"]["address"].as_str(),
+        Some(valid_claude.address.as_str())
+    );
+    let retry_status = status(cwd, "retry-link");
+    assert_eq!(
+        retry_status["coordination"]["worker_link"]["status"],
+        "verified"
+    );
+    assert_eq!(
+        retry_status["coordination"]["worker_link"]["address"].as_str(),
+        Some(current_codex.address.as_str())
+    );
+    let wrong_status = status(cwd, "wrong-harness");
+    assert!(wrong_status["worker"]["address"].is_null());
+    assert_eq!(
+        wrong_status["coordination"]["worker_link"]["status"],
+        "unknown"
+    );
+    assert!(wrong_status["coordination"]["worker_link"]["address"].is_null());
+    assert_eq!(
+        wrong_status["coordination"]["worker_link"]["reason"],
+        row("records", "wrong-harness")["worker_link"]["reason"]
+    );
+    let fork_status = status(&fork_path, "fork-child-valid");
+    assert_eq!(
+        fork_status["coordination"]["worker_link"]["status"], "verified",
+        "{fork_status}"
+    );
+    assert_eq!(
+        fork_status["coordination"]["worker_link"]["address"].as_str(),
+        Some(fork_peer.address.as_str())
+    );
 }
 
 #[cfg(unix)]

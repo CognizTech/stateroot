@@ -8,12 +8,18 @@ use stateroot_core::{
     peers::Mailbox,
     roots,
 };
-use std::{collections::HashSet, fs, path::Path};
-use uuid::Uuid;
+use std::{collections::HashSet, path::Path};
+
+use super::worker::{LinkEvidence, LinkValidator};
 
 /// A record can be copied as historical state into a fork. Include foreign
 /// rows only from the verified checkout which actually made the reservation.
-fn fork_rows(project: &Path, records: &[Value]) -> Vec<Value> {
+fn fork_rows(
+    project: &Path,
+    records: &[Value],
+    mail: Option<&Mailbox>,
+    validator: &mut LinkValidator,
+) -> Vec<Value> {
     if local_store::fork_context(project).is_some() {
         return Vec::new();
     }
@@ -37,14 +43,44 @@ fn fork_rows(project: &Path, records: &[Value]) -> Vec<Value> {
         }
         for (_, child) in delegation_status::read_records(&path) {
             if child["caller_fork"].as_str() == Some(name) {
-                rows.push(row(&child));
+                rows.push(row(&path, &child, mail, validator));
             }
         }
     }
     rows
 }
 
-fn row(record: &Value) -> Value {
+/// The launch-to-peer binding is optional on older CLI versions. Report the
+/// evidence state so an existing worker is distinguishable from an unlinked
+/// registration; an unknown link never proves the worker is unreachable.
+fn worker_link(
+    origin: &Path,
+    mail: Option<&Mailbox>,
+    record: &Value,
+    attempt: &Value,
+    validator: &mut LinkValidator,
+) -> Value {
+    let unknown =
+        |reason: String| json!({"status": "unknown", "address": Value::Null, "reason": reason});
+    let Some(mail) = mail else {
+        return unknown("peer mailbox unavailable in this checkout".to_string());
+    };
+    match super::worker::verify_attempt_link(origin, mail, validator, record, attempt) {
+        LinkEvidence::Verified(peer) => json!({
+            "status": "verified",
+            "address": peer.address,
+            "reason": Value::Null,
+        }),
+        LinkEvidence::Unknown(reason) => unknown(reason),
+    }
+}
+
+fn row(
+    origin: &Path,
+    record: &Value,
+    mail: Option<&Mailbox>,
+    validator: &mut LinkValidator,
+) -> Value {
     let latest = record["events"].as_array().and_then(|events| events.last());
     let retries: Vec<_> = record["retries"]
         .as_array()
@@ -61,7 +97,8 @@ fn row(record: &Value) -> Value {
                 "ended_at": old["ended_at"],
                 "outcome_root": old["outcome_root"],
                 "harness": old["harness"],
-                "outcome": old["outcome"]
+                "outcome": old["outcome"],
+                "worker_link": worker_link(origin, mail, record, old, validator),
             })
         })
         .collect();
@@ -82,6 +119,7 @@ fn row(record: &Value) -> Value {
         "caller_fork": record["caller_fork"],
         "fork_id": record["fork_id"],
         "plan_id": record["plan_id"],
+        "worker_link": worker_link(origin, mail, record, record, validator),
         "ts": record["ts"],
         "last_event": latest.and_then(|e| e["event"].as_str()),
         "last_activity": latest.and_then(|e| e["ts"].as_str()).or_else(|| record["ended_at"].as_str()).or_else(|| record["ts"].as_str()),
@@ -90,42 +128,39 @@ fn row(record: &Value) -> Value {
     })
 }
 
+fn collect_linked(rows: &[Value], linked: &mut HashSet<String>) {
+    for row in rows {
+        for attempt in std::iter::once(row).chain(row["retries"].as_array().into_iter().flatten()) {
+            if let Some(address) = attempt["worker_link"]["address"].as_str() {
+                linked.insert(address.to_string());
+            }
+        }
+    }
+}
+
 pub(super) fn report(project: &Path) -> Value {
+    let mail = Mailbox::open(project).ok();
+    let mut validator = LinkValidator::default();
     let mut records = Vec::new();
     let mut degraded = Vec::new();
     for entry in delegation_status::read_entries(project) {
         match entry {
-            DelegationEntry::Record(_, record) => records.push(row(&record)),
+            DelegationEntry::Record(_, record) => {
+                records.push(row(project, &record, mail.as_ref(), &mut validator))
+            }
             DelegationEntry::Degraded { path, reason } => degraded.push(json!({
                 "file": path.file_name().unwrap_or_default().to_string_lossy(),
                 "reason": reason
             })),
         }
     }
-    let related = fork_rows(project, &records);
-    // The launch-to-peer binding is optional on older CLI versions.
+    let related = fork_rows(project, &records, mail.as_ref(), &mut validator);
     // Independent registrations are useful context but never proof of work.
     let mut sessions = Vec::new();
-    if let Ok(mail) = Mailbox::open(project) {
+    if let Some(mail) = &mail {
         let mut linked = HashSet::new();
-        for item in records.iter().chain(&related) {
-            for attempt in
-                std::iter::once(item).chain(item["retries"].as_array().into_iter().flatten())
-            {
-                let Some(id) = attempt["worker_launch"]
-                    .as_str()
-                    .and_then(|id| Uuid::parse_str(id).ok())
-                else {
-                    continue;
-                };
-                if let Some(address) = fs::read(mail.worker_path(id))
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
-                {
-                    linked.insert(address);
-                }
-            }
-        }
+        collect_linked(&records, &mut linked);
+        collect_linked(&related, &mut linked);
         sessions = mail.peers().unwrap_or_default();
         sessions.retain(|peer| !linked.contains(&peer.address));
     }

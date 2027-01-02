@@ -93,6 +93,16 @@ restores project files from a saved root.
     servers and local tools, plus named harness health and repair guidance.
     Identity, origin, compatibility and native route come from the CLI;
     unobserved loading and use remain labeled unknown.
+  - **Usage** — open this tab to load a local usage report for the current
+    project. It distinguishes human and peer-initiated turns, model calls,
+    raw/cached/uncached input and output, and peer messages versus native
+    acceptances and presentations. Missing counters stay unlabeled. Exchange
+    totals use uniquely attributable turn deltas; joined multi-delivery turns
+    stay unlabeled rather than guessed. Filters that cannot independently
+    attribute a session leave totals unavailable rather than showing unrelated
+    usage. The view loads only on demand and
+    requires a CLI that provides `stateroot usage`. Older CLIs show an
+    unavailable state instead of zeros.
   - **Lineage** — browse 50 saved roots per page, compare changes, inspect a native diff, restore or fork the work. Comparison selections stay available across pages.
 
 Writes go through the `stateroot` CLI only — the extension never edits

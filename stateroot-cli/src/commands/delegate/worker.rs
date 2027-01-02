@@ -11,12 +11,163 @@ use stateroot_core::{
     roots, safe_io,
 };
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
 pub(crate) const ENV: &str = "STATEROOT_WORKER_LAUNCH";
+
+/// Worker-link evidence for one exact delegation attempt. `Unknown` is missing
+/// or mismatched evidence, never proof the worker is unreachable.
+pub(super) enum LinkEvidence {
+    Verified(Peer),
+    Unknown(String),
+}
+
+/// Per-report cache for exact peer/checkout validation so list reporting does
+/// not rescan registrations or reopen fork storage for every attempt.
+#[derive(Default)]
+pub(super) struct LinkValidator {
+    peers: HashMap<String, Option<Peer>>,
+    checkouts: HashMap<Option<String>, Option<PathBuf>>,
+    forks: HashMap<PathBuf, Option<String>>,
+}
+
+impl LinkValidator {
+    fn exact_peer(&mut self, mail: &Mailbox, address: &str) -> Result<Peer, String> {
+        if let Some(peer) = self.peers.get(address) {
+            return peer.clone().ok_or_else(|| {
+                "recorded worker address is not a registered peer in this project".to_string()
+            });
+        }
+        let peer = mail.resolve_recipient(address).ok();
+        self.peers.insert(address.to_owned(), peer.clone());
+        peer.ok_or_else(|| {
+            "recorded worker address is not a registered peer in this project".to_string()
+        })
+    }
+
+    fn checkout(&mut self, mail: &Mailbox, peer: &Peer) -> Result<PathBuf, String> {
+        let key = peer.fork.clone();
+        if let Some(path) = self.checkouts.get(&key) {
+            return path
+                .clone()
+                .ok_or_else(|| "worker checkout is unavailable".to_string());
+        }
+        let path = mail.checkout(peer).ok();
+        self.checkouts.insert(key, path.clone());
+        path.ok_or_else(|| "worker checkout is unavailable".to_string())
+    }
+
+    fn fork_at(&mut self, checkout: &Path) -> Option<String> {
+        if let Some(fork) = self.forks.get(checkout) {
+            return fork.clone();
+        }
+        let fork = local_store::fork_context(checkout).map(|context| context.fork);
+        self.forks.insert(checkout.to_path_buf(), fork.clone());
+        fork
+    }
+}
+
+fn attempt_field<'a>(record: &'a Value, attempt: &'a Value, key: &str) -> Option<&'a str> {
+    attempt
+        .get(key)
+        .and_then(Value::as_str)
+        .or_else(|| record.get(key).and_then(Value::as_str))
+}
+
+fn exact_address(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn validate_peer(
+    mail: &Mailbox,
+    validator: &mut LinkValidator,
+    peer: &Peer,
+    harness: &str,
+    fork: Option<&str>,
+    checkout: &Path,
+) -> Result<(), String> {
+    if peer.harness != harness || peer.fork.as_deref() != fork {
+        return Err("worker identity or checkout changed".to_string());
+    }
+    let peer_checkout = validator.checkout(mail, peer)?;
+    if !same_directory(&peer_checkout, checkout).unwrap_or(false) {
+        return Err("worker identity or checkout changed".to_string());
+    }
+    Ok(())
+}
+
+/// Validate one attempt's recorded launch link through the exact launch ID,
+/// registered peer address, normalized harness and checkout/fork identity.
+pub(super) fn verify_attempt_link(
+    origin: &Path,
+    mail: &Mailbox,
+    validator: &mut LinkValidator,
+    record: &Value,
+    attempt: &Value,
+) -> LinkEvidence {
+    let Some(launch) = attempt
+        .get("worker_launch")
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok())
+    else {
+        return LinkEvidence::Unknown(
+            "no valid worker launch id recorded for this attempt".to_string(),
+        );
+    };
+    let Some(harness) = attempt_field(record, attempt, "harness") else {
+        return LinkEvidence::Unknown("missing worker harness".to_string());
+    };
+    let harness = harness_identity::normalize(harness);
+    let worktree = attempt_field(record, attempt, "worktree");
+    let checkout = worktree.map_or_else(|| origin.to_path_buf(), |path| origin.join(path));
+    let expected_fork = attempt_field(record, attempt, "fork_id");
+    let fork = validator.fork_at(&checkout);
+    if fork.as_deref() != expected_fork {
+        return LinkEvidence::Unknown(
+            "worker checkout no longer matches the recorded fork".to_string(),
+        );
+    }
+    let bytes = match fs::read(mail.worker_path(launch)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return LinkEvidence::Unknown("no native session observed for this attempt".to_string())
+        }
+        Err(err) => {
+            return LinkEvidence::Unknown(format!("worker link could not be read: {}", err.kind()))
+        }
+    };
+    let address = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::String(address)) if !address.is_empty() => address,
+        Ok(Value::Null) => {
+            return LinkEvidence::Unknown(
+                "multiple native sessions observed; use an independently verified exact address"
+                    .to_string(),
+            )
+        }
+        Ok(_) => {
+            return LinkEvidence::Unknown("worker link is not a native session address".to_string())
+        }
+        Err(_) => return LinkEvidence::Unknown("worker link record is not valid JSON".to_string()),
+    };
+    if !exact_address(&address) {
+        return LinkEvidence::Unknown("worker link is not a native session address".to_string());
+    }
+    let peer = match validator.exact_peer(mail, &address) {
+        Ok(peer) => peer,
+        Err(reason) => return LinkEvidence::Unknown(reason),
+    };
+    match validate_peer(mail, validator, &peer, &harness, fork.as_deref(), &checkout) {
+        Ok(()) => LinkEvidence::Verified(peer),
+        Err(reason) => LinkEvidence::Unknown(reason),
+    }
+}
 
 pub(crate) fn observe(mail: &Mailbox, project: &Path, peer: &Peer) -> Result<()> {
     let Ok(value) = std::env::var(ENV) else {
@@ -222,6 +373,13 @@ pub(super) fn describe(project: &Path, record: &Value) -> Value {
 }
 
 fn identity(project: &Path, mail: &Mailbox, r: &Value) -> Result<(Peer, &'static str)> {
+    if r.get("worker_launch").is_some() {
+        let mut validator = LinkValidator::default();
+        return match verify_attempt_link(project, mail, &mut validator, r, r) {
+            LinkEvidence::Verified(peer) => Ok((peer, "launch")),
+            LinkEvidence::Unknown(reason) => Err(anyhow::anyhow!(reason)),
+        };
+    }
     let checkout = r["worktree"]
         .as_str()
         .map_or_else(|| project.to_owned(), |p| project.join(p));
@@ -232,28 +390,18 @@ fn identity(project: &Path, mail: &Mailbox, r: &Value) -> Result<(Peer, &'static
         fork.as_deref() == r["fork_id"].as_str(),
         "worker checkout no longer matches the recorded fork"
     );
-    let (peer, source) = if let Some(token) = r.get("worker_launch") {
-        let path = mail.worker_path(Uuid::parse_str(token.as_str().context("invalid launch")?)?);
-        let addr: Value = serde_json::from_slice(
-            &fs::read(path).context("no native session observed for this attempt")?,
-        )?;
-        let addr = addr.as_str().context(
-            "multiple native sessions observed; use an independently verified exact address",
-        )?;
-        (mail.resolve_recipient(addr)?, "launch")
-    } else {
-        (
-            legacy(mail, r, &checkout, &harness, fork.as_deref())?,
-            "original Claude task",
-        )
-    };
-    ensure!(
-        peer.harness == harness
-            && peer.fork == fork
-            && same_directory(&mail.checkout(&peer)?, &checkout)?,
-        "worker identity or checkout changed"
-    );
-    Ok((peer, source))
+    let peer = legacy(mail, r, &checkout, &harness, fork.as_deref())?;
+    let mut validator = LinkValidator::default();
+    validate_peer(
+        mail,
+        &mut validator,
+        &peer,
+        &harness,
+        fork.as_deref(),
+        &checkout,
+    )
+    .map_err(|reason| anyhow::anyhow!(reason))?;
+    Ok((peer, "original Claude task"))
 }
 
 fn legacy(

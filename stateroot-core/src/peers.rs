@@ -12,6 +12,11 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Bound one coalesced prompt so a large pending backlog can never grow a
+/// single model activation without limit. Remaining mail stays pending for
+/// the next delivery opportunity; every included message keeps its own row.
+pub const MAX_BATCH_MESSAGES: usize = 16;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Peer {
     pub address: String,
@@ -211,6 +216,47 @@ pub struct NativeReceipt {
     pub native_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GroupingEvidence {
+    pub schema: String,
+    pub batch: String,
+    pub route: String,
+    pub threads: Vec<String>,
+    pub requested_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piggyback_of: Option<String>,
+}
+
+/// Optional delivery grouping and activation evidence. Existing mailboxes and
+/// older readers never require these sidecars; each activation remains tied to
+/// its exact peer, checkout, native session and thread identities.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActivationRecord {
+    pub schema: String,
+    pub batch: String,
+    pub project_id: String,
+    pub peer: String,
+    pub checkout: String,
+    pub harness: String,
+    pub session: String,
+    pub fork: Option<String>,
+    pub route: String,
+    pub mode: String,
+    pub threads: Vec<String>,
+    pub requested_at: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piggyback_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_reason: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Delivery {
     pub message: Message,
@@ -220,6 +266,12 @@ pub struct Delivery {
     pub wake_detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native: Option<NativeReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouping: Option<GroupingEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_suppressed: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handled: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -265,6 +317,11 @@ fn question_recipient(thread: &str) -> io::Result<&str> {
 
 fn invalid_link_id(value: &str) -> bool {
     value.is_empty() || value.len() > 256 || value.chars().any(char::is_control)
+}
+
+pub fn message_digest(message: &Message) -> String {
+    let bytes = serde_json::to_vec(message).unwrap_or_default();
+    format!("{:x}", Sha256::digest(&bytes))
 }
 
 fn invalid_links(links: &Links, thread: &str, kind: Kind) -> bool {
@@ -419,6 +476,38 @@ impl Mailbox {
         thread: &str,
     ) -> io::Result<Option<(safe_io::ResourceMutationGuard, Message)>> {
         self.claim(peer, mode, thread, true)
+    }
+
+    /// Claim every currently eligible pending message for one exact peer in
+    /// delivery order. Each message keeps its own presentation guard and
+    /// receipt; callers acknowledge only what they actually presented.
+    pub fn offer_batch(
+        &self,
+        peer: &Peer,
+        mode: Option<DeliveryMode>,
+    ) -> io::Result<Vec<(safe_io::ResourceMutationGuard, Message)>> {
+        self.offer_batch_where(peer, mode, |_| true)
+    }
+
+    pub fn offer_batch_where(
+        &self,
+        peer: &Peer,
+        mode: Option<DeliveryMode>,
+        include: impl Fn(&Message) -> bool,
+    ) -> io::Result<Vec<(safe_io::ResourceMutationGuard, Message)>> {
+        let mut claimed = Vec::new();
+        for message in self.inbox(peer, usize::MAX)? {
+            if !include(&message) || mode.is_some_and(|wanted| message.mode != wanted) {
+                continue;
+            }
+            if let Some(offer) = self.claim(peer, mode, &message.thread, false)? {
+                claimed.push(offer);
+            }
+            if claimed.len() >= MAX_BATCH_MESSAGES {
+                break;
+            }
+        }
+        Ok(claimed)
     }
 
     fn claim(
@@ -789,6 +878,601 @@ impl Mailbox {
         )
     }
 
+    /// Serialize one native wake decision for an exact peer. Concurrent senders
+    /// to the same peer do not race two inspection/submission paths; the loser
+    /// keeps its durable pending delivery for the next opportunity.
+    pub fn try_peer_wake(&self, peer: &Peer) -> io::Result<Option<safe_io::ResourceMutationGuard>> {
+        safe_io::ResourceMutationGuard::acquire(
+            self.directory_for(&peer.address)?.join("peer-wake"),
+        )
+    }
+
+    fn activation_dir(&self, peer: &Peer) -> io::Result<PathBuf> {
+        Ok(self.directory_for(&peer.address)?.join("activations"))
+    }
+
+    fn activation_record_path(&self, peer: &Peer, batch: &str) -> io::Result<PathBuf> {
+        if batch.is_empty()
+            || batch.len() > 128
+            || !batch
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(io::Error::other("invalid activation identity"));
+        }
+        Ok(self.activation_dir(peer)?.join(format!("{batch}.json")))
+    }
+
+    fn grouping_path(&self, peer: &Peer, thread: &str) -> io::Result<PathBuf> {
+        question_recipient(thread)?;
+        Ok(self
+            .directory_for(&peer.address)?
+            .join(format!("grouping-{thread}.json")))
+    }
+
+    pub fn grouping_for_thread(
+        &self,
+        peer: &Peer,
+        thread: &str,
+    ) -> io::Result<Option<GroupingEvidence>> {
+        read(&self.grouping_path(peer, thread)?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_activation_messages(
+        &self,
+        peer: &Peer,
+        batch: &str,
+        route: &str,
+        messages: &[Message],
+        state: &str,
+        host: Option<&str>,
+        piggyback_of: Option<&str>,
+    ) -> io::Result<ActivationRecord> {
+        let mut modes = messages
+            .iter()
+            .map(|message| message.mode)
+            .collect::<Vec<_>>();
+        modes.sort_by_key(|mode| *mode == DeliveryMode::Steer);
+        modes.dedup();
+        let mode = match modes.as_slice() {
+            [DeliveryMode::Steer] => "steer",
+            [DeliveryMode::Followup] => "followup",
+            [] => "followup",
+            _ => "mixed",
+        };
+        let record = ActivationRecord {
+            schema: "stateroot.peer.activation.v1".into(),
+            batch: batch.to_owned(),
+            project_id: self.project_id.clone(),
+            peer: peer.address.clone(),
+            checkout: self
+                .checkout(peer)
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            harness: peer.harness.clone(),
+            session: peer.session.clone(),
+            fork: peer.fork.clone(),
+            route: route.to_owned(),
+            mode: mode.to_owned(),
+            threads: messages
+                .iter()
+                .map(|message| message.thread.clone())
+                .collect(),
+            requested_at: local_store::now_rfc3339(),
+            state: state.to_owned(),
+            native_id: None,
+            host: host.map(str::to_owned),
+            piggyback_of: piggyback_of.map(str::to_owned),
+            released_at: if matches!(state, "requested" | "accepted") {
+                None
+            } else {
+                Some(local_store::now_rfc3339())
+            },
+            release_reason: match state {
+                "presented" => Some("presented".into()),
+                "failed" => Some("failed".into()),
+                _ => None,
+            },
+        };
+        self.record_activation(peer, &record)?;
+        Ok(record)
+    }
+
+    fn active_activation_dir(&self, peer: &Peer) -> io::Result<PathBuf> {
+        Ok(self.activation_dir(peer)?.join("active"))
+    }
+
+    fn active_activation_path(&self, peer: &Peer, batch: &str) -> io::Result<PathBuf> {
+        let _ = self.activation_record_path(peer, batch)?;
+        Ok(self
+            .active_activation_dir(peer)?
+            .join(format!("{batch}.json")))
+    }
+
+    fn refresh_legacy_active(&self, dir: &Path, peer: &Peer) -> io::Result<()> {
+        let legacy = dir.join("active-activation.json");
+        let active_dir = self.active_activation_dir(peer)?;
+        let mut records = Vec::new();
+        for entry in fs::read_dir(&active_dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            if let Some(record) = read::<ActivationRecord>(&path)? {
+                if matches!(record.state.as_str(), "requested" | "accepted") {
+                    records.push(record);
+                }
+            }
+        }
+        records.sort_by(|a, b| {
+            a.requested_at
+                .cmp(&b.requested_at)
+                .then_with(|| a.batch.cmp(&b.batch))
+        });
+        match records.first() {
+            Some(record) => safe_io::atomic_replace_json(&legacy, &serde_json::to_value(record)?)?,
+            None => {
+                let _ = fs::remove_file(legacy);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record_activation(&self, peer: &Peer, record: &ActivationRecord) -> io::Result<()> {
+        if record.peer != peer.address {
+            return Err(io::Error::other(
+                "activation evidence belongs to another peer",
+            ));
+        }
+        let dir = self.directory_for(&peer.address)?;
+        let adir = self.activation_dir(peer)?;
+        let active_dir = self.active_activation_dir(peer)?;
+        fs::create_dir_all(&adir)?;
+        fs::create_dir_all(&active_dir)?;
+        let _guard = safe_io::ResourceLock::acquire(dir.join("activation.lock"))
+            .map_err(io::Error::other)?;
+        let file = self.activation_record_path(peer, &record.batch)?;
+        // Never replace an unresolved batch's own evidence with different
+        // content. A new batch gets its own file; the active directory keeps
+        // every unresolved batch until it is released.
+        if let Some(existing) = read::<ActivationRecord>(&file)? {
+            if existing.batch != record.batch {
+                return Err(io::Error::other("activation identity changed"));
+            }
+            if matches!(existing.state.as_str(), "requested" | "accepted")
+                && existing.state != record.state
+                && record.state != "requested"
+                && record.state != "accepted"
+            {
+                return Err(io::Error::other(
+                    "activation evidence for an unresolved batch cannot be overwritten",
+                ));
+            }
+        }
+        safe_io::atomic_replace_json(&file, &serde_json::to_value(record)?)?;
+        let grouping = GroupingEvidence {
+            schema: "stateroot.peer.grouping.v1".into(),
+            batch: record.batch.clone(),
+            route: record.route.clone(),
+            threads: record.threads.clone(),
+            requested_at: record.requested_at.clone(),
+            piggyback_of: record.piggyback_of.clone(),
+        };
+        for thread in &record.threads {
+            let group_path = self.grouping_path(peer, thread)?;
+            safe_io::atomic_replace_json(&group_path, &serde_json::to_value(&grouping)?)?;
+        }
+        let active_file = self.active_activation_path(peer, &record.batch)?;
+        if matches!(record.state.as_str(), "requested" | "accepted") {
+            safe_io::atomic_replace_json(&active_file, &serde_json::to_value(record)?)?;
+            self.refresh_legacy_active(&dir, peer)?;
+        } else {
+            let _ = fs::remove_file(&active_file);
+            self.refresh_legacy_active(&dir, peer)?;
+        }
+        Ok(())
+    }
+
+    pub fn update_activation(
+        &self,
+        peer: &Peer,
+        batch: &str,
+        state: Option<&str>,
+        native_id: Option<&str>,
+        host: Option<&str>,
+        release_reason: Option<&str>,
+    ) -> io::Result<Option<ActivationRecord>> {
+        let dir = self.directory_for(&peer.address)?;
+        fs::create_dir_all(self.active_activation_dir(peer)?)?;
+        let _guard = safe_io::ResourceLock::acquire(dir.join("activation.lock"))
+            .map_err(io::Error::other)?;
+        let file = self.activation_record_path(peer, batch)?;
+        let Some(mut record) = read::<ActivationRecord>(&file)? else {
+            return Ok(None);
+        };
+        if let Some(state) = state {
+            record.state = state.to_owned();
+            if !matches!(state, "requested" | "accepted") {
+                record.released_at = Some(local_store::now_rfc3339());
+            }
+        }
+        if let Some(native_id) = native_id {
+            record.native_id = Some(native_id.to_owned());
+        }
+        if let Some(host) = host {
+            record.host = Some(host.to_owned());
+        }
+        if let Some(reason) = release_reason {
+            record.release_reason = Some(reason.to_owned());
+        }
+        safe_io::atomic_replace_json(&file, &serde_json::to_value(&record)?)?;
+        let active_file = self.active_activation_path(peer, &record.batch)?;
+        if matches!(record.state.as_str(), "requested" | "accepted") {
+            safe_io::atomic_replace_json(&active_file, &serde_json::to_value(&record)?)?;
+        } else {
+            let _ = fs::remove_file(&active_file);
+        }
+        self.refresh_legacy_active(&dir, peer)?;
+        Ok(Some(record))
+    }
+
+    pub fn release_activation(&self, peer: &Peer, batch: &str, reason: &str) -> io::Result<()> {
+        self.update_activation(peer, batch, Some("released"), None, None, Some(reason))?;
+        Ok(())
+    }
+
+    /// Return the oldest unresolved activation for this exact peer, if any.
+    /// Batches whose messages have all been presented or gone are settled and
+    /// released on read. Every unresolved batch keeps its own evidence file;
+    /// a newer request never overwrites an earlier pending batch.
+    pub fn activation_active(&self, peer: &Peer) -> io::Result<Option<ActivationRecord>> {
+        let dir = self.directory_for(&peer.address)?;
+        let active_dir = self.active_activation_dir(peer)?;
+        let mut records = Vec::new();
+        let mut paths = Vec::new();
+        if let Ok(entries) = fs::read_dir(&active_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_none_or(|ext| ext != "json") {
+                    continue;
+                }
+                if let Some(record) = read::<ActivationRecord>(&path)? {
+                    records.push(record);
+                }
+                paths.push(path);
+            }
+        }
+        // Upgrade compatibility: older mailboxes kept a single pointer.
+        let legacy_path = dir.join("active-activation.json");
+        if let Some(record) = read::<ActivationRecord>(&legacy_path)? {
+            if !records.iter().any(|item| item.batch == record.batch) {
+                records.push(record);
+            }
+        }
+        records.sort_by(|a, b| {
+            a.requested_at
+                .cmp(&b.requested_at)
+                .then_with(|| a.batch.cmp(&b.batch))
+        });
+        let mut active = Vec::new();
+        for record in records {
+            if !matches!(record.state.as_str(), "requested" | "accepted") {
+                if let Ok(path) = self.active_activation_path(peer, &record.batch) {
+                    let _ = fs::remove_file(path);
+                }
+                continue;
+            }
+            let mut unresolved = false;
+            for thread in &record.threads {
+                match self.lookup(&peer.address, thread)? {
+                    Some(delivery) if !delivery.presented => unresolved = true,
+                    Some(_) | None => {}
+                }
+                if unresolved {
+                    break;
+                }
+            }
+            if unresolved {
+                active.push(record);
+            } else {
+                self.release_activation(peer, &record.batch, "presented_or_gone")?;
+            }
+        }
+        let _ = paths;
+        Ok(active.into_iter().next())
+    }
+
+    /// Every unresolved activation for this peer, oldest first. Adapters use
+    /// this to reconcile a retained follow-up without hiding an earlier batch.
+    pub fn activation_pending(&self, peer: &Peer) -> io::Result<Vec<ActivationRecord>> {
+        let dir = self.directory_for(&peer.address)?;
+        let active_dir = self.active_activation_dir(peer)?;
+        let mut records = Vec::new();
+        if let Ok(entries) = fs::read_dir(&active_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_none_or(|ext| ext != "json")
+                    || path.file_stem().and_then(|s| s.to_str()) == Some("active-activation")
+                {
+                    continue;
+                }
+                if let Some(record) = read::<ActivationRecord>(&path)? {
+                    records.push(record);
+                }
+            }
+        }
+        let legacy_path = dir.join("active-activation.json");
+        if let Some(record) = read::<ActivationRecord>(&legacy_path)? {
+            if !records.iter().any(|item| item.batch == record.batch) {
+                records.push(record);
+            }
+        }
+        records.sort_by(|a, b| {
+            a.requested_at
+                .cmp(&b.requested_at)
+                .then_with(|| a.batch.cmp(&b.batch))
+        });
+        let mut active = Vec::new();
+        for record in records {
+            if !matches!(record.state.as_str(), "requested" | "accepted") {
+                continue;
+            }
+            let mut unresolved = false;
+            for thread in &record.threads {
+                match self.lookup(&peer.address, thread)? {
+                    Some(delivery) if !delivery.presented => unresolved = true,
+                    Some(_) | None => {}
+                }
+                if unresolved {
+                    break;
+                }
+            }
+            if unresolved {
+                active.push(record);
+            } else {
+                self.release_activation(peer, &record.batch, "presented_or_gone")?;
+            }
+        }
+        Ok(active)
+    }
+
+    pub fn activation_for_thread(
+        &self,
+        peer: &Peer,
+        thread: &str,
+    ) -> io::Result<Option<ActivationRecord>> {
+        let Some(grouping) = self.grouping_for_thread(peer, thread)? else {
+            return Ok(None);
+        };
+        read(&self.activation_record_path(peer, &grouping.batch)?)
+    }
+
+    /// Attach additional messages delivered by the same already-started model
+    /// activation (for example a native turn that also carried hook context).
+    pub fn extend_activation(
+        &self,
+        peer: &Peer,
+        batch: &str,
+        additional: &[String],
+    ) -> io::Result<Option<ActivationRecord>> {
+        let dir = self.directory_for(&peer.address)?;
+        let _guard = safe_io::ResourceLock::acquire(dir.join("activation.lock"))
+            .map_err(io::Error::other)?;
+        let file = self.activation_record_path(peer, batch)?;
+        let Some(mut record) = read::<ActivationRecord>(&file)? else {
+            return Ok(None);
+        };
+        for thread in additional {
+            question_recipient(thread)?;
+            if !record.threads.contains(thread) {
+                record.threads.push(thread.clone());
+            }
+        }
+        record.state = "presented".into();
+        record.released_at = Some(local_store::now_rfc3339());
+        record.release_reason = Some("presented".into());
+        safe_io::atomic_replace_json(&file, &serde_json::to_value(&record)?)?;
+        let grouping = GroupingEvidence {
+            schema: "stateroot.peer.grouping.v1".into(),
+            batch: record.batch.clone(),
+            route: record.route.clone(),
+            threads: record.threads.clone(),
+            requested_at: record.requested_at.clone(),
+            piggyback_of: record.piggyback_of.clone(),
+        };
+        for thread in &record.threads {
+            let group_path = self.grouping_path(peer, thread)?;
+            safe_io::atomic_replace_json(&group_path, &serde_json::to_value(&grouping)?)?;
+        }
+        let active_file = self.active_activation_path(peer, &record.batch)?;
+        let _ = fs::remove_file(active_file);
+        self.refresh_legacy_active(&dir, peer)?;
+        Ok(Some(record))
+    }
+
+    pub fn suppress_wake(&self, message: &Message, evidence: &serde_json::Value) -> io::Result<()> {
+        question_recipient(&message.thread)?;
+        let dir = self.directory_for(&message.to)?;
+        let _guard = safe_io::ResourceLock::acquire(dir.join("activation.lock"))
+            .map_err(io::Error::other)?;
+        safe_io::atomic_replace_json(
+            &dir.join(format!("wake-suppressed-{}.json", message.thread)),
+            evidence,
+        )
+    }
+
+    pub fn wake_suppressed(&self, message: &Message) -> io::Result<Option<serde_json::Value>> {
+        question_recipient(&message.thread)?;
+        read(
+            &self
+                .directory_for(&message.to)?
+                .join(format!("wake-suppressed-{}.json", message.thread)),
+        )
+    }
+
+    fn handled_path(&self, peer: &Peer, thread: &str) -> io::Result<PathBuf> {
+        question_recipient(thread)?;
+        Ok(self
+            .directory_for(&peer.address)?
+            .join(format!("handled-{thread}.json")))
+    }
+
+    fn return_receipt_key(delegation: &str, launch: &str, attempt: u64) -> io::Result<String> {
+        let launch = Uuid::parse_str(launch)
+            .map_err(|_| io::Error::other("invalid worker launch identity"))?
+            .to_string();
+        if delegation.is_empty()
+            || delegation.len() > 160
+            || !delegation
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(io::Error::other("invalid delegation identity"));
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(delegation.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(launch.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(attempt.to_be_bytes());
+        Ok(format!("{:x}", hasher.finalize()))
+    }
+
+    fn return_receipt_path(
+        &self,
+        peer: &Peer,
+        delegation: &str,
+        launch: &str,
+        attempt: u64,
+    ) -> io::Result<PathBuf> {
+        let key = Self::return_receipt_key(delegation, launch, attempt)?;
+        Ok(self.directory_for(&peer.address)?.join("returns").join(key))
+    }
+
+    pub fn handling(&self, msg: &Message) -> io::Result<Option<serde_json::Value>> {
+        let peer = self.resolve_recipient(&msg.to)?;
+        read(&self.handled_path(&peer, &msg.thread)?)
+    }
+
+    /// Manual acknowledgement records a handling receipt in addition to the
+    /// presentation receipt. Hook/auto presentation uses plain acknowledge
+    /// and therefore never claims handling.
+    pub fn acknowledge_handled(
+        &self,
+        peer: &Peer,
+        thread: &str,
+    ) -> io::Result<Option<serde_json::Value>> {
+        self.acknowledge(peer, thread)?;
+        let delivery = self
+            .lookup(&peer.address, thread)?
+            .ok_or_else(|| io::Error::other("this peer has no such message"))?;
+        if !delivery.presented {
+            return Err(io::Error::other("message presentation was not recorded"));
+        }
+        let message = &delivery.message;
+        let digest = message_digest(message);
+        let handled_at = local_store::now_rfc3339();
+        let evidence = serde_json::json!({
+            "schema": "stateroot.peer.handled.v1",
+            "thread": message.thread,
+            "message_digest": digest,
+            "from": message.from.address,
+            "to": message.to,
+            "root": message.root,
+            "links": message.links,
+            "handled_at": handled_at,
+            "method": "manual_ack",
+        });
+        let dir = self.directory_for(&peer.address)?;
+        let _guard = safe_io::ResourceLock::acquire(dir.join("activation.lock"))
+            .map_err(io::Error::other)?;
+        safe_io::atomic_replace_json(&self.handled_path(peer, thread)?, &evidence)?;
+        let structured_return = message.links.as_ref().and_then(|links| {
+            let launch = links.worker_launch.as_deref()?;
+            let attempt = links.worker_attempt?;
+            let delegation = links.delegation.as_deref()?;
+            let explicit = message.kind == Kind::Reply
+                && links.responds_to.as_deref() == Some(message.thread.as_str())
+                && links.relation == Some(Relation::Return);
+            explicit.then_some((links, launch, attempt, delegation))
+        });
+        if let Some((links, launch, attempt, delegation)) = structured_return {
+            if let Some(root) = message.root.as_deref().filter(|root| {
+                matches!(root.len(), 40 | 64) && root.bytes().all(|b| b.is_ascii_hexdigit())
+            }) {
+                let path = self.return_receipt_path(peer, delegation, launch, attempt)?;
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                safe_io::atomic_replace_json(
+                    &path,
+                    &serde_json::json!({
+                        "schema": "stateroot.peer.return_receipt.v1",
+                        "thread": message.thread,
+                        "message_digest": digest,
+                        "sender": message.from.address,
+                        "worker_launch": Uuid::parse_str(launch)
+                            .map_err(|_| io::Error::other("invalid worker launch identity"))?
+                            .to_string(),
+                        "worker_attempt": attempt,
+                        "delegation": delegation,
+                        "message_root": root,
+                        "links": links,
+                        "handled_at": handled_at,
+                    }),
+                )?;
+            }
+        }
+        Ok(Some(evidence))
+    }
+
+    /// Exact, indexed structured-return evidence for one delegation attempt.
+    /// No historical delivery scan is required.
+    pub fn handled_return(
+        &self,
+        peer: &Peer,
+        delegation: &str,
+        launch: &str,
+        attempt: u64,
+    ) -> io::Result<Option<serde_json::Value>> {
+        let path = self.return_receipt_path(peer, delegation, launch, attempt)?;
+        read(&path).map(|value| value.filter(|_| true))
+    }
+
+    pub fn delivery_by_thread(&self, peer: &Peer, thread: &str) -> io::Result<Option<Delivery>> {
+        self.lookup(&peer.address, thread)
+    }
+
+    /// Drop an unpresented native/attempt receipt so a restarted host or an
+    /// explicitly retried stable submission can be reconciled without
+    /// pretending the prior attempt was presented.
+    pub fn reset_unpresented_native_attempt(&self, msg: &Message) -> io::Result<bool> {
+        question_recipient(&msg.thread)?;
+        let dir = self.directory_for(&msg.to)?;
+        let _guard =
+            safe_io::ResourceLock::acquire(dir.join("mail.lock")).map_err(io::Error::other)?;
+        let Some(delivery) = self.lookup(&msg.to, &msg.thread)? else {
+            return Ok(false);
+        };
+        if delivery.presented {
+            return Ok(false);
+        }
+        let mut changed = false;
+        for name in [
+            format!("native-{}.json", msg.thread),
+            format!("codex-wake-{}.json", msg.thread),
+            format!("receiver-issued-{}.json", msg.thread),
+        ] {
+            match fs::remove_file(dir.join(name)) {
+                Ok(()) => changed = true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(changed)
+    }
+
     /// Serialize turn starts independently of the receiving hook. Retain an
     /// attempt before submitting to a native API without a retry guarantee.
     pub fn codex_wake_paths(&self, msg: &Message) -> io::Result<(PathBuf, PathBuf)> {
@@ -891,12 +1575,22 @@ impl Mailbox {
                 } else {
                     None
                 };
+                let grouping =
+                    read::<GroupingEvidence>(&dir.join(format!("grouping-{thread}.json")))?
+                        .filter(|grouping| grouping.threads.iter().any(|item| item == thread));
+                let wake_suppressed =
+                    read::<serde_json::Value>(&dir.join(format!("wake-suppressed-{thread}.json")))?;
+                let handled =
+                    read::<serde_json::Value>(&dir.join(format!("handled-{thread}.json")))?;
                 return Ok(Some(Delivery {
                     message,
                     presented,
                     state,
                     wake_detail,
                     native,
+                    grouping,
+                    wake_suppressed,
+                    handled,
                 }));
             }
         }
@@ -1524,19 +2218,257 @@ impl Mailbox {
                 "only the receiving checkout can acknowledge a peer message",
             ));
         }
-        let dir = self.directory_for(&peer.address)?;
-        let _guard =
-            safe_io::ResourceLock::acquire(dir.join("mail.lock")).map_err(io::Error::other)?;
-        let delivery = self
-            .lookup(&peer.address, thread)?
-            .ok_or_else(|| io::Error::other("this peer has no such message"))?;
-        if !delivery.presented {
-            let name = format!("{thread}.json");
-            fs::rename(
-                dir.join("pending").join(&name),
-                dir.join("presented").join(name),
-            )?;
+        {
+            let dir = self.directory_for(&peer.address)?;
+            let _guard =
+                safe_io::ResourceLock::acquire(dir.join("mail.lock")).map_err(io::Error::other)?;
+            let delivery = self
+                .lookup(&peer.address, thread)?
+                .ok_or_else(|| io::Error::other("this peer has no such message"))?;
+            if !delivery.presented {
+                let name = format!("{thread}.json");
+                fs::rename(
+                    dir.join("pending").join(&name),
+                    dir.join("presented").join(name),
+                )?;
+            }
         }
+        // Release an in-flight activation once every message it carried is
+        // presented; retained pending deliveries then get a fresh opportunity.
+        let _ = self.activation_active(peer)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("project");
+        local_store::init_skeleton(dir.path(), "test", "test", "owner").expect("skeleton");
+        roots::create_root(dir.path(), "cli", "base", None).expect("root");
+        dir
+    }
+
+    #[test]
+    fn batch_offer_keeps_each_message_and_recipient_separate() -> io::Result<()> {
+        let dir = project();
+        let mail = Mailbox::open(dir.path())?;
+        let receiver = mail.join("codex", "receiver")?;
+        let other = mail.join("codex", "other")?;
+        let sender = mail.join("cursor", "sender")?;
+        let mut threads = Vec::new();
+        for index in 0..3 {
+            threads.push(
+                mail.ask(
+                    &sender,
+                    &receiver.address,
+                    &format!("message {index}"),
+                    Uuid::now_v7(),
+                )?
+                .thread,
+            );
+        }
+        let other_message =
+            mail.ask(&sender, &other.address, "another recipient", Uuid::now_v7())?;
+        let claimed = mail.offer_batch(&receiver, None)?;
+        assert_eq!(claimed.len(), 3);
+        let claimed_threads = claimed
+            .iter()
+            .map(|(_, message)| message.thread.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(claimed_threads, threads);
+        assert!(mail
+            .inbox(&other, 10)?
+            .iter()
+            .any(|message| message.thread == other_message.thread));
+        let other_claim = mail.offer_batch(&other, None)?;
+        assert_eq!(other_claim.len(), 1);
+        assert_eq!(other_claim[0].1.thread, other_message.thread);
+        Ok(())
+    }
+
+    #[test]
+    fn activation_grouping_is_optional_and_settles_only_after_presentation() -> io::Result<()> {
+        let dir = project();
+        let mail = Mailbox::open(dir.path())?;
+        let receiver = mail.join("codex", "receiver")?;
+        let sender = mail.join("cursor", "sender")?;
+        let first = mail.ask(&sender, &receiver.address, "one", Uuid::now_v7())?;
+        let second = mail.ask(&sender, &receiver.address, "two", Uuid::now_v7())?;
+        let batch = "01890000-0000-7000-8000-000000000001";
+        let record = mail.record_activation_messages(
+            &receiver,
+            batch,
+            "codex-app-server",
+            &[first.clone(), second.clone()],
+            "accepted",
+            Some("socket:/fixture"),
+            None,
+        )?;
+        assert_eq!(record.threads.len(), 2);
+        assert!(mail.activation_active(&receiver)?.is_some());
+        let first_group = mail
+            .grouping_for_thread(&receiver, &first.thread)?
+            .expect("grouping evidence");
+        let second_group = mail
+            .grouping_for_thread(&receiver, &second.thread)?
+            .expect("grouping evidence");
+        assert_eq!(first_group.batch, batch);
+        assert_eq!(
+            second_group.threads,
+            vec![first.thread.clone(), second.thread.clone()]
+        );
+        mail.acknowledge(&receiver, &first.thread)?;
+        assert!(mail.activation_active(&receiver)?.is_some());
+        mail.acknowledge(&receiver, &second.thread)?;
+        assert!(mail.activation_active(&receiver)?.is_none());
+        let delivery = mail.delivery(&second)?;
+        assert_eq!(delivery.grouping.expect("grouping exposed").batch, batch);
+        assert_eq!(
+            delivery.message.thread, second.thread,
+            "message identity stays independent"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wake_suppression_is_optional_and_does_not_alter_message_identity() -> io::Result<()> {
+        let dir = project();
+        let mail = Mailbox::open(dir.path())?;
+        let receiver = mail.join("codex", "receiver")?;
+        let sender = mail.join("cursor", "sender")?;
+        let message = mail.ask(&sender, &receiver.address, "stays queued", Uuid::now_v7())?;
+        let before = mail.delivery(&message)?;
+        assert!(before.wake_suppressed.is_none());
+        let evidence = serde_json::json!({
+            "schema":"stateroot.peer.wake_suppressed.v1",
+            "reason":"explicit_return_already_handled",
+        });
+        mail.suppress_wake(&message, &evidence)?;
+        let after = mail.delivery(&message)?;
+        assert_eq!(after.message.thread, message.thread);
+        assert!(!after.presented);
+        assert_eq!(after.wake_suppressed, Some(evidence));
+        Ok(())
+    }
+
+    #[test]
+    fn extend_activation_groups_piggybacked_delivery_under_one_activation() -> io::Result<()> {
+        let dir = project();
+        let mail = Mailbox::open(dir.path())?;
+        let receiver = mail.join("codex", "receiver")?;
+        let sender = mail.join("cursor", "sender")?;
+        let first = mail.ask(&sender, &receiver.address, "one", Uuid::now_v7())?;
+        let second = mail.ask(&sender, &receiver.address, "two", Uuid::now_v7())?;
+        let batch = "01890000-0000-7000-8000-000000000002";
+        mail.record_activation_messages(
+            &receiver,
+            batch,
+            "codex-editor-queue",
+            std::slice::from_ref(&first),
+            "accepted",
+            None,
+            None,
+        )?;
+        mail.acknowledge(&receiver, &first.thread)?;
+        mail.extend_activation(&receiver, batch, std::slice::from_ref(&second.thread))?;
+        let group = mail
+            .grouping_for_thread(&receiver, &second.thread)?
+            .expect("grouping");
+        assert_eq!(group.batch, batch);
+        assert_eq!(group.threads, vec![first.thread, second.thread]);
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_batches_keep_independent_evidence_and_release_separately() -> io::Result<()> {
+        let dir = project();
+        let mail = Mailbox::open(dir.path())?;
+        let receiver = mail.join("codex", "receiver")?;
+        let sender = mail.join("cursor", "sender")?;
+        let first = mail.ask(&sender, &receiver.address, "one", Uuid::now_v7())?;
+        let second = mail.ask(&sender, &receiver.address, "two", Uuid::now_v7())?;
+        let batch_one = "01890000-0000-7000-8000-000000000011";
+        let batch_two = "01890000-0000-7000-8000-000000000012";
+        mail.record_activation_messages(
+            &receiver,
+            batch_one,
+            "codex-editor-queue",
+            std::slice::from_ref(&first),
+            "accepted",
+            Some("socket:fixture-1"),
+            None,
+        )?;
+        mail.record_activation_messages(
+            &receiver,
+            batch_two,
+            "codex-editor-queue",
+            std::slice::from_ref(&second),
+            "accepted",
+            Some("socket:fixture-1"),
+            None,
+        )?;
+        let pending = mail.activation_pending(&receiver)?;
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].batch, batch_one);
+        assert_eq!(pending[1].batch, batch_two);
+        assert_eq!(
+            mail.activation_for_thread(&receiver, &first.thread)?
+                .expect("first evidence")
+                .batch,
+            batch_one
+        );
+        assert_eq!(
+            mail.activation_for_thread(&receiver, &second.thread)?
+                .expect("second evidence")
+                .batch,
+            batch_two
+        );
+        mail.acknowledge(&receiver, &first.thread)?;
+        let pending = mail.activation_pending(&receiver)?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].batch, batch_two);
+        mail.acknowledge(&receiver, &second.thread)?;
+        assert!(mail.activation_pending(&receiver)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn manual_ack_audits_suppression_and_resets_only_unpresented_attempts() -> io::Result<()> {
+        let dir = project();
+        let mail = Mailbox::open(dir.path())?;
+        let receiver = mail.join("codex", "receiver")?;
+        let sender = mail.join("cursor", "sender")?;
+        let message = mail.ask(&sender, &receiver.address, "audit me", Uuid::now_v7())?;
+        let evidence = serde_json::json!({
+            "schema":"stateroot.peer.wake_suppressed.v1",
+            "reason":"explicit_return_already_handled",
+        });
+        mail.suppress_wake(&message, &evidence)?;
+        mail.record_native(
+            &message,
+            "codex-editor-queue",
+            DeliveryMode::Followup,
+            Some("fixture-native"),
+        )?;
+        assert_eq!(mail.inbox(&receiver, 10)?.len(), 1);
+        assert!(mail.reset_unpresented_native_attempt(&message)?);
+        let reset = mail.delivery(&message)?;
+        assert!(!reset.presented);
+        assert!(reset.native.is_none());
+        assert_eq!(reset.state, "queued");
+        assert_eq!(reset.wake_suppressed, Some(evidence.clone()));
+        let handled = mail
+            .acknowledge_handled(&receiver, &message.thread)?
+            .expect("handling evidence");
+        assert_eq!(handled["schema"], "stateroot.peer.handled.v1");
+        let after = mail.delivery(&message)?;
+        assert!(after.presented);
+        assert_eq!(after.wake_suppressed, Some(evidence));
+        assert_eq!(after.handled.as_ref().unwrap()["thread"], message.thread);
+        assert!(!mail.reset_unpresented_native_attempt(&message)?);
         Ok(())
     }
 }

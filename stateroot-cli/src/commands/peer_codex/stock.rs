@@ -174,6 +174,18 @@ impl Queue {
         &self.root
     }
 
+    /// Stable identity for one live native editor host. A restarted editor
+    /// carries a different pid/birth token, so stale in-flight evidence can be
+    /// released without resubmitting the already accepted native submission.
+    pub(super) fn host_key(&self) -> String {
+        format!(
+            "stock:{}:{}:{}",
+            self.owner.pid,
+            self.owner.birth,
+            self.home.display()
+        )
+    }
+
     pub(super) fn revalidate(&self, peer: &Peer, checkout: &Path) -> Result<()> {
         let current = self.owner.verify(peer, checkout)?;
         ensure!(

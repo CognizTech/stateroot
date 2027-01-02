@@ -478,6 +478,22 @@ async fn dispatch() -> anyhow::Result<()> {
         }
         Command::Receipt { id, json } => commands::roots::receipt(&ctx, &id, json)?,
         Command::Status { json } => commands::status::run(&ctx, json)?,
+        Command::Usage(args) => commands::usage::run(
+            &ctx,
+            stateroot_core::usage::UsageQuery {
+                harness: args.harness,
+                session: args.session,
+                plan: args.plan,
+                delegation: args.delegation,
+                exchange: args.exchange,
+                limit: args.limit,
+                offset: args.offset,
+                input_rate: args.input_rate,
+                cached_input_rate: args.cached_input_rate,
+                output_rate: args.output_rate,
+            },
+            args.json,
+        )?,
         Command::Schedule(args) | Command::Obligation(args) => {
             Box::pin(commands::obligation::run(
                 ctx.clone(),

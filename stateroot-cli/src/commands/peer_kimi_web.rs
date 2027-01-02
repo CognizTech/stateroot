@@ -4,6 +4,7 @@
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use stateroot_core::{
     harness_install::{home_dir, paths::kimi_code_root_in},
     local_store::find_project_root,
@@ -179,46 +180,186 @@ pub(super) async fn observe_profile(project: &Path, harness: &str, payload: &Val
     Ok(())
 }
 
-pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'static str>> {
-    let bound = mail.kimi_web_target(&msg.to)?;
+fn host_key(route: &KimiWebWake, peer: &Peer) -> String {
+    match &route.owner {
+        Some(owner) => format!(
+            "{}:{}:{}:{}:{}:{}",
+            route.server_id,
+            route.port,
+            owner.registry_id,
+            owner.lease_digest,
+            owner.receiver_bound,
+            peer.session
+        ),
+        None => format!("{}:{}:direct:{}", route.server_id, route.port, peer.session),
+    }
+}
+
+pub(super) async fn wake_batch(
+    mail: &Mailbox,
+    peer: &Peer,
+    messages: &[Message],
+) -> Result<Option<&'static str>> {
+    let address = &peer.address;
+    let bound = mail.kimi_web_target(address)?;
     #[cfg(target_os = "linux")]
     let bound = match bound {
-        Some((peer, route, checkout))
+        Some((bound_peer, route, checkout))
             if route.owner.as_ref().is_some_and(|owner| {
-                !owner::matches(&route.home, &peer.session, route.port, owner)
+                !owner::matches(&route.home, &bound_peer.session, route.port, owner)
             }) =>
         {
-            let recovered = discover(&route.home, &peer, &checkout, false)
+            let recovered = discover(&route.home, &bound_peer, &checkout, false)
                 .await?
                 .context("Kimi Web native session owner is unavailable")?;
-            Some((peer, recovered, checkout))
+            Some((bound_peer, recovered, checkout))
         }
         Some(bound) => Some(bound),
         None => {
-            let Some((peer, checkout)) = mail.kimi_session_target(&msg.to)? else {
+            let Some((bound_peer, checkout)) = mail.kimi_session_target(address)? else {
                 return Ok(None);
             };
             let home = kimi_code_root_in(&home_dir()?, std::env::var_os("KIMI_CODE_HOME"));
-            discover(&home, &peer, &checkout, false)
+            discover(&home, &bound_peer, &checkout, false)
                 .await?
-                .map(|route| (peer, route, checkout))
+                .map(|route| (bound_peer, route, checkout))
         }
     };
     let Some((peer, route, checkout)) = bound else {
         return Ok(None);
     };
-    let exchange = mail.thread(&msg.thread)?;
-    let leg = match msg.kind {
-        Kind::Question => exchange.question,
-        Kind::Reply => exchange.reply.context("peer reply is missing")?,
-    };
-    if leg.presented {
-        return Ok(Some("Already presented to the receiving session."));
+    let host = host_key(&route, &peer);
+    let mut candidates = messages
+        .iter()
+        .filter(|msg| msg.to == peer.address)
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut retry_threads: Option<Vec<String>> = None;
+    for active in mail.activation_pending(&peer)? {
+        if active.route != "kimi-web" {
+            mail.update_activation(
+                &peer,
+                &active.batch,
+                Some("released"),
+                None,
+                None,
+                Some("native route changed"),
+            )?;
+            continue;
+        }
+        if active.host.as_deref() != Some(host.as_str()) {
+            // The Kimi Web server or its owned writer changed. Any retained
+            // old server-side prompt is gone with it; reset unpresented
+            // native evidence so the stable prompt ID can be reconciled.
+            for thread in &active.threads {
+                if let Some(delivery) = mail.delivery_by_thread(&peer, thread)? {
+                    if delivery.message.to == peer.address && !delivery.presented {
+                        mail.reset_unpresented_native_attempt(&delivery.message)?;
+                        if !candidates
+                            .iter()
+                            .any(|msg| msg.thread == delivery.message.thread)
+                        {
+                            candidates.push(delivery.message);
+                        }
+                    }
+                }
+            }
+            mail.update_activation(
+                &peer,
+                &active.batch,
+                Some("released"),
+                None,
+                None,
+                Some("Kimi Web server or owner changed"),
+            )?;
+        } else if active.state == "requested" && retry_threads.is_none() {
+            // A crash or retry left the prompt unconfirmed. Retry only that
+            // exact batch with its stable prompt ID; do not admit new mail.
+            let mut retry = Vec::new();
+            for thread in &active.threads {
+                if let Some(delivery) = mail.delivery_by_thread(&peer, thread)? {
+                    if delivery.message.to == peer.address && !delivery.presented {
+                        mail.reset_unpresented_native_attempt(&delivery.message)?;
+                        retry.push(delivery.message);
+                    }
+                }
+            }
+            mail.update_activation(
+                &peer,
+                &active.batch,
+                Some("released"),
+                None,
+                None,
+                Some("retrying requested Kimi Web batch with stable prompt ID"),
+            )?;
+            if !retry.is_empty() {
+                retry_threads = Some(active.threads.clone());
+                candidates = retry;
+            }
+        }
     }
-    if leg.native.is_some() {
-        return Ok(Some(
-            "Kimi Web already accepted a wake request for this message.",
-        ));
+    if retry_threads.is_none() {
+        let accepted = mail.activation_pending(&peer)?.into_iter().any(|active| {
+            active.route == "kimi-web"
+                && active.state == "accepted"
+                && active.host.as_deref() == Some(host.as_str())
+        });
+        if accepted {
+            let pending_steer = candidates.iter().any(|msg| {
+                msg.mode == stateroot_core::peers::DeliveryMode::Steer
+                    && mail
+                        .delivery(msg)
+                        .is_ok_and(|delivery| !delivery.presented && delivery.native.is_none())
+            });
+            if !pending_steer {
+                return Ok(Some(super::peer::COALESCED_WAKE));
+            }
+            candidates.retain(|msg| msg.mode == stateroot_core::peers::DeliveryMode::Steer);
+        }
+    }
+    if retry_threads.is_none()
+        && candidates.iter().any(|msg| {
+            msg.mode == stateroot_core::peers::DeliveryMode::Steer
+                && mail
+                    .delivery(msg)
+                    .is_ok_and(|delivery| !delivery.presented && delivery.native.is_none())
+        })
+    {
+        candidates.retain(|msg| msg.mode == stateroot_core::peers::DeliveryMode::Steer);
+    }
+    let mut eligible = Vec::new();
+    let mut saw_presented = false;
+    let mut saw_accepted = false;
+    for msg in &candidates {
+        if msg.to != peer.address {
+            continue;
+        }
+        let exchange = mail.thread(&msg.thread)?;
+        let leg = match msg.kind {
+            Kind::Question => exchange.question,
+            Kind::Reply => exchange.reply.context("peer reply is missing")?,
+        };
+        if leg.presented {
+            saw_presented = true;
+            continue;
+        }
+        if leg.native.is_some() {
+            saw_accepted = true;
+            continue;
+        }
+        eligible.push(leg.message);
+    }
+    eligible.truncate(stateroot_core::peers::MAX_BATCH_MESSAGES);
+    if eligible.is_empty() {
+        return Ok(Some(if saw_presented {
+            "Already presented to the receiving session."
+        } else if saw_accepted {
+            "Kimi Web already accepted a wake request for this message."
+        } else if retry_threads.is_some() {
+            super::peer::COALESCED_WAKE
+        } else {
+            "No eligible Kimi Web delivery."
+        }));
     }
     let mut native = NativeSession::connect(&route.home, route.port, &peer, &checkout).await?;
     ensure!(
@@ -242,12 +383,39 @@ pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'stati
         .path_segments_mut()
         .expect("HTTP has path segments")
         .push("prompts");
-    let input = super::peer::native_input(msg);
-    let prompt_id = format!("sr-peer-{}-{}", msg.thread.replace('@', "-"), msg.to);
+    let input = super::peer::native_input_batch(&eligible);
+    let prompt_id = if eligible.len() == 1 {
+        format!(
+            "sr-peer-{}-{}",
+            eligible[0].thread.replace('@', "-"),
+            peer.address
+        )
+    } else {
+        let mut hasher = Sha256::new();
+        for msg in &eligible {
+            hasher.update(msg.thread.as_bytes());
+            hasher.update(b"\n");
+        }
+        hasher.update(peer.address.as_bytes());
+        let digest = format!("{:x}", hasher.finalize());
+        format!("sr-peer-batch-{}-{}", &digest[..16], peer.address)
+    };
     // The authenticated endpoint deduplicates this stable ID. If the
     // response is lost, recovery can retry the same submission.
-    mail.record_receiver_attempt(msg)?;
-    let receipt = data(
+    let batch = uuid::Uuid::now_v7().to_string();
+    for msg in &eligible {
+        mail.record_receiver_attempt(msg)?;
+    }
+    mail.record_activation_messages(
+        &peer,
+        &batch,
+        "kimi-web",
+        &eligible,
+        "requested",
+        Some(&host),
+        None,
+    )?;
+    let receipt = match data(
         native
             .client
             .post(native.session_url)
@@ -257,21 +425,62 @@ pub(super) async fn wake(mail: &Mailbox, msg: &Message) -> Result<Option<&'stati
                 "content": [{ "type": "text", "text": input }]
             })),
     )
-    .await?;
-    ensure!(
-        receipt["prompt_id"] == prompt_id,
-        "Kimi Web returned a different prompt receipt"
-    );
+    .await
+    {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            mail.update_activation(
+                &peer,
+                &batch,
+                Some("failed"),
+                None,
+                None,
+                Some("kimi web submission failed"),
+            )?;
+            return Err(error);
+        }
+    };
+    if receipt["prompt_id"] != prompt_id {
+        mail.update_activation(
+            &peer,
+            &batch,
+            Some("failed"),
+            None,
+            None,
+            Some("kimi web receipt mismatch"),
+        )?;
+        anyhow::bail!("Kimi Web returned a different prompt receipt");
+    }
     let status = match receipt["status"].as_str() {
         Some("running") => "Kimi Web started a turn in the addressed session.",
         Some("queued") => "Kimi Web accepted the wake prompt for the addressed session.",
-        _ => anyhow::bail!("Kimi Web did not start or queue the wake prompt"),
+        _ => {
+            mail.update_activation(
+                &peer,
+                &batch,
+                Some("failed"),
+                None,
+                None,
+                Some("kimi web status unconfirmed"),
+            )?;
+            anyhow::bail!("Kimi Web did not start or queue the wake prompt");
+        }
     };
-    mail.record_native(
-        msg,
-        "kimi-web",
-        stateroot_core::peers::DeliveryMode::Followup,
+    for msg in &eligible {
+        mail.record_native(
+            msg,
+            "kimi-web",
+            stateroot_core::peers::DeliveryMode::Followup,
+            Some(&prompt_id),
+        )?;
+    }
+    mail.update_activation(
+        &peer,
+        &batch,
+        Some("accepted"),
         Some(&prompt_id),
+        None,
+        None,
     )?;
     Ok(Some(status))
 }

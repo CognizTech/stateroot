@@ -715,6 +715,7 @@ export function workbenchHtml(nonceVal: string): string {
     <button class="tab" data-tab="learnings">Learnings</button>
     <button class="tab" data-tab="memory">Memory</button>
     <button class="tab" data-tab="intelligence">Intelligence</button>
+    <button class="tab" data-tab="usage">Usage</button>
     <button class="tab" data-tab="lineage">Lineage</button>
   </div>
   <div class="panel" id="panel"></div>
@@ -857,6 +858,7 @@ function render(resetScroll = false) {
   else if (state.tab === 'learnings') panel.innerHTML = learningsPanel();
   else if (state.tab === 'memory') panel.innerHTML = memoryPanel();
   else if (state.tab === 'intelligence') panel.innerHTML = intelligencePanel();
+  else if (state.tab === 'usage') panel.innerHTML = usagePanel();
   else panel.innerHTML = lineage();
   panel.scrollTop = resetScroll ? 0 : keepTop;
   panel.scrollLeft = resetScroll ? 0 : keepLeft;
@@ -926,6 +928,34 @@ function control() {
     (item.action ? '<div class="muted">→ ' + esc(item.action) + '</div>' : '') +
     '<div class="row" style="margin-top:8px">' + inboxActions(item, i) + '</div></div>'
   ).join('');
+}
+function usageCount(value) {
+  return (typeof value === 'number') ? String(value) : 'unavailable';
+}
+function usagePanel() {
+  const report = state.usage;
+  if (!report) return '<div class="muted">Open this view to load the local usage report.</div>';
+  if (report.loading) return '<div class="muted">Loading usage…</div>';
+  if (report.legacy) return '<div class="muted">This CLI does not provide usage reporting. Update the StateRoot CLI to inspect local usage.</div>';
+  if (report.unavailable) return '<div class="muted">Usage unavailable: ' + esc(report.unavailable) + '</div>';
+  const tokens = report.tokens
+    ? 'raw input ' + usageCount(report.tokens.raw_input) + ' · cached ' + usageCount(report.tokens.cached_input) + ' · uncached ' + usageCount(report.tokens.uncached_input) + ' · output ' + usageCount(report.tokens.output)
+    : 'unavailable';
+  const notes = (report.coverage && report.coverage.notes || []).map(note => '<div class="muted">' + esc(note) + '</div>').join('');
+  const rows = (report.sessions || []).map(row => {
+    const tokenLabel = row.tokens
+      ? 'in ' + usageCount(row.tokens.raw_input) + ' · cached ' + usageCount(row.tokens.cached_input) + ' · out ' + usageCount(row.tokens.output)
+      : esc(row.token_coverage || 'unavailable');
+    return '<div class="card"><div class="kicker">' + esc(row.harness) + ' · ' + esc(row.session) + '</div><div>' + tokenLabel + '</div><div class="muted">human ' + usageCount(row.turns && row.turns.human) + ' · peer ' + usageCount(row.turns && row.turns.peer) + ' · model calls ' + usageCount(row.turns && row.turns.model_calls) + '</div></div>';
+  }).join('') || '<div class="muted">No attributable sessions in this page.</div>';
+  const price = report.price ? '<div class="muted">Price uses explicit rates only: ' + esc(String(report.price.currency_units)) + ' (' + esc(report.price.basis) + ')</div>' : '<div class="muted">Price omitted — no estimated billing without explicit rates.</div>';
+  return '<div class="kicker">Coverage</div><div>' + esc(report.coverage.state) + ' · tokens ' + esc(report.coverage.tokens) + ' · turns ' + esc(report.coverage.turns) + ' · coordination ' + esc(report.coverage.coordination) + '</div>' + notes +
+    '<div class="kicker">Tokens</div><div>' + tokens + '</div>' +
+    '<div class="kicker">Turns</div><div>human ' + usageCount(report.turns && report.turns.human) + ' · peer ' + usageCount(report.turns && report.turns.peer) + ' · unknown ' + usageCount(report.turns && report.turns.unknown) + ' · model calls ' + usageCount(report.turns && report.turns.model_calls) + '</div>' +
+    '<div class="kicker">Coordination</div><div>messages ' + usageCount(report.coordination && report.coordination.messages) + ' · wake requests ' + usageCount(report.coordination && report.coordination.wake_requests) + ' · native acceptances ' + usageCount(report.coordination && report.coordination.native_acceptances) + ' · presentations ' + usageCount(report.coordination && report.coordination.presentations) + '</div>' +
+    price +
+    '<div class="kicker">Sessions ' + esc(String((report.page && report.page.total) || 0)) + '</div>' + rows +
+    '<div class="muted">Loaded on demand. Counts stay unlabeled rather than invented as zero.</div>';
 }
 function intelligencePanel() {
   const inventory = state.intelligence;

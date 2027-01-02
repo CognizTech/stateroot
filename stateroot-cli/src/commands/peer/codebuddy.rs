@@ -307,27 +307,109 @@ impl Client {
         peer: &Peer,
         msg: &Message,
     ) -> Result<()> {
-        ensure!(peer.address == msg.to, "CodeBuddy recipient changed");
-        let Some(_guard) = mail.try_dispatch(msg)? else {
+        self.deliver_batch(mail, peer, std::slice::from_ref(msg))
+            .await
+    }
+
+    pub(super) async fn deliver_batch(
+        &mut self,
+        mail: &Mailbox,
+        peer: &Peer,
+        messages: &[Message],
+    ) -> Result<()> {
+        let Some(_guard) = mail.try_peer_wake(peer)? else {
             return Ok(());
         };
-        if mail.delivery(msg)?.state != "queued" {
+        self.deliver_batch_locked(mail, peer, messages).await
+    }
+
+    async fn deliver_batch_locked(
+        &mut self,
+        mail: &Mailbox,
+        peer: &Peer,
+        messages: &[Message],
+    ) -> Result<()> {
+        if messages.is_empty() {
             return Ok(());
         }
-        mail.record_receiver_attempt(msg)?;
-        let prompt = json!([{"type":"text","text":super::native_input(msg)}]);
-        let result = self
+        ensure!(
+            messages.iter().all(|message| message.to == peer.address),
+            "CodeBuddy recipient changed"
+        );
+        // Never overwrite or race a retained activation for this exact
+        // recipient. Recovery of a stale attempt happens before this call.
+        if !mail.activation_pending(peer)?.is_empty() {
+            return Ok(());
+        }
+        let mut eligible = Vec::new();
+        for msg in messages {
+            if mail.delivery(msg)?.state == "queued" {
+                eligible.push(msg.clone());
+            }
+        }
+        if eligible
+            .iter()
+            .any(|message| message.mode == DeliveryMode::Steer)
+        {
+            eligible.retain(|message| message.mode == DeliveryMode::Steer);
+        }
+        eligible.truncate(stateroot_core::peers::MAX_BATCH_MESSAGES);
+        if eligible.is_empty() {
+            return Ok(());
+        }
+        let batch = uuid::Uuid::now_v7().to_string();
+        mail.record_activation_messages(
+            peer,
+            &batch,
+            "codebuddy-acp",
+            &eligible,
+            "requested",
+            None,
+            None,
+        )?;
+        for msg in &eligible {
+            mail.record_receiver_attempt(msg)?;
+        }
+        let prompt = json!([{"type":"text","text":super::native_input_batch(&eligible)}]);
+        let result = match self
             .call(
                 "session/prompt",
                 json!({"sessionId":peer.session,"prompt":prompt}),
             )
-            .await?;
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                mail.update_activation(
+                    peer,
+                    &batch,
+                    Some("failed"),
+                    None,
+                    None,
+                    Some("codebuddy prompt failed"),
+                )?;
+                return Err(error);
+            }
+        };
         // ACP v2 acknowledges insertion immediately. Generation may still be running.
         let receipt = if self.resume_method == Some("session/resume") {
-            result["messageId"]
+            match result["messageId"]
                 .as_str()
                 .filter(|id| !id.trim().is_empty())
-                .context("CodeBuddy did not confirm prompt insertion")?
+            {
+                Some(id) => id.to_owned(),
+                None => {
+                    mail.update_activation(
+                        peer,
+                        &batch,
+                        Some("failed"),
+                        None,
+                        None,
+                        Some("codebuddy did not confirm insertion"),
+                    )?;
+                    anyhow::bail!("CodeBuddy did not confirm prompt insertion");
+                }
+            }
         } else {
             ensure!(
                 result["stopReason"]
@@ -335,20 +417,108 @@ impl Client {
                     .is_some_and(|s| matches!(s, "end_turn" | "max_tokens" | "max_turn_requests")),
                 "CodeBuddy did not confirm processing"
             );
-            &peer.session
+            peer.session.clone()
         };
-        mail.record_native(msg, "codebuddy-acp", DeliveryMode::Followup, Some(receipt))?;
-        Mailbox::open(&mail.checkout(peer)?)?.acknowledge(peer, &msg.thread)?;
+        for msg in &eligible {
+            mail.record_native(msg, "codebuddy-acp", DeliveryMode::Followup, Some(&receipt))?;
+        }
+        mail.update_activation(peer, &batch, Some("accepted"), Some(&receipt), None, None)?;
+        let checkout = Mailbox::open(&mail.checkout(peer)?)?;
+        for msg in &eligible {
+            checkout.acknowledge(peer, &msg.thread)?;
+        }
         Ok(())
     }
 }
 
-pub(super) async fn wake(
+pub(super) async fn wake_batch(
     mail: &Mailbox,
     peer: &Peer,
-    msg: &Message,
+    messages: &[Message],
 ) -> Result<Option<&'static str>> {
-    if mail.delivery(msg)?.state != "queued" {
+    if messages.is_empty() {
+        return Ok(None);
+    }
+    let Some(_guard) = mail.try_peer_wake(peer)? else {
+        return Ok(Some(
+            "Another sender is checking native wake for this session. The message is retained.",
+        ));
+    };
+    // Reconcile retained evidence only after serializing this exact recipient.
+    // A requested attempt from a dead sender is indeterminate: keep its row
+    // pending, never blindly resend it. An accepted attempt that was not yet
+    // acknowledged can be settled from its recorded native receipt.
+    let checkout = Mailbox::open(&mail.checkout(peer)?)?;
+    for active in mail.activation_pending(peer)? {
+        if active.route != "codebuddy-acp" {
+            mail.update_activation(
+                peer,
+                &active.batch,
+                Some("released"),
+                None,
+                None,
+                Some("native route changed"),
+            )?;
+            continue;
+        }
+        match active.state.as_str() {
+            "accepted" => {
+                for thread in &active.threads {
+                    if let Some(delivery) = mail.delivery_by_thread(peer, thread)? {
+                        if !delivery.presented
+                            && delivery.message.to == peer.address
+                            && delivery.native.is_some()
+                        {
+                            let _ = checkout.acknowledge(peer, thread);
+                        }
+                    }
+                }
+                if mail
+                    .activation_pending(peer)?
+                    .iter()
+                    .any(|record| record.batch == active.batch)
+                {
+                    mail.update_activation(
+                        peer,
+                        &active.batch,
+                        Some("released"),
+                        None,
+                        None,
+                        Some("accepted CodeBuddy batch could not be reconciled"),
+                    )?;
+                }
+            }
+            "requested" => {
+                mail.update_activation(
+                    peer,
+                    &active.batch,
+                    Some("released"),
+                    None,
+                    None,
+                    Some("abandoned requested CodeBuddy attempt"),
+                )?;
+            }
+            _ => {}
+        }
+    }
+    let mut eligible = Vec::new();
+    for msg in messages {
+        if msg.to == peer.address
+            && mail
+                .delivery(msg)
+                .is_ok_and(|delivery| delivery.state == "queued")
+        {
+            eligible.push(msg.clone());
+        }
+    }
+    if eligible
+        .iter()
+        .any(|message| message.mode == DeliveryMode::Steer)
+    {
+        eligible.retain(|message| message.mode == DeliveryMode::Steer);
+    }
+    eligible.truncate(stateroot_core::peers::MAX_BATCH_MESSAGES);
+    if eligible.is_empty() {
         return Ok(None);
     }
     let Some(launcher) = editor() else {
@@ -365,7 +535,15 @@ pub(super) async fn wake(
     let dir = workspace(&dir);
     let mut client = Client::open(&launcher, dir, Vec::new()).await?;
     client.load(dir, peer).await?;
-    client.deliver(mail, peer, msg).await?;
+    client.deliver_batch_locked(mail, peer, &eligible).await?;
+    if mail
+        .activation_pending(peer)?
+        .iter()
+        .any(|record| record.state == "accepted")
+    {
+        let _ = &checkout;
+        return Ok(Some(super::COALESCED_WAKE));
+    }
     Ok(Some(
         "Check the CodeBuddy exchange receipt for presentation.",
     ))

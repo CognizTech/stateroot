@@ -305,11 +305,22 @@ stateroot peer notify "$recipient" 'Correction to the proposed field name' --as 
 
 Only explicit links expand the selection. Follow-up, correction, duplicate
 and retry links preserve the original exchange. Use `--worker-launch` and
-`--worker-attempt` together to identify an attempt. These are declared links.
-A reply remains attached to the precise question it answers. A briefing does
-not acknowledge messages, authorize work or trigger execution. Inspect
-individual receipt states and any partial coverage before drawing conclusions.
-Use `peer show` on older versions.
+`--worker-attempt` together to identify an attempt, or `--delegation <id>`
+for a delegation. These are declared links. A reply remains attached to the
+precise question it answers. A briefing does not acknowledge messages,
+authorize work or trigger execution. Inspect individual receipt states and
+any partial coverage before drawing conclusions. Use `peer show` on older
+versions.
+
+A notification always warrants assessment and possible action, with no
+mandatory reply. Use the existing silent `peer ack` only for a simple receipt
+when needed, and never acknowledge an acknowledgement. If you manually inspect
+a pending notice or reply early, follow it with that silent `peer ack` from
+the addressed checkout so the receipt is recorded and it is not redelivered;
+a receipt is bookkeeping, never a conversational reply. Explicit acceptance,
+requested confirmation, changed state and genuine technical discussion remain
+unrestricted; do not apply keyword filters, budgets or turn caps, require a
+state lookup, add approvals or steer unrelated work.
 
 ## `stateroot peer`
 
@@ -366,11 +377,29 @@ Use the exact address from your session’s hook or `peer join --harness <harnes
 --session <native-session-id>`. The list contains registered addresses, including
 sessions that may have closed. Retrying an uncertain send with the same
 `--request-id <uuid>`, recipient and text returns the original question. The
-recipient can acknowledge a manually read notice with `peer ack <thread> --as <address>`.
+recipient can record a manually read notice early with the silent
+`peer ack <thread> --as <address>` from the receiving checkout so it is not
+redelivered; a receipt is bookkeeping, never a conversational reply, and never
+acknowledge an acknowledgement.
 For asks and notices, `fork:<name>`, `plan:<open-plan-id>`, or
 `trunk:<harness>` selects a unique registered session. Ambiguous matches
 require an exact address. A retry with the same selector and request ID stays
 bound to the original recipient. A one-way `peer notify` carries no request for a reply.
+
+Coordinate proactively at a material dependency, blocker, changed contract or
+decision owned by another session. Address the exact owner directly within
+your existing permissions, include the plan, fork, file, root or exchange and
+the action needed, continue independent work while you wait, and consolidate
+related questions. Choose the surface from actual work state and context:
+reuse an existing authoritative session at its exact address, open a fresh
+focused peer with `peer create`, use bounded `delegate` for an independent
+task, or return to an existing worker as `delegate:<exact-id>`. `peer list`,
+`peer status`, `delegate list --json`, `delegate status <id> --json`,
+`delegate depth --json` and `delegate targets --json` report registrations,
+worker links, depth, runtime and capability evidence. Missing or unverified
+evidence stays unknown; sessions are never replaced automatically. Reuse the
+same `--request-id <uuid>` when retrying an uncertain send and the same
+`--key <k>` (the delegation ID) on a delegation retry.
 
 ### Broadcast within a project
 
@@ -387,9 +416,17 @@ The request UUID pins the original recipients. Use a caller-generated `--request
 
 Find the delegation in the original checkout with `stateroot delegate list`.
 Inspect `stateroot delegate status <id> --json` for its execution status,
-native peer and resume evidence. Both asks and notices accept
+native peer, resume evidence and `coordination` block: the `delegate:<id>`
+selector, `worker_link` (`verified` with the exact address, or `unknown` with
+its reason), recorded depth allowance, runtime status and explicit `unknowns`.
+`delegate list --json` rows carry the same `worker_link` state for the
+current attempt and each retained retry. Unknown link evidence is not worker
+failure or permission to replace the session. Both asks and notices accept
 `delegate:<exact-id>` locally, including trunk workers addressed from a fork.
 A fresh send targets the current attempt. An exact address pins one session.
+Link a follow-up to the exchange with `--relates-to`/`--relation`, or to a
+specific attempt with `--worker-launch` and `--worker-attempt` (or
+`--delegation <id>`).
 
 ```sh
 stateroot peer ask delegate:console-worker 'Confirm and execute' --plan "$plan_id" --as "$self"
@@ -609,6 +646,19 @@ reassignment. The separate `sessions` list shows registrations without a
 matched worker launch. A registered session may have closed. After a restart,
 check uncertain workers and their saved results before starting another attempt.
 
+Records carry compact decision support for choosing a coordination surface.
+Every record row and retained retry includes `worker_link`: `verified` with
+the launch's exact native peer address, or `unknown` with an explicit reason
+(no observation yet, multiple sessions, unreadable link or a missing legacy
+launch). `delegate status <id> --json` adds a `coordination` object
+(`stateroot.delegation-coordination.v1`) with the `delegate:<id>` selector,
+`worker_link`, recorded `depth` allowance (`null` with an unknown notice for
+older records), `runtime_status` and an `unknowns` array. These are evidence
+fields, not routing instructions: the agent chooses whether to reuse an
+existing worker or authoritative session, ask the exact peer, start a fresh
+focused peer or delegate bounded work. Unknown evidence never proves failure,
+permission to replace a session, or a completed outcome.
+
 - **The worker** — the spawn launches a detached copy of the same binary
   (hidden `--_worker`) with stdout/stderr redirected into
   `.stateroot/delegations/<ts>-<h>-d<depth>-<launch>.log`. The worker runs the full
@@ -636,7 +686,12 @@ check uncertain workers and their saved results before starting another attempt.
   session's registered address with `--as <address>`. The continuity service
   recovers pending notices, and each host uses its usual peer delivery path.
   An idle Cursor Desktop chat needs its next prompt. Launches without an exact
-  caller still appear in the normal status and digest.
+  caller still appear in the normal status and digest. A return notification
+  warrants assessment of the outcome, root and coordination evidence and
+  possible action, with no mandatory reply; if inspected early from pending
+  mail, follow with the silent `peer ack` so the receipt is recorded and it is
+  not redelivered. A receipt is bookkeeping, never a conversational reply;
+  never acknowledge an acknowledgement.
 - **Resolution** — the target must be a registry cli-mode harness whose
   binary probes on PATH. Unknown harnesses, handoff-only harnesses (e.g.
   `cursor`), and missing binaries are loud errors listing the available
@@ -1111,6 +1166,42 @@ fi
 stateroot checkpoint --note "hello extension ran ($*)"
 echo "checkpoint recorded in $STATEROOT_PROJECT_DIR"
 ```
+
+## `stateroot usage` — local usage intelligence
+
+`stateroot usage` prints an on-demand report for the current project.
+`stateroot usage --json` emits one `stateroot.usage.v1` document. The
+command reads eligible local Codex usage events, canonical session headers,
+delegation records and peer receipts. It distinguishes human and
+peer-initiated turns, model calls, raw/cached/uncached input and output, and
+messages versus native acceptances and presentations. Unique model-start
+wakes stay unlabeled unless independently observed; wake-detail text,
+suppression, passive queueing and shared native receipts are not counted as
+unique model starts. Peer messages are counted per recipient and leg.
+Codex peer turns require the exact `StateRoot peer delivery` identity, with
+native `task_started` / `turn_attribution` when present. A user quoting
+`peer show` stays human. A composer turn that quotes an earlier delivery
+also stays human and is excluded from exchange totals.
+
+Filters: `--harness`, `--session`, `--plan`, `--delegation`, `--exchange`.
+Plan, delegation and exchange filters keep a session only when that row is
+independently attributed. Exact exchange ids are required. `--session`
+keeps the full session. `--exchange` and independently mapped `--plan`
+keep only uniquely attributable turn token deltas, so a later composer
+follow-up in the same rollout is not charged to the peer. If one turn
+contains several distinct delivery identities, those tokens stay in the
+session total and are marked non-attributable rather than split or
+multiplied; exchange tokens and prices then stay unavailable, with a
+coverage note. Weak plan mappings from peer registration alone do not
+inherit session tokens. If a filter has
+no independent mapping, token totals stay unavailable rather than inheriting
+unrelated sessions. Pages use `--limit` and `--offset`. Missing or
+unsupported counters are omitted, never invented as zero. Duplicate Codex
+cumulative totals and retry repeats are not double-counted. Truncated tails
+mark coverage partial.
+Prices appear only when `--input-rate` and `--output-rate` are supplied
+(optional `--cached-input-rate`). The report never includes prompts,
+credentials, raw paths or transcript text.
 
 ## `stateroot session` — canonical sessions & cross-harness transfer
 

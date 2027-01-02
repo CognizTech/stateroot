@@ -276,3 +276,134 @@ fn legacy_requests_without_frontmatter_keep_canonical_package_identity() {
         assert!(!sidecar.to_string().contains("skill-authoring"));
     }
 }
+
+/// Guidance comparison against the pre-revision skill text: the old bundle
+/// instructed agents to "answer or acknowledge each delivery" and to
+/// acknowledge a reply "when reading it manually", without distinguishing a
+/// simple receipt from an acknowledgement loop or protecting explicit
+/// decisions and technical negotiation. This checks the packaged guidance
+/// shipped by `init` against the practical scenarios: acknowledgement loop,
+/// binding correction, legitimate prolonged negotiation, and worker-return
+/// notification. It is a deterministic text contract only — it does not
+/// measure model behavior, latency, or live session outcomes.
+#[test]
+fn packaged_skill_guidance_covers_coordination_scenarios() {
+    let (config, home) = homes();
+    let project = tempfile::tempdir().unwrap();
+    stateroot(config.path(), home.path(), project.path())
+        .arg("init")
+        .assert()
+        .success();
+    let package = home.path().join(".stateroot/skills/stateroot");
+    let skill = std::fs::read_to_string(package.join("SKILL.md")).expect("seeded SKILL.md");
+    let protocol = std::fs::read_to_string(package.join("references/protocol.md"))
+        .expect("seeded protocol reference");
+    assert!(
+        home.path()
+            .join(".agents/skills/stateroot/SKILL.md")
+            .is_file(),
+        "the product skill projection is materialized"
+    );
+    let compact = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let skill = compact(&skill);
+    let protocol = compact(&protocol);
+
+    // Acknowledgement loop: old guidance required acknowledging every delivery
+    // and replies; the revised text keeps a receipt optional and stops the loop.
+    for legacy in [
+        "Answer or acknowledge each delivery addressed to you independently.",
+        "When reading a notice or reply early, acknowledge it in the addressed checkout.",
+        "Acknowledge a reply with `stateroot peer ack <thread> --as <self>` when reading it manually.",
+    ] {
+        assert!(
+            !skill.contains(legacy),
+            "legacy acknowledgement-loop guidance remains: {legacy}"
+        );
+    }
+    for required in [
+        "A notification always warrants assessment and possible action, with no mandatory reply.",
+        "silent `peer ack` only for a simple receipt when needed, and never acknowledge an acknowledgement.",
+        "Never acknowledge an acknowledgement.",
+    ] {
+        assert!(
+            skill.contains(required) || protocol.contains(required),
+            "missing notification/acknowledgement guidance: {required}"
+        );
+    }
+    // Early manual inspection still records a silent receipt so the notice is
+    // not redelivered; the receipt is never a conversational acknowledgement.
+    for required in [
+        "so the receipt is recorded and it is not redelivered",
+        "never a conversational reply",
+    ] {
+        assert!(
+            skill.contains(required) || protocol.contains(required),
+            "missing early-inspection receipt guidance: {required}"
+        );
+    }
+
+    // Binding correction: the owner gets the change with explicit links, and
+    // corrections stay distinct from decisions and urgent requests.
+    for required in [
+        "Keep corrections, decisions and unrelated urgent requests distinct.",
+        "--relates-to <exchange> --relation correction|followup|retry|duplicate",
+        "--worker-launch <uuid> --worker-attempt <n>",
+        "--delegation <id>",
+        "reuse the original `--request-id` only for an uncertain retry of the same send.",
+    ] {
+        assert!(
+            skill.contains(required) || protocol.contains(required),
+            "missing correction/link guidance: {required}"
+        );
+    }
+
+    // Legitimate prolonged negotiation: explicit decisions, confirmations,
+    // changed state and technical discussion remain unrestricted; no keyword
+    // filters, budgets, turn caps, passive default or forced state lookup.
+    for required in [
+        "Explicit acceptance, requested confirmation, changed state and genuine technical discussion continue unrestricted",
+        "do not apply keyword filters, budgets or turn caps, default to passivity, require a state lookup, add approvals or steer unrelated work",
+    ] {
+        assert!(
+            skill.contains(required) || protocol.contains(required),
+            "missing negotiation protection: {required}"
+        );
+    }
+
+    // Worker-return notification: assessment and evidence inspection are
+    // required, a reply is optional, and the worker link/coordination report
+    // carries unknown evidence explicitly.
+    for required in [
+        "When the return notification arrives, inspect the retained outcome, root and `coordination` evidence before acting",
+        "A worker-return notification warrants assessment and possible action, with no mandatory reply.",
+        "worker_link",
+        "selector",
+        "unknowns",
+    ] {
+        assert!(
+            skill.contains(required) || protocol.contains(required),
+            "missing worker-return guidance: {required}"
+        );
+    }
+
+    // Selection guidance: reuse an authoritative session, fresh peer, bounded
+    // delegation or existing worker using actual state and evidence.
+    for required in [
+        "reuse an existing authoritative session at its exact address",
+        "open a fresh focused peer with `peer create`",
+        "use bounded `delegate` for an independent task",
+        "return to an existing worker as `delegate:<exact-id>`",
+        "Missing or unverified evidence stays unknown; never guess a recipient or replace a session automatically.",
+        "Coordinate proactively at a material dependency, blocker, changed contract or decision that affects another owner.",
+        "Address the exact owner directly within existing permissions",
+        "Consolidate related questions into one message.",
+        "warn the API owner before changing a shared contract",
+        "Reuse the same `--request-id <uuid>` when retrying an uncertain send",
+        "A delegation retry reuses its `--key <k>` (the delegation ID)",
+    ] {
+        assert!(
+            skill.contains(required),
+            "missing selection/proactive guidance: {required}"
+        );
+    }
+}

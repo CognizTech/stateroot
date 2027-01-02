@@ -1913,6 +1913,7 @@ fn status(ctx: &Ctx, id: &str, json_out: bool) -> Result<()> {
     let task = record.get("task").and_then(Value::as_str).unwrap_or("");
     let identity = worker::describe(&ctx.cwd, &record);
     let runtime_inspection = runtime::inspect_record(&record);
+    let coordination = runtime::coordination(&record, &identity);
     if json_out {
         println!(
             "{}",
@@ -1921,7 +1922,8 @@ fn status(ctx: &Ctx, id: &str, json_out: bool) -> Result<()> {
             "worker_launch":record["worker_launch"],"parent_launch":record["parent_launch"],
             "parent_harness":record["parent_harness"],"caller_fork":record["caller_fork"],
             "worker_depth":record["worker_depth"],"max_depth":record["max_depth"],"remaining":record["remaining"],"fork_id":record["fork_id"],
-            "worktree":record["worktree"],"worker":identity,"runtime":runtime_inspection})
+            "worktree":record["worktree"],"worker":identity,"runtime":runtime_inspection,
+            "coordination":coordination})
         );
         return Ok(());
     }
@@ -1938,6 +1940,8 @@ fn status(ctx: &Ctx, id: &str, json_out: bool) -> Result<()> {
             "  worker depth: {worker}/{limit} · remaining generations: {}",
             limit.saturating_sub(worker)
         );
+    } else {
+        println!("  worker depth: unknown (record predates depth fields)");
     }
     if let Some(address) = identity["address"].as_str() {
         println!(

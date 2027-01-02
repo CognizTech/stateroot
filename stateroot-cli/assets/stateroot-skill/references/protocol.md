@@ -168,16 +168,23 @@ and available resources. Use separate worktrees for overlapping writes.
 
 ## Broadcast retries
 
-Use one `--to` per intended session within the project. Exact addresses and unique `delegate:`, `fork:`, `trunk:` and `plan:` selectors work. Use `--request-id <uuid>` before sending when interruption is possible. A retry from the same address with the same ID, selectors, message, mode and reply choice reuses the saved recipients. Inspect each exchange with `peer show <thread>`. A pending native receipt can outlast the sender. Ask for replies with `--ask` and check each one before treating the group as ready.
+Use one `--to` per intended session within the project. Exact addresses and unique `delegate:`, `fork:`, `trunk:` and `plan:` selectors work. Use `--request-id <uuid>` before sending when interruption is possible. A retry from the same address with the same ID, selectors, message, mode and reply choice reuses the saved recipients. Inspect each exchange with `peer show <thread>`. A pending native receipt can outlast the sender. Ask for replies with `--ask` and check each one before treating the group as ready. A notice warrants assessment and possible action with no mandatory reply; if you inspect it early from pending mail, follow with the silent `peer ack` so the receipt is recorded and it is not redelivered, never a conversational acknowledgement; use the existing silent `peer ack` only for a simple receipt when needed, and never acknowledge an acknowledgement. Link related exchanges explicitly (`--relates-to` with `--relation followup|correction|retry|duplicate`, or `--worker-launch` with `--worker-attempt` for an attempt).
 
 ## Returning to a worker
 
 A delegation ID addresses its current attempt. Check `delegate status <id> --json`
-for the worker address and source. A failed plan lookup cannot establish who
-worked on a dependency. Match the task and checkout. Use the verified peer
-address directly to pin a particular attempt across later reassignments.
-An unresolved or ambiguous worker requires independent evidence. Never
-fall back to a guessed native chat alias.
+for the worker address, source and `coordination` block: `selector`
+(`delegate:<id>`), `worker_link` (`verified` with the exact address, or
+`unknown` with a reason), depth allowance, runtime status and explicit
+`unknowns`. `delegate list --json` rows carry the same `worker_link` state so
+an existing worker is distinguishable from an unlinked registration, and
+historical retry rows keep their own launch. A status of `unknown` is missing
+evidence, not worker failure or permission to replace the session. A failed
+plan lookup cannot establish who worked on a dependency. Match the task and
+checkout. Use the verified peer address directly to pin a particular attempt
+across later reassignments; use `delegate:<id>` for the current attempt. An
+unresolved or ambiguous worker requires independent evidence. Never fall back
+to a guessed native chat alias.
 
 `peer ask delegate:<id> 'Confirm and execute' --plan <exact-id> --as <self>`
 includes the sending checkout and current plan digest. Use an approved or
@@ -185,7 +192,20 @@ active plan there. Check the plan, ownership, dependencies and current body
 before working. The recipient resumes in its original checkout. Use the
 requested checkout for the new work only if the assignment allows it.
 This request neither moves a fork nor overrides another executor. Reply
-with acceptance or a specific conflict. Keep the exchange ID for follow-up.
+with acceptance or a specific conflict, or a specific blocker. Keep the
+exchange ID for follow-up. Link a later follow-up with `--relates-to`,
+`--relation`, `--worker-launch`/`--worker-attempt` and `--delegation`; reuse
+the original `--request-id` only for an uncertain retry of the same send.
+
+A worker-return notification warrants assessment and possible action, with no
+mandatory reply. Inspect the retained outcome, root and worker link before
+reporting or acting; if you inspect it early from pending mail, follow that
+reading with the silent `peer ack` from the receiving checkout so the receipt
+is recorded and the notice is not redelivered. Use the existing silent `peer
+ack` only for a simple receipt when needed, and never acknowledge an
+acknowledgement: a receipt is bookkeeping, never a conversational reply.
+Explicit acceptance, requested confirmation, changed state and genuine
+technical discussion proceed normally.
 
 Claude Code can require a one-time permission prompt in a fresh profile.
 If a reopen launch stalls, inspect the attached terminal and report any

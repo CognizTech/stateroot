@@ -204,7 +204,9 @@ Use the normal `delegate` command in a session with native tool-result hooks.
 When your host cannot provide the exact session in those hooks, pass your own
 registered peer address with `--as <address>`. The notice uses normal peer
 delivery, including the Cursor Desktop prompt fallback. Continue independent
-work while the worker runs. Inspect the retained outcome when it returns.
+work while the worker runs. When the return notification arrives, inspect the
+retained outcome, root and `coordination` evidence before acting; a notification
+warrants assessment and possible action, not a mandatory reply.
 
 ### Schedule agent work
 
@@ -280,28 +282,48 @@ fresh peer merely because the original has closed. See
 [closed-session recovery](references/protocol.md#closed-native-conversations).
 
 
-Initiate peer exchanges as part of normal project work. Ask the agent doing
-the related work as soon as its answer would affect your next decision. Send
-actionable findings or changes that affect its assignment, such as a revised
-API contract, a failed integration check, or a dependency that is ready to use.
-Include the relevant plan, fork, file, or root and the question or action needed.
-Continue independent work while you wait. Bring decisions that require the
-user's judgment to the user.
+Choose the surface that fits the actual work and context: reuse an existing
+authoritative session at its exact address when it owns the related work;
+open a fresh focused peer with `peer create` when no existing conversation
+fits; use bounded `delegate` for an independent task; or return to an existing
+worker as `delegate:<exact-id>`. Use `stateroot peer list`, `peer status`,
+`delegate list --json`, `delegate status <id> --json`, `delegate depth --json`
+and `delegate targets --json` for registrations, worker links, depth, runtime
+and capability evidence. Missing or unverified evidence stays unknown; never
+guess a recipient or replace a session automatically.
+
+Coordinate proactively at a material dependency, blocker, changed contract or
+decision that affects another owner. Address the exact owner directly within
+existing permissions: include the plan, fork, file, root or exchange and the
+one answer or action needed, then continue independent work. Consolidate
+related questions into one message. For example: warn the API owner before
+changing a shared contract; tell a worker its dependency or review finding is
+ready; report a failed integration check to the session that owns that part.
+Bring decisions that require the user's judgment to the user.
 
 When related updates arrive, use `stateroot peer brief <exchange> … --follow --json`
-to read the group once. Cite each source ID in a single owner update. Keep
-corrections, decisions and unrelated urgent requests distinct. Answer or
-acknowledge each delivery addressed to you independently. A briefing is read-only.
-Use `--relates-to <exchange> --relation correction` for a correction to the
-same peer. An ordinary follow-up leaves the running command alone. Reserve
-steering for an intentional interruption. Older CLIs can inspect each exchange
-with `peer show`. For cross-project work, keep the original grants separate.
+to read the group once. Cite each source exchange ID in a single owner update.
+Keep corrections, decisions and unrelated urgent requests distinct. Link a
+follow-up with `--relates-to <exchange> --relation correction|followup|retry|duplicate`;
+link a specific worker attempt with `--worker-launch <uuid> --worker-attempt <n>`
+or its delegation with `--delegation <id>`. A briefing is read-only; it does
+not acknowledge mail or authorize work. A notification always warrants
+assessment and possible action, with no mandatory reply. Use the existing
+silent `peer ack` only for a simple receipt when needed, and never acknowledge
+an acknowledgement. Explicit acceptance, requested confirmation, changed state
+and genuine technical discussion continue unrestricted: do not apply keyword
+filters, budgets or turn caps, default to passivity, require a state lookup,
+add approvals or steer unrelated work. An ordinary follow-up leaves the
+running command alone; reserve steering for an intentional interruption. Older
+CLIs can inspect each exchange with `peer show`. For cross-project work, keep
+the original grants separate.
 
 For a previous worker, find its original task in `stateroot delegate list` in
 the delegating checkout. Check `stateroot delegate status <id> --json` for
-the attempt, native session, checkout and wake evidence. Address that worker
-as `delegate:<exact-id>` with `peer ask` or `peer notify`. To request a new
-plan, send `stateroot peer ask delegate:<id> 'Please take this plan and confirm' --plan <plan-id> --as <self>`
+the attempt, checkout, wake evidence, `coordination.worker_link` and explicit
+unknowns. Address the current attempt as `delegate:<exact-id>`; use the
+verified `worker` address to pin one historical attempt across later retries.
+To request a new plan, send `stateroot peer ask delegate:<id> 'Please take this plan and confirm' --plan <plan-id> --as <self>`
 from the intended working checkout. Confirm acceptance before treating it
 as assigned. If unbound, never guess a recipient from an alias, plan author
 or last active session. See [worker identity](references/protocol.md#returning-to-a-worker).
@@ -311,16 +333,19 @@ your own hook as `--as <self>`. If a hook supplies no address, `peer join --harn
 <harness> --session <native-session-id>` registers your verified native session ID.
 The list shows recorded registrations. A session may have closed since registration.
 
-- Ask with `stateroot peer ask <peer> '<question>' --as <self>`. Reuse the same `--request-id <uuid>` when retrying an uncertain send.
+- Ask with `stateroot peer ask <peer> '<question>' --as <self>`. Reuse the same `--request-id <uuid>` when retrying an uncertain send; `peer create` and `peer broadcast` accept the same stable ID. A delegation retry reuses its `--key <k>` (the delegation ID); use `--operation-id` where another command offers a stable retry ID.
 - For a result that needs no answer, use `stateroot peer notify <peer> '<update>' --as <self>`. You can address a unique `fork:<name>`, `plan:<open-plan-id>` or `trunk:<harness>` directly. Resolve ambiguous registrations with `peer list`.
 - Normal delivery uses the host’s follow-up queue where supported. Request `--mode steer` when the new information changes work in progress. Inspect the actual mode and the receiving leg’s presentation before claiming the other agent saw the message.
 - When given an exchange ID, read it once with `stateroot peer show <thread>` from any checkout of that project. Check the question or reply addressed to you.
 - When asked to check for messages without an exchange ID, run `stateroot peer inbox --session <your-native-id> --actor <your-harness>` once in the project. It checks this conversation across forks and identifies the receiving checkout. An empty result completes the request. Use `peer inbox --as <self>` for a checkout-specific lookup. If the identity mismatches, report it. Do not switch actors, enumerate peers or page through resume to find mail.
-- Answer questions addressed to you during your normal work with `stateroot peer reply <thread> '<answer>' --as <self>`. Acknowledge a reply with `stateroot peer ack <thread> --as <self>` when reading it manually.
+- Answer questions addressed to you during your normal work with `stateroot peer reply <thread> '<answer>' --as <self>`. Acknowledge a reply with `stateroot peer ack <thread> --as <self>` only when a simple receipt is needed.
 
-When reading a notice or reply early, acknowledge it in the addressed checkout.
-Answering a question also acknowledges it. If a follow-up arrives later, match
-the exact exchange and recipient against work already handled in this session.
+When you manually inspect a pending notice or reply early, follow it with the
+silent `peer ack` in the addressed checkout so the receipt is recorded and it
+is not redelivered; answering a question also acknowledges it. That is
+bookkeeping, never a conversational reply. Never acknowledge an
+acknowledgement. If a follow-up arrives later, match the
+exact exchange and recipient against work already handled in this session.
 Skip repeated work and duplicate status updates. A reply on the same thread
 can be new. Presentation alone does not prove the task was completed.
 
@@ -501,6 +526,7 @@ without refreshing it. See the protocol reference for tool names and evidence li
 | `stateroot ext list` | extensions discovered on PATH | any `stateroot-<name>` executable on PATH runs as `stateroot <name>` — you can add commands yourself by writing one |
 | `stateroot projects` / `--json` / `--prune` | every initialized project on this machine | discover the requested project and its path. The same listing is available through `projects_list` |
 | `stateroot session sync` / `list` / `show` | canonical session store | supported harness sessions → `.stateroot/local/sessions/`; DSH v0 and v4 (including zstd) are read; qualified Codex boundaries and settled Claude prefixes retain local native archives automatically |
+| `stateroot usage [--json] [--harness H] [--session ID] [--plan ID] [--delegation ID] [--exchange ID] [--limit N] [--offset N]` | local usage intelligence | on-demand project report of turns, Codex token counters, delegation and peer receipts; peer legs are counted per recipient; Codex peer turns need the exact delivery identity; `--exchange` keeps only uniquely attributable turn deltas; joined multi-delivery turns stay non-attributable; plan/delegation/exchange filters otherwise leave totals unavailable; missing coverage stays unlabeled; prices appear only with explicit `--input-rate` and `--output-rate` |
 | `stateroot session transfer <id> --to pi\|dsh\|claude` | resume a session in another harness | writes a real native session file (DSH v0, Claude JSONL chain); whole history; fidelity report (native/adapted/dropped); `--dry-run` previews |
 | `stateroot session restore <archive> --operation-id <uuid> [--home DIR]` | write a retained Claude archive as a new native session | fresh session id, no-overwrite creation, parsed back before the operation is recorded; idempotent operation UUID; `--home` targets a temporary home for preview |
 | `stateroot session transfer <id> --to codex --archive <digest> --operation-id <uuid>` | qualified native recovery | exact retained boundary → distinct native fork; retry the same UUID; no model prompt is sent. Continue with the returned native Codex resume command; `session show <id> --operation-id <uuid>` observes native output. See [native recovery](references/protocol.md#qualified-native-codex-recovery). |

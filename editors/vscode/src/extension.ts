@@ -66,6 +66,7 @@ import {
 import { anyCliBinaryExists } from "./cliInstall";
 import { emptyInventory, parseInventory, parseMcpDiagnosis, type IntelligenceInventory } from "./intelligence";
 import { parsePlanGraph, type PlanGraphView } from "./planGraph";
+import { emptyUsage, isUsageCommandUnavailable, parseUsageReport, type UsageView } from "./usage";
 import {
   classifySetupFailure,
   editorHarness,
@@ -104,6 +105,8 @@ export function activate(context: vscode.ExtensionContext) {
   let intelligenceRoot: string | undefined;
   let planGraph: PlanGraphView | undefined;
   let planGraphRoot: string | undefined;
+  let usage: UsageView | undefined;
+  let usageRoot: string | undefined;
   const selectedForks = new Set<string>();
   let poll: NodeJS.Timeout | undefined;
   let store: StoreState | undefined;
@@ -161,6 +164,7 @@ export function activate(context: vscode.ExtensionContext) {
       integrationStale,
       intelligence: intelligenceRoot === root ? intelligence : undefined,
       planGraph: planGraphRoot === root ? planGraph : undefined,
+      usage: usageRoot === root ? usage : undefined,
       tab: selectedTab,
       dismissedInbox: dismissedFor(root),
       thisHarness: THIS_HARNESS,
@@ -387,6 +391,26 @@ export function activate(context: vscode.ExtensionContext) {
     if (projectRoot() === root) push();
   });
 
+  const refreshUsage = singleFlight(async () => {
+    const root = projectRoot();
+    if (!root) return;
+    usage = emptyUsage({ loading: true });
+    usageRoot = root;
+    if (projectRoot() === root) push();
+    try {
+      const text = await runCli(["usage", "--json", "--limit", "50"], root, 30_000, cliPath());
+      usage = parseUsageReport(text);
+    } catch (error) {
+      if (isUsageCommandUnavailable(error)) {
+        usage = emptyUsage({ legacy: true });
+      } else {
+        usage = emptyUsage({ unavailable: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    usageRoot = root;
+    if (projectRoot() === root) push();
+  });
+
   const refreshDelegationTargets = async (root: string): Promise<DelegationTargets> => {
     try {
       const report = await readDelegationTargets(root);
@@ -531,6 +555,7 @@ export function activate(context: vscode.ExtensionContext) {
       workbench.reveal(tab);
       push();
       if (tab === "intelligence") void refreshIntelligence();
+      if (tab === "usage") void refreshUsage();
       if (tab === "lineage" && (!lineage || lineageUnavailable)) void refreshLive();
       if (tab === "work" || tab === "crew") {
         void refreshLive();
@@ -552,6 +577,7 @@ export function activate(context: vscode.ExtensionContext) {
       }
       push();
       if (selectedTab === "intelligence") void refreshIntelligence();
+      if (selectedTab === "usage") void refreshUsage();
       if (selectedTab === "lineage" && (!lineage || lineageUnavailable)) void refreshLive();
       if (selectedTab === "work" || selectedTab === "crew") {
         void refreshLive();
@@ -1249,6 +1275,7 @@ export function activate(context: vscode.ExtensionContext) {
         void refreshMergeVerification();
       }
       if (selectedTab === "intelligence") void refreshIntelligence();
+      if (selectedTab === "usage") void refreshUsage();
       if (["plans", "work", "crew"].includes(selectedTab)) void refreshPlanGraph();
     }),
     vscode.commands.registerCommand("stateroot.delegatePlan", async () => {
@@ -1282,6 +1309,7 @@ export function activate(context: vscode.ExtensionContext) {
       reconcile(["*", "manual"]);
       void refreshLive();
       if (selectedTab === "intelligence") void refreshIntelligence();
+      if (selectedTab === "usage") void refreshUsage();
       if (workbench.visible && (selectedTab === "work" || selectedTab === "crew")) void refreshMergeVerification();
       if (["plans", "work", "crew"].includes(selectedTab)) void refreshPlanGraph();
     }),

@@ -23,6 +23,7 @@ import { deriveParallelWork, type LineageProjection, type ParallelWorkCard } fro
 import type { MergeAttempt } from "./mergeAttempt";
 import type { DelegateListRecord, DelegateListReport } from "./cli";
 import type { IntelligenceInventory } from "./intelligence";
+import type { UsageView } from "./usage";
 import type { PlanGraphView } from "./planGraph";
 
 export interface Snapshot {
@@ -80,6 +81,7 @@ export interface Snapshot {
   wikiPages: WikiPage[];
   intelligence?: IntelligenceInventory;
   planGraph?: PlanGraphView;
+  usage?: UsageView;
 }
 
 export function snapshot(opts?: {
@@ -106,6 +108,7 @@ export function snapshot(opts?: {
   integrationStale?: boolean;
   intelligence?: IntelligenceInventory;
   planGraph?: PlanGraphView;
+  usage?: UsageView;
 }, store?: StoreState): Snapshot | { initialized: false } {
   const root = store?.root ?? projectRoot();
   if (!root) return { initialized: false };
@@ -262,6 +265,7 @@ export function snapshot(opts?: {
     wikiPages,
     intelligence: opts?.intelligence,
     planGraph: opts?.planGraph,
+    usage: opts?.usage,
   };
 }
 

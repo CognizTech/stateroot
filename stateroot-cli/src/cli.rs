@@ -110,6 +110,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Local usage intelligence for this project (on demand; human or JSON).
+    Usage(UsageArgs),
     /// List every initialized project on this machine (the global registry
     /// window) with live state hints. For fixed-workspace agents and
     /// cross-project work: discover here, then move into the project.
@@ -1962,6 +1964,43 @@ pub struct RemoveArgs {
     /// kimi-code/claude-code transcript sessions bound to this path.
     #[arg(long)]
     pub full: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UsageArgs {
+    /// Machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Restrict to one harness id.
+    #[arg(long)]
+    pub harness: Option<String>,
+    /// Restrict to one exact session id.
+    #[arg(long)]
+    pub session: Option<String>,
+    /// Restrict to records independently attributed to this plan id.
+    #[arg(long)]
+    pub plan: Option<String>,
+    /// Restrict to one delegation id.
+    #[arg(long)]
+    pub delegation: Option<String>,
+    /// Restrict to one peer exchange/thread id.
+    #[arg(long)]
+    pub exchange: Option<String>,
+    /// Page size (default 50, max 200).
+    #[arg(long)]
+    pub limit: Option<usize>,
+    /// Page offset.
+    #[arg(long)]
+    pub offset: Option<usize>,
+    /// Explicit uncached/raw input rate per million tokens. Price is omitted without rates.
+    #[arg(long)]
+    pub input_rate: Option<f64>,
+    /// Explicit cached-input rate per million tokens. Defaults to --input-rate when pricing.
+    #[arg(long)]
+    pub cached_input_rate: Option<f64>,
+    /// Explicit output rate per million tokens. Price is omitted without rates.
+    #[arg(long)]
+    pub output_rate: Option<f64>,
 }
 
 #[derive(Debug, Args)]

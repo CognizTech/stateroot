@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use stateroot_core::{
     harness_install, local_store,
-    peers::{DeliveryMode, Mailbox, Message, Peer},
+    peers::{ActivationRecord, DeliveryMode, Mailbox, Message, Peer},
     safe_io::{atomic_replace_json, ResourceMutationGuard},
 };
 use std::{
@@ -23,6 +23,8 @@ const WATCH: &str = "claude-watch.json";
 struct Submission {
     transcript: PathBuf,
     offset: u64,
+    #[serde(default)]
+    batch: Vec<String>,
 }
 
 fn receiver_dir(mail: &Mailbox, peer: &Peer) -> Result<PathBuf> {
@@ -78,6 +80,20 @@ fn submission_path(dir: &Path, message: &Message) -> PathBuf {
     dir.join(format!("claude-issued-{}.json", message.thread))
 }
 
+fn leg_for_thread(mail: &Mailbox, peer: &Peer, thread: &str) -> Result<Message> {
+    let exchange = mail.thread(thread)?;
+    if exchange.question.message.to == peer.address {
+        return Ok(exchange.question.message);
+    }
+    if let Some(reply) = exchange
+        .reply
+        .filter(|reply| reply.message.to == peer.address)
+    {
+        return Ok(reply.message);
+    }
+    anyhow::bail!("retained exchange has no leg for the addressed Claude peer")
+}
+
 fn reconcile(mail: &Mailbox, peer: &Peer, dir: &Path, message: &Message) -> Result<bool> {
     let witness = submission_path(dir, message);
     let bytes = match fs::read(&witness) {
@@ -90,13 +106,25 @@ fn reconcile(mail: &Mailbox, peer: &Peer, dir: &Path, message: &Message) -> Resu
     if !issued.transcript.try_exists()? {
         return Ok(false);
     }
+    let messages: Vec<Message> = if issued.batch.is_empty() {
+        vec![message.clone()]
+    } else {
+        issued
+            .batch
+            .iter()
+            .map(|thread| leg_for_thread(mail, peer, thread))
+            .collect::<Result<Vec<_>>>()?
+    };
     let file = fs::File::open(transcript)?;
     let mut reader = BufReader::new(file);
     reader.seek(SeekFrom::Start(issued.offset))?;
-    let notice = super::peer::native_input(message);
+    let notice = super::peer::native_input_batch(&messages);
     for line in reader.lines() {
         let line = line?;
-        if !line.contains(&message.thread) {
+        if !messages
+            .iter()
+            .any(|message| line.contains(&message.thread))
+        {
             continue;
         }
         let Ok(row) = serde_json::from_str::<Value>(&line) else {
@@ -124,18 +152,62 @@ fn reconcile(mail: &Mailbox, peer: &Peer, dir: &Path, message: &Message) -> Resu
         if same_checkout && content.ends_with(&format!("{notice}\n\n</system-reminder>")) {
             let uuid = row["uuid"]
                 .as_str()
-                .context("Claude notification has no native ID")?;
-            mail.record_native(
-                message,
-                "claude-async-rewake",
-                DeliveryMode::Followup,
-                Some(uuid),
-            )?;
-            mail.acknowledge(peer, &message.thread)?;
+                .context("Claude notification has no native ID")?
+                .to_owned();
+            for message in &messages {
+                if !mail.delivery(message)?.presented {
+                    mail.record_native(
+                        message,
+                        "claude-async-rewake",
+                        DeliveryMode::Followup,
+                        Some(&uuid),
+                    )?;
+                    mail.acknowledge(peer, &message.thread)?;
+                }
+            }
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn active_activation(mail: &Mailbox, peer: &Peer, dir: &Path) -> Result<Option<ActivationRecord>> {
+    let Some(active) = mail.activation_active(peer)? else {
+        return Ok(None);
+    };
+    if active.route == "claude-async-rewake" {
+        let current = fs::read(dir.join(WATCH))
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned());
+        if active.host.as_deref() != current.as_deref() {
+            mail.update_activation(
+                peer,
+                &active.batch,
+                Some("released"),
+                None,
+                None,
+                Some("watch generation changed or restarted"),
+            )?;
+            return Ok(None);
+        }
+    }
+    Ok(Some(active))
+}
+
+fn reconcile_active(mail: &Mailbox, peer: &Peer, dir: &Path) -> Result<bool> {
+    let Some(active) = active_activation(mail, peer, dir)? else {
+        return Ok(false);
+    };
+    let mut any = false;
+    for thread in &active.threads {
+        let Ok(message) = leg_for_thread(mail, peer, thread) else {
+            continue;
+        };
+        if reconcile(mail, peer, dir, &message)? {
+            any = true;
+        }
+    }
+    Ok(any)
 }
 
 fn managed_receiver(handler: &Value) -> bool {
@@ -252,6 +324,7 @@ pub(super) fn signal(mail: &Mailbox, message: &Message) -> Result<Option<&'stati
     };
     let own = Mailbox::open(&checkout)?;
     let dir = receiver_dir(&own, &peer)?;
+    let _ = reconcile_active(&own, &peer, &dir)?;
     if reconcile(&own, &peer, &dir, message)? {
         return Ok(Some(
             "Claude Code presented the message in the addressed session.",
@@ -267,6 +340,35 @@ pub(super) fn signal(mail: &Mailbox, message: &Message) -> Result<Option<&'stati
         return Ok(Some(
             "Claude wake already submitted. Awaiting matching native transcript evidence.",
         ));
+    }
+    if let Some(active) = active_activation(&own, &peer, &dir)? {
+        let offer_guard = ResourceMutationGuard::acquire(dir.join("claude-offer"))?;
+        let requested_stale = active.state == "requested" && offer_guard.is_some();
+        if requested_stale {
+            // A hook crashed after recording its request and before accepting
+            // the native notification. Release that evidence; the retained
+            // row stays pending for transcript reconciliation and new mail
+            // can be signalled without resubmitting the uncertain row.
+            own.update_activation(
+                &peer,
+                &active.batch,
+                Some("released"),
+                None,
+                None,
+                Some("abandoned requested Claude submission"),
+            )?;
+        } else {
+            let signal = dir.join(SIGNAL);
+            let current = fs::read(&signal)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok());
+            if current.as_deref() != Some(message.thread.as_str())
+                && ResourceMutationGuard::acquire(dir.join("claude-signal"))?.is_some()
+            {
+                atomic_replace_json(&signal, &json!(message.thread))?;
+            }
+            return Ok(Some(super::peer::COALESCED_WAKE));
+        }
     }
     let Some(_signal) = ResourceMutationGuard::acquire(dir.join("claude-signal"))? else {
         return Ok(Some("The addressed Claude inbox is being signalled."));
@@ -289,6 +391,7 @@ fn offer(
     only: Option<&str>,
     generation: Option<&[u8]>,
 ) -> Result<u8> {
+    let mut remaining = Vec::new();
     for message in mail.inbox(peer, usize::MAX)? {
         if only.is_some_and(|thread| thread != message.thread) {
             continue;
@@ -296,33 +399,118 @@ fn offer(
         if reconcile(mail, peer, dir, &message)? {
             continue;
         }
-        let Some((_guard, offered)) = mail.offer_thread(peer, None, &message.thread)? else {
-            continue;
-        };
-        if mail.delivery(&offered)?.state != "queued" {
+        remaining.push(message);
+    }
+    if remaining.is_empty() {
+        return Ok(0);
+    }
+    let Some(_offer_guard) = ResourceMutationGuard::acquire(dir.join("claude-offer"))? else {
+        return Ok(0);
+    };
+    let mut accepted_active = false;
+    let current_watch = fs::read(dir.join(WATCH))
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned());
+    for active in mail.activation_pending(peer)? {
+        if active.route == "claude-async-rewake"
+            && active.host.as_deref() != current_watch.as_deref()
+        {
+            mail.update_activation(
+                peer,
+                &active.batch,
+                Some("released"),
+                None,
+                None,
+                Some("watch generation changed or restarted"),
+            )?;
             continue;
         }
-        let _scope = stateroot_core::safe_io::ResourceLock::acquire(dir.join("claude-scope.lock"))?;
-        if fs::read(dir.join(WATCH)).ok().as_deref() != generation {
-            return Ok(0);
+        if active.state == "requested" {
+            // The accepting hook never returned. Keep each retained row
+            // pending for transcript reconciliation, never resubmit it here.
+            mail.update_activation(
+                peer,
+                &active.batch,
+                Some("released"),
+                None,
+                None,
+                Some("abandoned requested Claude submission"),
+            )?;
+        } else if active.state == "accepted" {
+            accepted_active = true;
         }
-        let offset = match fs::metadata(transcript) {
-            Ok(meta) => meta.len(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error.into()),
+    }
+    if remaining
+        .iter()
+        .any(|message| message.mode == DeliveryMode::Steer)
+    {
+        // Explicit steering is delivered without waiting behind ordinary
+        // retained follow-ups.
+        remaining.retain(|message| message.mode == DeliveryMode::Steer);
+    } else if accepted_active {
+        // One accepted notification activation stays outstanding. Its
+        // retained rows must present before another activation is made.
+        return Ok(0);
+    }
+    remaining.truncate(stateroot_core::peers::MAX_BATCH_MESSAGES);
+    let mut claimed = Vec::new();
+    for message in remaining {
+        let Some(offer) = mail.offer_thread(peer, None, &message.thread)? else {
+            continue;
         };
+        if mail.delivery(&offer.1)?.state != "queued" {
+            continue;
+        }
+        claimed.push(offer);
+    }
+    if claimed.is_empty() {
+        return Ok(0);
+    }
+    let threads = claimed
+        .iter()
+        .map(|(_, message)| message.thread.clone())
+        .collect::<Vec<_>>();
+    let messages = claimed
+        .iter()
+        .map(|(_, message)| message.clone())
+        .collect::<Vec<_>>();
+    let _scope = stateroot_core::safe_io::ResourceLock::acquire(dir.join("claude-scope.lock"))?;
+    if fs::read(dir.join(WATCH)).ok().as_deref() != generation {
+        return Ok(0);
+    }
+    let offset = match fs::metadata(transcript) {
+        Ok(meta) => meta.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error.into()),
+    };
+    let host = fs::read(dir.join(WATCH))
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned());
+    let batch = uuid::Uuid::now_v7().to_string();
+    for message in &messages {
         atomic_replace_json(
-            &submission_path(dir, &offered),
+            &submission_path(dir, message),
             &serde_json::to_value(Submission {
                 transcript: transcript.to_owned(),
                 offset,
+                batch: threads.clone(),
             })?,
         )?;
-        mail.record_receiver_attempt(&offered)?;
-        eprintln!("{}", super::peer::native_input(&offered));
-        return Ok(2);
+        mail.record_receiver_attempt(message)?;
     }
-    Ok(0)
+    mail.record_activation_messages(
+        peer,
+        &batch,
+        "claude-async-rewake",
+        &messages,
+        "requested",
+        host.as_deref(),
+        None,
+    )?;
+    let _guards = claimed;
+    mail.update_activation(peer, &batch, Some("accepted"), None, None, None)?;
+    eprintln!("{}", super::peer::native_input_batch(&messages));
+    Ok(2)
 }
 
 /// The hook payload comes from Claude itself. Missing or anonymous native
