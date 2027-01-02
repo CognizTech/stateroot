@@ -138,15 +138,15 @@ fn collect_linked(rows: &[Value], linked: &mut HashSet<String>) {
     }
 }
 
-pub(super) fn report(project: &Path) -> Value {
+pub(super) fn report(project: &Path, entries: &[DelegationEntry]) -> Value {
     let mail = Mailbox::open(project).ok();
     let mut validator = LinkValidator::default();
     let mut records = Vec::new();
     let mut degraded = Vec::new();
-    for entry in delegation_status::read_entries(project) {
+    for entry in entries {
         match entry {
             DelegationEntry::Record(_, record) => {
-                records.push(row(project, &record, mail.as_ref(), &mut validator))
+                records.push(row(project, record, mail.as_ref(), &mut validator))
             }
             DelegationEntry::Degraded { path, reason } => degraded.push(json!({
                 "file": path.file_name().unwrap_or_default().to_string_lossy(),

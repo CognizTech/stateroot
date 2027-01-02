@@ -1273,3 +1273,297 @@ async fn reconnected_batch_recovery_preserves_order_identity_and_work_grant() {
     );
     new.shutdown();
 }
+
+fn store_attempt(cwd: &Path, row: &Value) {
+    let dir = cwd.join(".stateroot/delegations");
+    std::fs::create_dir_all(&dir).unwrap();
+    stateroot_core::safe_io::atomic_replace_json(
+        &dir.join(format!("{}.json", row["id"].as_str().unwrap())),
+        row,
+    )
+    .unwrap();
+}
+
+fn terminal_row(id: &str, outcome: &str, number: u64) -> Value {
+    json!({
+        "schema_version":"stateroot.delegation.v2","id":id,"harness":"commandcode",
+        "task":"isolated notification regression","ts":"2025-01-01T12:00:00Z",
+        "worker_launch":uuid::Uuid::new_v4().to_string(), "attempt":number,"outcome":outcome,
+        "exit_code":if outcome=="completed"{0}else{6},"outcome_root":format!("{number:040x}")
+    })
+}
+
+fn emit_notice(
+    mail: &stateroot_core::peers::Mailbox,
+    recipient: &str,
+    row: &Value,
+) -> stateroot_core::peers::Message {
+    let id = row["id"].as_str().unwrap();
+    let number = row["attempt"].as_u64().unwrap();
+    let body = stateroot_core::peers::delegation::outcome_text(
+        id,
+        number,
+        row["outcome"].as_str().unwrap(),
+        row,
+        row,
+    );
+    mail.outcome_notice(
+        recipient,
+        &body,
+        uuid::Uuid::now_v7(),
+        id,
+        number,
+        uuid::Uuid::parse_str(row["worker_launch"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_retires_only_the_exact_native_failure_and_status_can_settle_success() {
+    use stateroot_core::peers::Mailbox;
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let (cfg, home, cwd) = (config.path(), user.path(), project.path());
+    init_project(cfg, home, cwd);
+    let host = FakeQueue::start(
+        runtime.path().join("queue.sock"),
+        cwd.canonicalize().unwrap(),
+        "notice",
+    );
+    let mail = Mailbox::open(cwd).unwrap();
+    let parent = mail.join("codex", "parent-thread").unwrap();
+    let peer = &parent.address;
+    let other = mail.join("codex", "other-thread").unwrap();
+    let mut first = terminal_row("build", "failed", 1);
+    store_attempt(cwd, &first);
+    let failure = emit_notice(&mail, peer, &first);
+    assert!(bind_codex(cfg, home, cwd, peer, &host.socket));
+    assert_eq!(host.accepted.load(Ordering::SeqCst), 1);
+    let queued = host.queue.lock().unwrap()[0].clone();
+    assert!(queued["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("attempt 1"));
+    // Preserve unrelated user input even with identical text.
+    let mut user_input = queued.clone();
+    user_input["id"] = json!("human");
+    user_input["clientUserMessageId"] = json!("other");
+    host.queue.lock().unwrap().push(user_input.clone());
+
+    first["reserved_at"] = first["ts"].clone();
+    let mut second = terminal_row("build", "completed", 2);
+    second["retries"] = json!([first]);
+    store_attempt(cwd, &second);
+    let success = emit_notice(&mail, peer, &second);
+    // Even after a worker crash the next rejoin performs the same recovery.
+    join(cfg, home, cwd, "codex", "parent-thread");
+    let delivered = mail.delivery(&failure).unwrap();
+    assert_eq!(delivered.state, "superseded");
+    assert!(!delivered.presented);
+    assert_eq!(delivered.resolution.unwrap().superseded_by, Some(2));
+    assert!(!mail.delivery(&success).unwrap().presented);
+    assert_eq!(host.accepted.load(Ordering::SeqCst), 2);
+    {
+        let q = host.queue.lock().unwrap();
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0], user_input);
+        assert!(q[1]["input"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("attempt 2"));
+    }
+    // Dashboard polling and another conversation's status view are not handling.
+    json_run(cfg, home, cwd, &["delegate", "status", "build", "--json"]);
+    json_run(cfg, home, cwd, &["delegate", "list", "--json"]);
+    json_run(
+        cfg,
+        home,
+        cwd,
+        &[
+            "delegate",
+            "status",
+            "build",
+            "--as",
+            &other.address,
+            "--json",
+        ],
+    );
+    assert_eq!(mail.inbox(&parent, 10).unwrap().len(), 1);
+    assert_eq!(host.queue.lock().unwrap().len(), 2);
+    let status = json_run(
+        cfg,
+        home,
+        cwd,
+        &["delegate", "status", "build", "--as", peer, "--json"],
+    );
+    assert_eq!(status["attempt"], 2);
+    assert_eq!(mail.delivery(&success).unwrap().state, "reviewed");
+    assert!(mail.inbox(&parent, 10).unwrap().is_empty());
+    assert_eq!(*host.queue.lock().unwrap(), [user_input.clone()]);
+    // A subsequent outcome on a different launch must still wake. Never
+    // remove an edited prompt even if both submission identifiers survived.
+    let third = terminal_row("other", "failed", 1);
+    store_attempt(cwd, &third);
+    let changed = emit_notice(&mail, peer, &third);
+    join(cfg, home, cwd, "codex", "parent-thread");
+    let edited = {
+        let mut queue = host.queue.lock().unwrap();
+        queue[1]["input"][0]["text"] = json!("my edit");
+        queue[1].clone()
+    };
+    json_run(
+        cfg,
+        home,
+        cwd,
+        &["delegate", "list", "--as", peer, "--json"],
+    );
+    assert_eq!(mail.delivery(&changed).unwrap().state, "reviewed");
+    join(cfg, home, cwd, "codex", "parent-thread");
+    assert_eq!(*host.queue.lock().unwrap(), [user_input, edited]);
+    assert_eq!(host.accepted.load(Ordering::SeqCst), 3);
+    host.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_codex_user_input_repairs_a_missed_hook_without_replaying_the_notice() {
+    use stateroot_core::peers::Mailbox;
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let (cfg, home, cwd) = (config.path(), user.path(), project.path());
+    init_project(cfg, home, cwd);
+    let host = FakeQueue::start(
+        runtime.path().join("queue.sock"),
+        cwd.canonicalize().unwrap(),
+        "transcript",
+    );
+    let mail = Mailbox::open(cwd).unwrap();
+    let session = uuid::Uuid::new_v4().to_string();
+    let parent = mail.join("codex", &session).unwrap();
+    let row = terminal_row("one", "completed", 1);
+    store_attempt(cwd, &row);
+    let msg = emit_notice(&mail, &parent.address, &row);
+    assert!(bind_codex(cfg, home, cwd, &parent.address, &host.socket));
+    let prompt = host.queue.lock().unwrap().remove(0)["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let profile = home.join(".codex");
+    let sessions = profile.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let transcript = sessions.join(format!("rollout-fixture-{session}.jsonl"));
+    let db = rusqlite::Connection::open(profile.join("state_5.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE threads (id TEXT, rollout_path TEXT, archived INTEGER)")
+        .unwrap();
+    db.execute(
+        "INSERT INTO threads VALUES (?1,?2,0)",
+        rusqlite::params![session, transcript.to_str().unwrap()],
+    )
+    .unwrap();
+    drop(db);
+    let rejoin = || {
+        stateroot(cfg, home, cwd)
+            .env("CODEX_HOME", &profile)
+            .args(["peer", "join", "--harness", "codex", "--session", &session])
+            .assert()
+            .success();
+    };
+    let meta = json!({"type":"session_meta","payload":{"id":session,"cwd":cwd}});
+    let event = json!({"timestamp":chrono::Utc::now().to_rfc3339(),"type":"event_msg","payload":{"type":"user_message","message":prompt}});
+    let assistant = json!({"timestamp":event["timestamp"],"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"input_text","text":prompt}]}});
+    let mut quoted = event.clone();
+    quoted["payload"]["message"] = json!(format!("quoted: {prompt}"));
+    let mut old = event.clone();
+    old["timestamp"] = json!("2024-01-01T00:00:00Z");
+    let mut moved = meta.clone();
+    moved["payload"]["cwd"] = json!(runtime.path());
+    for invalid in [
+        format!("{meta}\n{assistant}\n{quoted}\n{old}\n"),
+        format!("{moved}\n{event}\n"),
+        format!("{meta}\n{event}"),
+    ] {
+        std::fs::write(&transcript, invalid).unwrap();
+        rejoin();
+        assert!(!mail.delivery(&msg).unwrap().presented);
+    }
+    std::fs::write(&transcript, format!("{meta}\n{event}\n")).unwrap();
+    rejoin();
+    rejoin();
+    assert!(mail.delivery(&msg).unwrap().presented);
+    assert!(mail.inbox(&parent, 1).unwrap().is_empty());
+    assert_eq!(host.accepted.load(Ordering::SeqCst), 1);
+    host.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shared_codex_submission_survives_until_all_members_settle() {
+    use stateroot_core::peers::Mailbox;
+    let (config, user) = homes();
+    let project = tempfile::tempdir().unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let (cfg, home, cwd) = (config.path(), user.path(), project.path());
+    init_project(cfg, home, cwd);
+    let host = FakeQueue::start(
+        runtime.path().join("mixed.sock"),
+        cwd.canonicalize().unwrap(),
+        "mixed",
+    );
+    let mail = Mailbox::open(cwd).unwrap();
+    let peer = mail.join("codex", "mixed-recipient").unwrap();
+    let row = terminal_row("batch-one", "completed", 1);
+    store_attempt(cwd, &row);
+    let a = emit_notice(&mail, &peer.address, &row);
+    let sender = mail.join("cursor", "ordinary").unwrap();
+    let b = mail
+        .ask(
+            &sender,
+            &peer.address,
+            "still waiting for an answer",
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+    assert!(bind_codex(cfg, home, cwd, &peer.address, &host.socket));
+    let original = host.queue.lock().unwrap().clone();
+    assert_eq!(original.len(), 1);
+    assert!(original[0]["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(&b.thread));
+    json_run(
+        cfg,
+        home,
+        cwd,
+        &[
+            "delegate",
+            "status",
+            "batch-one",
+            "--as",
+            &peer.address,
+            "--json",
+        ],
+    );
+    assert_eq!(mail.delivery(&a).unwrap().state, "reviewed");
+    assert!(mail.delivery(&b).unwrap().pending());
+    assert_eq!(*host.queue.lock().unwrap(), original);
+    let brief = json_run(cfg, home, cwd, &["peer", "brief", &a.thread, "--json"]);
+    assert_eq!(brief["items"][0]["requires_ack"], false);
+    json_run(
+        cfg,
+        home,
+        cwd,
+        &[
+            "peer",
+            "reply",
+            &b.thread,
+            "reviewed",
+            "--as",
+            &peer.address,
+            "--json",
+        ],
+    );
+    assert!(host.queue.lock().unwrap().is_empty());
+    assert!(mail.thread(&b.thread).unwrap().reply.is_some());
+    assert_eq!(host.accepted.load(Ordering::SeqCst), 1);
+    host.shutdown();
+}

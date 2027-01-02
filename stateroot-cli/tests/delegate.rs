@@ -3234,3 +3234,89 @@ fn credential_presence_is_reported_without_retaining_secrets() {
     );
     assert_eq!(wait_for_outcome(project.path(), 40)["outcome"], "completed");
 }
+
+#[cfg(unix)]
+#[test]
+fn parent_retry_keeps_failed_attempt_history_but_only_offers_current_result() {
+    use stateroot_core::peers::Mailbox;
+    let (cfg, home) = homes();
+    let dir = tempfile::tempdir().unwrap();
+    let (cfg, home, cwd) = (cfg.path(), home.path(), dir.path());
+    init_project(cfg, home, cwd);
+    let mail = Mailbox::open(cwd).unwrap();
+    let parent = mail.join("cursor", "parent-notices").unwrap();
+    let (_bin,path)=fake_claude("#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture; exit 0; fi\nif [ ! -f retry-ok ]; then exit 6; fi\necho finished\n");
+    let run = |number: u64| {
+        stateroot(cfg, home, cwd)
+            .env("PATH", &path)
+            .args([
+                "delegate",
+                "--to",
+                "claude",
+                "--key",
+                "retry-parent",
+                "--task",
+                "same work",
+                "--as",
+                &parent.address,
+            ])
+            .assert()
+            .success();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Some(notice) = mail
+                .inbox(&parent, 10)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.links.as_ref().and_then(|l| l.worker_attempt) == Some(number))
+            {
+                return notice;
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "no attempt {number} notice"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    let failed = run(1);
+    assert!(failed.text.contains("Exit code 6."));
+    std::fs::write(cwd.join("retry-ok"), "ok").unwrap();
+    let current = run(2);
+    let pending = mail.inbox(&parent, 10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].thread, current.thread);
+    assert!(pending[0].text.contains("status completed"));
+    let history = read_records(cwd);
+    assert_eq!(history[0]["retries"][0]["outcome"], "failed");
+    assert_eq!(mail.delivery(&failed).unwrap().state, "superseded");
+    assert!(mail
+        .offer_thread(&parent, None, &failed.thread)
+        .unwrap()
+        .is_none());
+    // A dashboard poll, even with an inherited thread ID, is not a review.
+    stateroot(cfg, home, cwd)
+        .env("CURSOR_CONVERSATION_ID", &parent.session)
+        .args(["delegate", "status", "retry-parent", "--json"])
+        .assert()
+        .success();
+    assert!(mail.delivery(&current).unwrap().pending());
+    // Conflicting inherited session variables must not pick a parent.
+    stateroot(cfg, home, cwd)
+        .env("CURSOR_CONVERSATION_ID", &parent.session)
+        .env("CLAUDE_CODE_SESSION_ID", "other-session")
+        .args(["delegate", "status", "retry-parent"])
+        .assert()
+        .success();
+    assert!(mail.delivery(&current).unwrap().pending());
+    stateroot(cfg, home, cwd)
+        .env("CURSOR_CONVERSATION_ID", &parent.session)
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("CODEBUDDY_SESSION_ID")
+        .args(["delegate", "status", "retry-parent"])
+        .assert()
+        .success();
+    assert_eq!(mail.delivery(&current).unwrap().state, "reviewed");
+    assert!(!mail.delivery(&current).unwrap().presented);
+    assert!(mail.offer(&parent, None).unwrap().is_none());
+}

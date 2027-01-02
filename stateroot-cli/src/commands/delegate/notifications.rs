@@ -64,6 +64,74 @@ pub(super) fn parent_peer(
     Ok(parent)
 }
 
+/// A parent can see a terminal result while its follow-up is still queued.
+/// Match exactly the versions printed by this command, never a later reread.
+pub(super) async fn reviewed(
+    caller: &Path,
+    address: Option<&str>,
+    rows: &[&Value],
+    bulk: bool,
+) -> Result<()> {
+    let parent = if address.is_some() {
+        parent_peer(caller, address)?
+    } else {
+        // Do not make passive tools or an inherited subprocess into the
+        // parent. Only a unique registered native session may settle a result.
+        let mut exact = None;
+        for harness in ["codex", "claude", "cursor", "codebuddy"] {
+            let Some(harness) = super::super::desktop::resolve_harness(Some(harness)) else {
+                continue;
+            };
+            let Some(session) = super::super::peer::native_session(harness) else {
+                continue;
+            };
+            if exact.is_some() {
+                return Ok(());
+            }
+            exact = Some((harness, session));
+        }
+        let Some((harness, session)) = exact else {
+            return Ok(());
+        };
+        Mailbox::open(caller)?.session_peer(harness, &session)?
+    };
+    let Some(parent) = parent else { return Ok(()) };
+    if let Some(session) = super::super::peer::native_session(&parent.harness) {
+        ensure!(
+            session == parent.session,
+            "native session differs from delegation parent"
+        );
+    }
+    let mail = Mailbox::open(caller)?;
+    let pending = if bulk {
+        mail.pending_notices(&parent)?
+    } else {
+        Vec::new()
+    };
+    let mut changed = false;
+    for record in rows {
+        let Some(id) = record["id"].as_str() else {
+            continue;
+        };
+        if bulk
+            && !pending
+                .iter()
+                .any(|message| message.delegation_id() == Some(id))
+        {
+            continue;
+        }
+        if record["schema_version"] != SCHEMA_V2 || record["outcome"].is_null() {
+            continue;
+        }
+        mail.review_delegation(&parent, record)?;
+        changed = true;
+    }
+    if changed || bulk {
+        super::super::peer::reconcile_notices(&mail, &parent).await;
+    }
+    Ok(())
+}
+
 pub(super) fn reserve(
     caller: &Path,
     record: &Value,
@@ -455,35 +523,23 @@ fn deliver(owner: &Path, path: &Path) -> Result<Option<(Mailbox, Message)>> {
         };
         (previous, outcome.into())
     };
-    let mut text = format!(
-        "Delegation {} (attempt {}) finished with status {}.",
-        watch.id, watch.attempt, outcome
+    let text = stateroot_core::peers::delegation::outcome_text(
+        &watch.id,
+        watch.attempt,
+        &outcome,
+        attempt,
+        &record,
     );
-    if let Some(code) = attempt["exit_code"].as_i64() {
-        text.push_str(&format!(" Exit code {code}."));
-    }
-    if let Some(root) = attempt["outcome_root"]
+    let request = Uuid::parse_str(&watch.request)?;
+    let message = match attempt["worker_launch"]
         .as_str()
-        .filter(|root| matches!(root.len(), 40 | 64) && root.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|value| Uuid::parse_str(value).ok())
     {
-        text.push_str(&format!(" Retained outcome root {root}."));
-    } else {
-        text.push_str(" No outcome root was recorded.");
-    }
-    // Only stored identifiers and observed outcomes cross the inbox. The
-    // parent opens the existing result command for raw worker output.
-    for (field, label) in [("plan_id", "Plan"), ("fork_id", "Worktree fork")] {
-        if let Some(value) = record[field].as_str().filter(|v| {
-            !v.is_empty()
-                && v.len() <= 160
-                && v.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        }) {
-            text.push_str(&format!(" {label} {value}."));
+        Some(launch) => {
+            mailbox.outcome_notice(parent, &text, request, &watch.id, watch.attempt, launch)?
         }
-    }
-    text.push_str(&format!(" Review the recorded outcome with `stateroot delegate status {}` before deciding how to continue.", watch.id));
-    let message = mailbox.delegation_notice(parent, &text, Uuid::parse_str(&watch.request)?)?;
+        None => mailbox.delegation_notice(parent, &text, request)?,
+    };
     if let Ok(Some(evidence)) = explicit_return_evidence(
         &mailbox,
         &parent_peer,

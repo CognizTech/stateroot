@@ -282,6 +282,12 @@ fresh peer merely because the original has closed. See
 [closed-session recovery](references/protocol.md#closed-native-conversations).
 
 
+When reviewing a delegated result, use `delegate status <id> --as <your-address>`.
+Use `delegate list --as <your-address>` only when reviewing every listed result.
+Keep dashboard polling unscoped. A delayed failure may belong to an earlier
+attempt. Check the current attempt before retrying. A `superseded` or `reviewed`
+notice needs no acknowledgement or repeat work.
+
 Choose the surface that fits the actual work and context: reuse an existing
 authoritative session at its exact address when it owns the related work;
 open a fresh focused peer with `peer create` when no existing conversation

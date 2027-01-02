@@ -14,6 +14,7 @@ mod brief;
 mod broadcast;
 mod codebuddy;
 pub(super) mod create;
+mod notifications;
 mod project;
 pub(super) mod reopen;
 pub(crate) mod work;
@@ -182,6 +183,12 @@ fn native_prompt_text<'a>(payload: &'a Value, peer: &Peer) -> Option<&'a str> {
         .as_str()
         .or_else(|| match prompt.as_array()?.as_slice() {
             [part] if peer.harness == "kimi" && part["type"] == "text" => part["text"].as_str(),
+            [part]
+                if peer.harness == "codex"
+                    && matches!(part["type"].as_str(), Some("text" | "input_text")) =>
+            {
+                part["text"].as_str()
+            }
             _ => None,
         })
 }
@@ -680,7 +687,21 @@ async fn wake_receipt_selected(
 }
 
 pub(crate) async fn wake_receipt(mail: &Mailbox, msg: &Message, allow_reopen: bool) -> String {
+    if msg.is_delegation_notice() {
+        if let Ok(peer) = mail.resolve_recipient(&msg.to) {
+            reconcile_notices(mail, &peer).await;
+        }
+        if mail.delivery(msg).is_ok_and(|leg| !leg.pending()) {
+            return "Delegation notice already settled.".to_owned();
+        }
+    }
     wake_receipt_selected(mail, msg, allow_reopen, None).await
+}
+
+pub(super) async fn reconcile_notices(mail: &Mailbox, peer: &Peer) {
+    if let Err(err) = notifications::reconcile(mail, peer).await {
+        tracing::debug!("pending notice reconciliation deferred: {err:#}");
+    }
 }
 
 /// Sender-side crashes can leave mail on disk before the host is contacted.
@@ -715,6 +736,20 @@ async fn recover_peer_inner(mail: &Mailbox, peer: &Peer, claims_only: bool) -> R
             && registered.fork == peer.fork,
         "peer registration changed"
     );
+    if !claims_only {
+        reconcile_notices(mail, peer).await;
+    } else if peer.harness == "codex" {
+        // A returning prompt may be the only recovery opportunity on a
+        // hook-only installation. Read native evidence without enqueueing.
+        let notices = mail.pending_notices(peer)?;
+        if !notices.is_empty() {
+            if let Err(error) =
+                notifications::confirm_native(mail, peer, &mail.checkout(peer)?, &notices)
+            {
+                tracing::debug!("Codex notice readback unavailable: {error:#}");
+            }
+        }
+    }
     let live_transport = matches!(peer.harness.as_str(), "codex" | "kimi" | "claude");
     let retained_route = reopen::has_route(mail, peer);
     if !live_transport && !retained_route {
@@ -1367,6 +1402,8 @@ pub async fn run(ctx: &Ctx, args: PeerArgs, actor: Option<&str>) -> Result<()> {
             }
             let status = if exchange.reply.is_some() {
                 "answered"
+            } else if exchange.question.resolution.is_some() {
+                exchange.question.state
             } else if exchange.question.presented {
                 "presented"
             } else {

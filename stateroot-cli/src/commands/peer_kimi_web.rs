@@ -290,7 +290,7 @@ pub(super) async fn wake_batch(
             let mut unpresented = Vec::new();
             for thread in &active.threads {
                 if let Some(delivery) = mail.delivery_by_thread(&peer, thread)? {
-                    if delivery.message.to == peer.address && !delivery.presented {
+                    if delivery.message.to == peer.address && delivery.pending() {
                         unpresented.push(delivery.message);
                     }
                 }
@@ -339,7 +339,7 @@ pub(super) async fn wake_batch(
             let mut retry = Vec::new();
             for thread in &active.threads {
                 if let Some(delivery) = mail.delivery_by_thread(&peer, thread)? {
-                    if delivery.message.to == peer.address && !delivery.presented {
+                    if delivery.message.to == peer.address && delivery.pending() {
                         retry.push(delivery.message);
                     }
                 }
@@ -400,7 +400,7 @@ pub(super) async fn wake_batch(
                 msg.mode == stateroot_core::peers::DeliveryMode::Steer
                     && mail
                         .delivery(msg)
-                        .is_ok_and(|delivery| !delivery.presented && delivery.native.is_none())
+                        .is_ok_and(|delivery| delivery.pending() && delivery.native.is_none())
             });
             if !pending_steer {
                 return Ok(Some(super::peer::COALESCED_WAKE));
@@ -413,7 +413,7 @@ pub(super) async fn wake_batch(
             msg.mode == stateroot_core::peers::DeliveryMode::Steer
                 && mail
                     .delivery(msg)
-                    .is_ok_and(|delivery| !delivery.presented && delivery.native.is_none())
+                    .is_ok_and(|delivery| delivery.pending() && delivery.native.is_none())
         })
     {
         candidates.retain(|msg| msg.mode == stateroot_core::peers::DeliveryMode::Steer);
@@ -436,7 +436,7 @@ pub(super) async fn wake_batch(
             saw_uncertain = true;
             continue;
         }
-        if leg.presented || delivery.presented {
+        if !leg.pending() || !delivery.pending() {
             saw_presented = true;
             continue;
         }
@@ -470,7 +470,7 @@ pub(super) async fn wake_batch(
     let mut retained = Vec::new();
     for msg in eligible {
         let still_queued = mail.delivery(&msg).is_ok_and(|delivery| {
-            !delivery.presented && delivery.native.is_none() && delivery.state == "queued"
+            delivery.pending() && delivery.native.is_none() && delivery.state == "queued"
         });
         if !still_queued {
             continue;

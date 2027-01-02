@@ -4,6 +4,7 @@
 //! never scan conversations or depend on a machine-local absolute path.
 
 pub mod attachments;
+pub mod delegation;
 
 use crate::{harness_identity, local_store, path_identity, roots, safe_io, todo_federation};
 use attachments::PreparedAttachment;
@@ -268,6 +269,8 @@ pub struct ActivationRecord {
 
 #[derive(Debug, Serialize)]
 pub struct Delivery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<delegation::NoticeResolution>,
     pub message: Message,
     pub presented: bool,
     pub state: &'static str,
@@ -543,7 +546,7 @@ impl Mailbox {
         Ok(self
             .lookup(&peer.address, thread)?
             .filter(|leg| {
-                !leg.presented
+                leg.pending()
                     && (reconcile || leg.state == "queued")
                     && mode.is_none_or(|m| m == leg.message.mode)
             })
@@ -1206,7 +1209,7 @@ impl Mailbox {
             let mut unresolved = false;
             for thread in &record.threads {
                 match self.lookup(&peer.address, thread)? {
-                    Some(delivery) if !delivery.presented => unresolved = true,
+                    Some(delivery) if delivery.pending() => unresolved = true,
                     Some(_) | None => {}
                 }
                 if unresolved {
@@ -1269,7 +1272,7 @@ impl Mailbox {
             let mut unresolved = false;
             for thread in &record.threads {
                 match self.lookup(&peer.address, thread)? {
-                    Some(delivery) if !delivery.presented => unresolved = true,
+                    Some(delivery) if delivery.pending() => unresolved = true,
                     Some(_) | None => {}
                 }
                 if unresolved {
@@ -1511,7 +1514,7 @@ impl Mailbox {
         let Some(delivery) = self.lookup(&msg.to, &msg.thread)? else {
             return Ok(false);
         };
-        if delivery.presented {
+        if !delivery.pending() {
             return Ok(false);
         }
         let mut changed = false;
@@ -1543,7 +1546,7 @@ impl Mailbox {
     fn lookup(&self, recipient: &str, thread: &str) -> io::Result<Option<Delivery>> {
         let target = question_recipient(thread)?;
         let dir = self.directory_for(recipient)?;
-        for (folder, presented) in [("pending", false), ("presented", true)] {
+        for (folder, presented) in [("pending", false), ("presented", true), ("retired", false)] {
             if let Some(message) =
                 read::<Message>(&dir.join(folder).join(format!("{thread}.json")))?
             {
@@ -1627,7 +1630,21 @@ impl Mailbox {
                     read::<serde_json::Value>(&dir.join(format!("wake-suppressed-{thread}.json")))?;
                 let handled =
                     read::<serde_json::Value>(&dir.join(format!("handled-{thread}.json")))?;
+                let resolution = if !presented && message.is_delegation_notice() {
+                    self.notice_resolution(&message, &dir)
+                } else {
+                    None
+                };
+                if let Some(proof) = &resolution {
+                    state = match proof.reason {
+                        delegation::NoticeReason::Superseded => "superseded",
+                        delegation::NoticeReason::Reviewed => "reviewed",
+                    };
+                } else if folder == "retired" {
+                    return Err(io::Error::other("missing delegation retirement proof"));
+                }
                 return Ok(Some(Delivery {
+                    resolution,
                     message,
                     presented,
                     state,
@@ -1866,7 +1883,11 @@ impl Mailbox {
                     .map(|p| (&p.id, &p.sender.address))
                     == from_project.as_ref().map(|p| (&p.id, &p.sender.address))
                 && message.work_id.as_deref() == work_id
-                && (message.links == links || legacy_compatible)
+                && (message.links == links
+                    || legacy_compatible
+                    || (message.is_delegation_notice()
+                        && message.links.is_none()
+                        && message.text == text))
                 && attachments::same_intent(&message.attachments, prepared)
             {
                 if message
@@ -2149,6 +2170,40 @@ impl Mailbox {
         request_id: Uuid,
         work_id: Option<&str>,
     ) -> io::Result<Message> {
+        self.bound_system_notice(to, text, request_id, work_id, None)
+    }
+
+    pub fn outcome_notice(
+        &self,
+        to: &str,
+        text: &str,
+        request_id: Uuid,
+        delegation: &str,
+        attempt: u64,
+        launch: Uuid,
+    ) -> io::Result<Message> {
+        self.bound_system_notice(
+            to,
+            text,
+            request_id,
+            None,
+            Some(LinkInput {
+                delegation: Some(delegation.into()),
+                worker_attempt: Some(attempt),
+                worker_launch: Some(launch.to_string()),
+                ..Default::default()
+            }),
+        )
+    }
+
+    fn bound_system_notice(
+        &self,
+        to: &str,
+        text: &str,
+        request_id: Uuid,
+        work_id: Option<&str>,
+        links: Option<LinkInput>,
+    ) -> io::Result<Message> {
         self.own(to, None)?;
         let sender = Peer {
             address: self.address("stateroot", "delegation", self.fork.as_deref()),
@@ -2166,7 +2221,7 @@ impl Mailbox {
             DeliveryMode::Followup,
             true,
             None,
-            None,
+            links,
             work_id,
             &[],
         )
@@ -2305,7 +2360,7 @@ impl Mailbox {
         let mut partial = false;
         'scan: for recipient in participants {
             let dir = self.directory_for(&recipient)?;
-            for folder in ["pending", "presented"] {
+            for folder in ["pending", "presented", "retired"] {
                 let entries = match fs::read_dir(dir.join(folder)) {
                     Ok(entries) => entries,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -2361,6 +2416,19 @@ impl Mailbox {
     }
 
     pub fn inbox(&self, peer: &Peer, limit: usize) -> io::Result<Vec<Message>> {
+        self.pending_messages(peer, limit, false)
+    }
+
+    /// Includes settled deliveries still awaiting native queue cleanup.
+    pub fn pending_notices(&self, peer: &Peer) -> io::Result<Vec<Message>> {
+        self.pending_messages(peer, usize::MAX, true)
+    }
+    fn pending_messages(
+        &self,
+        peer: &Peer,
+        limit: usize,
+        notices: bool,
+    ) -> io::Result<Vec<Message>> {
         let mut ids = Vec::new();
         for entry in fs::read_dir(self.pending_dir(peer)?)? {
             let path = entry?.path();
@@ -2374,7 +2442,12 @@ impl Mailbox {
         let mut messages = Vec::new();
         for id in ids {
             if let Some(delivery) = self.lookup(&peer.address, &id)? {
-                if !delivery.presented {
+                let include = if notices {
+                    !delivery.presented && delivery.message.is_delegation_notice()
+                } else {
+                    delivery.pending()
+                };
+                if include {
                     messages.push(delivery.message);
                 }
             }
@@ -2411,10 +2484,13 @@ impl Mailbox {
                 .ok_or_else(|| io::Error::other("this peer has no such message"))?;
             if !delivery.presented {
                 let name = format!("{thread}.json");
-                fs::rename(
-                    dir.join("pending").join(&name),
-                    dir.join("presented").join(name),
-                )?;
+                let file = dir.join("pending").join(&name);
+                let source = if delivery.resolution.is_some() && !file.try_exists()? {
+                    dir.join("retired").join(&name)
+                } else {
+                    file
+                };
+                fs::rename(source, dir.join("presented").join(name))?;
             }
         }
         // Release an in-flight activation once every message it carried is

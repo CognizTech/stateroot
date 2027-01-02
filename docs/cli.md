@@ -636,6 +636,24 @@ The existing native wake capabilities determine whether the recipient can act wh
 
 ## `stateroot delegate` — cross-harness subagents, async-only
 
+### Avoid stale completion notifications
+
+After a retry succeeds, StateRoot keeps the previous failure in the attempt
+history and marks its pending notice `superseded`. An exact parent can use
+`stateroot delegate status <id> --as <parent-address>` to review one result
+or `stateroot delegate list --as <parent-address>` to review all returned
+terminal outcomes in that checkout. A parent with a unique, registered native session ID supplied by the host
+can also use plain text `delegate status <id>` from that session. A passive list or
+a JSON poll without `--as` leaves the inbox alone.
+
+`peer show` distinguishes `reviewed` and `superseded` notices from ones
+actually presented. A compatible Codex queue can withdraw a matching,
+unedited submission only when every item in it has settled. A host that
+cannot withdraw it, an edited submission or a turn already underway can
+still surface an old prompt. Check the latest attempt before taking action.
+An exact native Codex user message can repair missing hook evidence when
+the local session index and recent matching transcript are available.
+
 Use `stateroot delegate targets --json` to inspect supported runtime
 options. Omitted settings keep the native defaults. Where supported, pass
 `--model`, `--provider` or `--reasoning` to select an explicit value.

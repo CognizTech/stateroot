@@ -712,7 +712,7 @@ pub(super) async fn wake_batch(
             let mut unpresented = Vec::new();
             for thread in &record.threads {
                 if let Some(delivery) = mail.delivery_by_thread(&resolved, thread)? {
-                    if delivery.message.to == resolved.address && !delivery.presented {
+                    if delivery.message.to == resolved.address && delivery.pending() {
                         unpresented.push(delivery.message);
                     }
                 }
@@ -783,7 +783,7 @@ pub(super) async fn wake_batch(
                 if delivery.native.is_some() {
                     saw_native = true;
                 }
-                if !delivery.presented {
+                if delivery.pending() {
                     unpresented.push(delivery.message.clone());
                 }
                 original.push(delivery.message);
@@ -871,7 +871,7 @@ pub(super) async fn wake_batch(
             let pending_steer = candidates.iter().any(|message| {
                 message.mode == DeliveryMode::Steer
                     && mail.delivery(message).is_ok_and(|delivery| {
-                        !delivery.presented
+                        delivery.pending()
                             && delivery.native.is_none()
                             && delivery.state == "queued"
                     })
@@ -888,7 +888,7 @@ pub(super) async fn wake_batch(
         && candidates.iter().any(|message| {
             message.mode == DeliveryMode::Steer
                 && mail.delivery(message).is_ok_and(|delivery| {
-                    !delivery.presented && delivery.native.is_none() && delivery.state == "queued"
+                    delivery.pending() && delivery.native.is_none() && delivery.state == "queued"
                 })
         })
     {
@@ -904,7 +904,7 @@ pub(super) async fn wake_batch(
         let Ok(delivery) = mail.delivery(message) else {
             continue;
         };
-        if delivery.presented {
+        if !delivery.pending() {
             continue;
         }
         let (_, receipt_path) = mail.codex_wake_paths(message)?;
@@ -946,7 +946,7 @@ pub(super) async fn wake_batch(
     };
     eligible.retain(|message| {
         mail.delivery(message).is_ok_and(|delivery| {
-            !delivery.presented && delivery.native.is_none() && delivery.state == "queued"
+            delivery.pending() && delivery.native.is_none() && delivery.state == "queued"
         })
     });
     if eligible.is_empty() {
@@ -969,7 +969,7 @@ pub(super) async fn wake_batch(
     let mut retained = Vec::new();
     for message in eligible {
         let still_queued = mail.delivery(&message).is_ok_and(|delivery| {
-            !delivery.presented && delivery.native.is_none() && delivery.state == "queued"
+            delivery.pending() && delivery.native.is_none() && delivery.state == "queued"
         });
         if !still_queued {
             continue;
@@ -1118,22 +1118,35 @@ pub(super) async fn wake_batch(
     mail.update_activation(&resolved, &batch, Some("accepted"), Some(id), None, None)?;
     // An explicit ack can win while queue/add is still returning. In that
     // case the recipient could not have seen our submission ID yet.
-    let all_presented = eligible.iter().all(|message| {
+    let all_settled = eligible.iter().all(|message| {
         mail.delivery(message)
-            .is_ok_and(|delivery| delivery.presented)
+            .is_ok_and(|delivery| !delivery.pending())
     });
-    if all_presented {
+    if all_settled {
+        let presented = eligible
+            .iter()
+            .all(|message| mail.delivery(message).is_ok_and(|leg| leg.presented));
         mail.update_activation(
             &resolved,
             &batch,
-            Some("presented"),
+            Some(if presented { "presented" } else { "released" }),
             Some(id),
             None,
-            Some("presented during submission"),
+            Some("settled during submission"),
         )?;
         let withdraw_id = id.to_owned();
-        withdraw_best_effort(queue.withdraw(&resolved, &client_id, &prompt, &withdraw_id)).await;
-        return Ok(Some("Already presented to the receiving session."));
+        withdraw_best_effort(async {
+            queue
+                .withdraw(&resolved, &client_id, &prompt, &withdraw_id)
+                .await?;
+            Ok(())
+        })
+        .await;
+        return Ok(Some(if presented {
+            "Already presented to the receiving session."
+        } else {
+            "Delegation outcome already settled."
+        }));
     }
     Ok(Some(if route == "codex-editor-queue-cross-project" {
         "Codex accepted a cross-project pointer wake. The message remains in its original inbox until acknowledged or answered there."
@@ -1156,15 +1169,12 @@ pub(super) async fn acknowledged(mail: &Mailbox, peer: &Peer, thread: &str) {
         return;
     }
     withdraw_best_effort(async {
-        let exchange = mail.thread(thread)?;
-        let leg = if exchange.question.message.to == peer.address {
-            exchange.question
-        } else {
-            exchange.reply.context("missing acknowledged reply")?
-        };
+        let leg = mail
+            .delivery_by_thread(peer, thread)?
+            .context("missing delivery")?;
         ensure!(
-            leg.presented && leg.message.to == peer.address,
-            "wrong delivery"
+            !leg.pending() && leg.message.to == peer.address,
+            "unsettled delivery"
         );
         let Some(receipt) = leg.native else {
             return Ok(());
@@ -1181,17 +1191,37 @@ pub(super) async fn acknowledged(mail: &Mailbox, peer: &Peer, thread: &str) {
         ) {
             return Ok(());
         }
-        if leg
-            .grouping
-            .as_ref()
-            .is_some_and(|grouping| grouping.threads.len() > 1)
-        {
-            // A coalesced queue entry carries independently addressed legs.
-            // Withdrawing it on one acknowledgement could remove unread peers.
-            return Ok(());
+        // A host submission is indivisible. Rebuild it only if every
+        // sibling has independently settled under the same native receipt.
+        let mut messages = Vec::new();
+        if let Some(group) = leg.grouping {
+            ensure!(
+                !group.threads.is_empty()
+                    && group.threads.len() <= stateroot_core::peers::MAX_BATCH_MESSAGES,
+                "invalid native grouping"
+            );
+            for member in &group.threads {
+                let Some(other) = mail.delivery_by_thread(peer, member)? else {
+                    return Ok(());
+                };
+                if other.pending()
+                    || other.native.as_ref().is_none_or(|native| {
+                        native.native_id.as_deref() != Some(&id) || native.route != receipt.route
+                    })
+                    || other
+                        .grouping
+                        .as_ref()
+                        .is_none_or(|g| g.batch != group.batch || g.threads != group.threads)
+                {
+                    return Ok(());
+                }
+                messages.push(other.message);
+            }
+        } else {
+            messages.push(leg.message);
         }
         let checkout = mail.checkout(peer)?;
-        let ordinary = super::peer::ordinary_pointer_wake(&leg.message);
+        let ordinary = messages.iter().all(super::peer::ordinary_pointer_wake);
         let Some(mut queue) = connect_queue(mail, peer, &checkout, ordinary).await? else {
             return Ok(());
         };
@@ -1200,9 +1230,14 @@ pub(super) async fn acknowledged(mail: &Mailbox, peer: &Peer, thread: &str) {
             receipt.route == queue.route || receipt.route == "codex",
             "Codex route changed"
         );
-        let client_id = client_message_id(&leg.message);
-        let prompt = super::peer::native_input(&leg.message);
-        queue.withdraw(peer, &client_id, &prompt, &id).await
+        let client_id = batch_client_id(&messages, peer);
+        let prompt = batch_prompt(&checkout, peer, queue.route, &messages)?;
+        if queue.withdraw(peer, &client_id, &prompt, &id).await? {
+            for message in &messages {
+                mail.retire_notice(peer, message, true)?;
+            }
+        }
+        Ok(())
     })
     .await;
 }
@@ -1247,7 +1282,7 @@ impl CodexQueue {
         client_id: &str,
         prompt: &str,
         id: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut params = json!({"threadId":peer.session});
         loop {
             let page = self
@@ -1261,9 +1296,10 @@ impl CodexQueue {
                 // A queued message can be edited in the editor. Preserve
                 // user changes even if both of the original IDs survive.
                 if !original_submission(item, client_id, prompt) {
-                    return Ok(());
+                    return Ok(false);
                 }
-                self.native
+                let deletion = self
+                    .native
                     .call(
                         "thread/queue/delete",
                         json!({
@@ -1271,10 +1307,10 @@ impl CodexQueue {
                         }),
                     )
                     .await?;
-                return Ok(());
+                return Ok(deletion.get("deleted").and_then(Value::as_bool) != Some(false));
             }
             let Some(next) = page["nextCursor"].as_str() else {
-                return Ok(());
+                return Ok(false);
             };
             ensure!(
                 !next.is_empty() && params["cursor"] != next,

@@ -155,7 +155,7 @@ fn reconcile(mail: &Mailbox, peer: &Peer, dir: &Path, message: &Message) -> Resu
                 .context("Claude notification has no native ID")?
                 .to_owned();
             for message in &messages {
-                if !mail.delivery(message)?.presented {
+                if mail.delivery(message)?.pending() {
                     mail.record_native(
                         message,
                         "claude-async-rewake",
@@ -331,7 +331,7 @@ pub(super) fn signal(mail: &Mailbox, message: &Message) -> Result<Option<&'stati
         ));
     }
     let delivery = own.delivery(message)?;
-    if delivery.presented {
+    if !delivery.pending() {
         return Ok(Some(
             "Already presented to the receiving Claude Code session.",
         ));

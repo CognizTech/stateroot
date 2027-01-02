@@ -300,16 +300,38 @@ pub async fn run(ctx: &Ctx, args: &DelegateArgs) -> Result<i32> {
         }
         Some(DelegateAction::Reassign { id, to, json }) => reassign(ctx, args, id, to, *json),
         Some(DelegateAction::List { json }) => {
+            ctx.require_project()?;
+            let entries = stateroot_core::delegation_status::read_entries(&ctx.cwd);
             if *json || args.json {
-                ctx.require_project()?;
-                println!("{}", tree::report(&ctx.cwd));
+                println!("{}", tree::report(&ctx.cwd, &entries));
             } else {
-                list(ctx)?;
+                list(&entries)?;
+            }
+            // A dashboard, health probe or unscoped list is never proof of review.
+            if args.parent.is_some() {
+                let rows: Vec<_> = entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        stateroot_core::delegation_status::DelegationEntry::Record(_, record) => {
+                            Some(record)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                notifications::reviewed(&ctx.cwd, args.parent.as_deref(), &rows, true).await?;
             }
             Ok(0)
         }
         Some(DelegateAction::Status { id, json }) => {
-            status(ctx, id, *json)?;
+            let record = status(ctx, id, *json)?;
+            if args.parent.is_some() {
+                notifications::reviewed(&ctx.cwd, args.parent.as_deref(), &[&record], false)
+                    .await?;
+            } else if !*json && !args.json {
+                if let Err(err) = notifications::reviewed(&ctx.cwd, None, &[&record], false).await {
+                    tracing::debug!("delegation review could not be bound: {err:#}");
+                }
+            }
             Ok(0)
         }
         Some(DelegateAction::Cancel { id }) => {
@@ -1867,14 +1889,12 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 /// Run `stateroot delegate list`.
-fn list(ctx: &Ctx) -> Result<()> {
-    ctx.require_project()?;
-    let entries = stateroot_core::delegation_status::read_entries(&ctx.cwd);
+fn list(entries: &[stateroot_core::delegation_status::DelegationEntry]) -> Result<()> {
     if entries.is_empty() {
         println!("no delegations recorded");
         return Ok(());
     }
-    for entry in &entries {
+    for entry in entries {
         match entry {
             stateroot_core::delegation_status::DelegationEntry::Record(_, record) => {
                 let status = stateroot_core::delegation_status::interpret(record);
@@ -1902,7 +1922,7 @@ fn list(ctx: &Ctx) -> Result<()> {
 }
 
 /// Run `stateroot delegate status <id>` — the record plus a bounded log tail.
-fn status(ctx: &Ctx, id: &str, json_out: bool) -> Result<()> {
+fn status(ctx: &Ctx, id: &str, json_out: bool) -> Result<Value> {
     ctx.require_project()?;
     let Some((_path, record)) = load_record(&ctx.cwd, id) else {
         anyhow::bail!("no delegation matches `{id}` — run `stateroot delegate list`");
@@ -1925,7 +1945,7 @@ fn status(ctx: &Ctx, id: &str, json_out: bool) -> Result<()> {
             "worktree":record["worktree"],"worker":identity,"runtime":runtime_inspection,
             "coordination":coordination})
         );
-        return Ok(());
+        return Ok(record);
     }
     println!(
         "delegation {} · {} · {live}",
@@ -1978,7 +1998,7 @@ fn status(ctx: &Ctx, id: &str, json_out: bool) -> Result<()> {
     } else {
         println!("\n{}", tail(&log_body, STATUS_TAIL_CAP));
     }
-    Ok(())
+    Ok(record)
 }
 
 /// Episodic lineage note (written by the worker at completion).

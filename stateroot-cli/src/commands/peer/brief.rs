@@ -90,7 +90,7 @@ pub(super) fn inspect(
         ));
         items.push(json!({
             "thread":msg.thread, "role":role, "links":links, "delivery":delivery,
-            "answer_requested":answer_requested, "requires_ack":!delivery.presented,
+            "answer_requested":answer_requested, "requires_ack":delivery.pending(),
             "recipient":msg.to, "source":format!("stateroot peer show {}",msg.thread)
         }));
     }
