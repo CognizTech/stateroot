@@ -1084,6 +1084,26 @@ pub async fn run_resident(ctx: &Ctx) -> anyhow::Result<()> {
             ));
         }
     };
+    // A direct first run has no installer to record the selection. Save it
+    // before the first heartbeat, or a restart would see only legacy evidence.
+    // Recheck under the control lock so a concurrent selection or stop wins.
+    if !continuity::is_cloud_owner_version(crate::cli::BUILD_VERSION)
+        && !ownership_assessment(&ctx.config_dir).durable
+    {
+        let _control = control_guard(&ctx.config_dir)?;
+        let current = ownership_assessment(&ctx.config_dir);
+        if current.automatic_blocked || current.desired_stopped {
+            return Ok(());
+        }
+        if !current.durable {
+            persist_owner_record(
+                &ctx.config_dir,
+                continuity::OWNER_STANDALONE,
+                continuity::DESIRED_RUNNING,
+                &std::env::current_exe()?,
+            )?;
+        }
+    }
     let poll = std::time::Duration::from_secs(ctx.config.continuity.poll_interval_seconds.max(5));
     let log = log_path(&ctx.config_dir);
     log_line(

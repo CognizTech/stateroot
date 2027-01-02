@@ -536,6 +536,10 @@ fn scheduled_work_survives_service_restart_and_stays_with_the_exact_session() {
         let _ = service.kill();
         let _ = service.wait();
         assert!(observed, "service scan {pass} did not complete");
+        let owner = stateroot_core::continuity::read_continuity_owner(config.path())
+            .expect("a direct service run records ownership before publishing its heartbeat");
+        assert_eq!(owner.owner, "standalone");
+        assert_eq!(owner.desired_state, "running");
     }
     let inbox = mailbox.inbox(&target, 20).unwrap();
     assert_eq!(inbox.len(), 3);

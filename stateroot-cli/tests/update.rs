@@ -527,6 +527,7 @@ fn cloud_registration_json(config_home: &Path, exe: &Path) -> serde_json::Value 
     })
 }
 
+#[cfg(unix)]
 fn cloud_heartbeat_json(config_home: &Path, exe: &Path) -> serde_json::Value {
     json!({
         "schema_version": "stateroot.continuity-heartbeat.v1",

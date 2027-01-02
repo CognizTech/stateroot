@@ -391,7 +391,7 @@ fn peer_project_reply_requires_pointer_and_registered_source() {
     );
     let incoming = matches
         .into_iter()
-        .find(|path| path.to_string_lossy().contains("/incoming/"))
+        .find(|path| path.parent().is_some_and(|dir| dir.ends_with("incoming")))
         .expect("incoming pointer");
     fs::remove_file(&incoming).unwrap();
     cli(&target)
