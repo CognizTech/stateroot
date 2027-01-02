@@ -505,3 +505,333 @@ async fn polled_view_from_a_cargo_artifact_spawns_no_update_worker() {
     );
     server.verify().await;
 }
+
+fn installed_binary_path(install_dir: &Path) -> std::path::PathBuf {
+    install_dir.join("bin").join(if cfg!(windows) {
+        "stateroot.exe"
+    } else {
+        "stateroot"
+    })
+}
+
+fn cloud_registration_json(config_home: &Path, exe: &Path) -> serde_json::Value {
+    json!({
+        "schema_version": "stateroot.continuity-registration.v1",
+        "kind": "detached",
+        "installed_at": "2026-01-01T00:00:00Z",
+        "detail": "Cloud fixture",
+        "exe": exe.display().to_string(),
+        "config_home": config_home.display().to_string(),
+        "exe_identity": "cloud-fixture-identity",
+        "build_version": "0.1.10-dev.25+cloud",
+    })
+}
+
+fn cloud_heartbeat_json(config_home: &Path, exe: &Path) -> serde_json::Value {
+    json!({
+        "schema_version": "stateroot.continuity-heartbeat.v1",
+        "pid": 0,
+        "beat_at": "2020-01-01T00:00:00Z",
+        "version": "0.1.10-dev.25+cloud",
+        "exe": exe.display().to_string(),
+        "config_home": config_home.display().to_string(),
+    })
+}
+
+#[tokio::test]
+async fn cloud_owned_service_executable_refuses_explicit_self_update_before_downloading() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/stateroot-dev/stateroot/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(release_body(
+            "v9.9.9",
+            &format!("{}/asset", server.uri()),
+            &format!("{}/checksums.txt", server.uri()),
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/asset"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/checksums.txt"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let config_home = tempfile::tempdir().expect("config home");
+    seed_config(config_home.path(), &update_config_toml());
+    let user_home = tempfile::tempdir().expect("user home");
+    let project = tempfile::tempdir().expect("project");
+    let install = tempfile::tempdir().expect("install dir");
+    let _ = installed_stateroot(
+        install.path(),
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+    );
+    let installed = installed_binary_path(install.path());
+    let original_binary = std::fs::read(&installed).expect("installed binary");
+    let registration_path =
+        stateroot_core::continuity::service_registration_path(config_home.path());
+    std::fs::write(
+        &registration_path,
+        serde_json::to_vec_pretty(&cloud_registration_json(config_home.path(), &installed))
+            .expect("registration json"),
+    )
+    .expect("cloud registration");
+    let registration_before = std::fs::read(&registration_path).expect("registration bytes");
+
+    let out = installed_stateroot(
+        install.path(),
+        config_home.path(),
+        user_home.path(),
+        project.path(),
+    )
+    .env("STATEROOT_GITHUB_API_BASE", server.uri())
+    .env("STATEROOT_TEST_BUILD_VERSION", "0.1.12")
+    .env_remove("STATEROOT_NO_AUTO_UPDATE")
+    .env_remove("STATEROOT_DISABLE_SCHEDULED_UPDATE")
+    .args(["self-update"])
+    .assert()
+    .success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).expect("utf8");
+    assert!(stdout.contains("Cloud-owned (+cloud marker)"), "{stdout}");
+    assert!(stdout.contains("refusing to self-replace"), "{stdout}");
+    assert_eq!(
+        std::fs::read(&installed).expect("installed after"),
+        original_binary,
+        "Cloud service executable must stay untouched"
+    );
+    assert_eq!(
+        std::fs::read(&registration_path).expect("registration after"),
+        registration_before
+    );
+    server.verify().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn standalone_update_under_cloud_owned_service_skips_rearm_and_preserves_service() {
+    use sha2::Digest as _;
+    for automatic in [false, true] {
+        let server = MockServer::start().await;
+        let config_home = tempfile::tempdir().expect("config home");
+        seed_config(config_home.path(), &update_config_toml());
+        let user_home = tempfile::tempdir().expect("user home");
+        let project = tempfile::tempdir().expect("project");
+        let plan = if automatic {
+            seed_config(config_home.path(), "[update]\nenabled = false\n");
+            init_project(config_home.path(), user_home.path(), project.path());
+            seed_config(config_home.path(), &update_config_toml());
+            Some(
+                stateroot_core::plans::record(
+                    project.path(),
+                    "Check service owner",
+                    "cli",
+                    None,
+                    "Review the existing plan",
+                )
+                .unwrap()
+                .id,
+            )
+        } else {
+            None
+        };
+        let install = tempfile::tempdir().expect("install dir");
+        let _ = installed_stateroot(
+            install.path(),
+            config_home.path(),
+            user_home.path(),
+            project.path(),
+        );
+        let installed = installed_binary_path(install.path());
+        let cloud_exe = user_home.path().join(".local/bin/stateroot");
+        std::fs::create_dir_all(cloud_exe.parent().expect("cloud parent")).expect("cloud dir");
+        std::fs::write(&cloud_exe, b"cloud-binary-fixture").expect("cloud binary");
+        let registration_path =
+            stateroot_core::continuity::service_registration_path(config_home.path());
+        let heartbeat_path = stateroot_core::continuity::service_heartbeat_path(config_home.path());
+        std::fs::write(
+            &registration_path,
+            serde_json::to_vec_pretty(&cloud_registration_json(config_home.path(), &cloud_exe))
+                .expect("registration json"),
+        )
+        .expect("cloud registration");
+        std::fs::write(
+            &heartbeat_path,
+            serde_json::to_vec_pretty(&cloud_heartbeat_json(config_home.path(), &cloud_exe))
+                .expect("heartbeat json"),
+        )
+        .expect("cloud heartbeat");
+        let registration_before = std::fs::read(&registration_path).expect("registration bytes");
+        let heartbeat_before = std::fs::read(&heartbeat_path).expect("heartbeat bytes");
+        let config_before =
+            std::fs::read(config_home.path().join("config.toml")).expect("config bytes");
+        let rearm_marker = user_home.path().join("rearm-invoked");
+        let script = format!(
+            "#!/bin/sh\n\
+         if [ \"$1\" = \"--version\" ]; then echo 'stateroot 0.1.13-dev.999'; exit 0; fi\n\
+         printf called > '{}'\n\
+         exit 0\n",
+            rearm_marker.display()
+        );
+        let script_bytes = script.as_bytes().to_vec();
+        let checksum = format!("{:x}", sha2::Sha256::digest(&script_bytes));
+        let mut nightly = release_body(
+            "nightly",
+            &format!("{}/asset", server.uri()),
+            &format!("{}/checksums.txt", server.uri()),
+        );
+        nightly["name"] = json!("StateRoot 0.1.13-dev.999 (rolling preview)");
+        Mock::given(method("GET"))
+            .and(path("/repos/stateroot-dev/stateroot/releases/tags/nightly"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(nightly))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/asset"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(script_bytes.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+        .and(path("/checksums.txt"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            "{checksum}  stateroot-linux-x64\n{checksum}  stateroot-windows-x64.exe\n{checksum}  stateroot-macos-aarch64\n"
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+        let mut command = installed_stateroot(
+            install.path(),
+            config_home.path(),
+            user_home.path(),
+            project.path(),
+        );
+        if let Some(plan) = plan {
+            command.args(["plan", "show", &plan]);
+        } else {
+            command.arg("self-update");
+        }
+        let out = command
+            .env("STATEROOT_GITHUB_API_BASE", server.uri())
+            .env("STATEROOT_TEST_BUILD_VERSION", "0.1.13-dev.100")
+            .env_remove("STATEROOT_NO_AUTO_UPDATE")
+            .env_remove("STATEROOT_DISABLE_SCHEDULED_UPDATE")
+            .env_remove("STATEROOT_SKIP_REARM")
+            .assert()
+            .success();
+        let stdout = String::from_utf8(out.get_output().stdout.clone()).expect("utf8");
+        if automatic {
+            assert!(stdout.contains("Review the existing plan"), "{stdout}");
+        } else {
+            assert!(stdout.contains("Cloud-owned (+cloud marker)"), "{stdout}");
+            assert!(
+                stdout.contains("without standalone install/rearm"),
+                "{stdout}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&installed).expect("installed after"),
+            script_bytes,
+            "standalone binary at another path still updates"
+        );
+        assert!(
+            !rearm_marker.exists(),
+            "Cloud-owned service must not trigger standalone install/rearm"
+        );
+        assert_eq!(
+            std::fs::read(&registration_path).expect("registration after"),
+            registration_before
+        );
+        assert_eq!(
+            std::fs::read(&heartbeat_path).expect("heartbeat after"),
+            heartbeat_before
+        );
+        assert_eq!(
+            std::fs::read(config_home.path().join("config.toml")).expect("config after"),
+            config_before
+        );
+        server.verify().await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cloud_owned_continuity_blocks_standalone_schedule_mutations() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (config_home, user_home) = support::homes();
+    let project = tempfile::tempdir().expect("project");
+    seed_config(config_home.path(), &update_config_toml());
+    init_project(config_home.path(), user_home.path(), project.path());
+    let cloud_exe = user_home.path().join(".local/bin/stateroot");
+    std::fs::create_dir_all(cloud_exe.parent().expect("cloud parent")).expect("cloud dir");
+    std::fs::write(&cloud_exe, b"cloud-binary-fixture").expect("cloud binary");
+    std::fs::write(
+        stateroot_core::continuity::service_registration_path(config_home.path()),
+        serde_json::to_vec_pretty(&cloud_registration_json(config_home.path(), &cloud_exe))
+            .expect("json"),
+    )
+    .expect("cloud registration");
+    let bin = user_home.path().join("fake-bin");
+    std::fs::create_dir_all(&bin).expect("fake bin");
+    let log = user_home.path().join("manager-calls.log");
+    for program in ["crontab", "systemctl", "schtasks", "launchctl"] {
+        let stub = bin.join(program);
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s %s\\n' '{}' \"$*\" >> '{}'\nexit 0\n",
+                program,
+                log.display()
+            ),
+        )
+        .expect("stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub");
+    }
+    for action in ["install", "remove", "status"] {
+        let out = support::stateroot(config_home.path(), user_home.path(), project.path())
+            .env("PATH", &bin)
+            .args(["self-update", "--schedule", action])
+            .assert()
+            .success();
+        let stdout = String::from_utf8(out.get_output().stdout.clone()).expect("utf8");
+        assert!(
+            stdout.contains("Cloud-owned (+cloud marker)"),
+            "{action}: {stdout}"
+        );
+        assert!(stdout.contains("left unchanged"), "{action}: {stdout}");
+    }
+    let out = support::stateroot(config_home.path(), user_home.path(), project.path())
+        .env_remove("STATEROOT_TEST_CMD_PROBES")
+        .env("STATEROOT_NO_AUTO_UPDATE", "1")
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("HOME", user_home.path())
+        .env("XDG_CONFIG_HOME", user_home.path().join("xdg"))
+        .args(["install", "--json"])
+        .assert()
+        .success();
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).expect("utf8");
+    assert!(stderr.contains("Cloud-owned (+cloud marker)"), "{stderr}");
+    assert!(
+        !log.exists(),
+        "no standalone scheduler/manager mutation may run: {}",
+        std::fs::read_to_string(&log).unwrap_or_default()
+    );
+}

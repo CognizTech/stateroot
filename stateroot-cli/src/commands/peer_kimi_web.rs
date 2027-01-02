@@ -141,6 +141,9 @@ pub(super) async fn bind(mail: &Mailbox, checkout: &Path, peer: &Peer, port: u16
             owner: None,
         },
     )?;
+    if let Err(error) = super::peer::recover_peer(mail, peer).await {
+        tracing::debug!("Kimi Web peer recovery unavailable: {error:#}");
+    }
     Ok(())
 }
 
@@ -178,6 +181,31 @@ pub(super) async fn observe_profile(project: &Path, harness: &str, payload: &Val
         mail.bind_kimi_web(&peer.address, &route)?;
     }
     Ok(())
+}
+
+async fn validated_native(
+    route: &KimiWebWake,
+    peer: &Peer,
+    checkout: &Path,
+) -> Result<NativeSession> {
+    let native = NativeSession::connect(&route.home, route.port, peer, checkout).await?;
+    ensure!(
+        native.server_id == route.server_id,
+        "the Kimi Web server changed; rebind the exact session"
+    );
+    if let Some(expected) = &route.owner {
+        #[cfg(target_os = "linux")]
+        ensure!(
+            owner::matches(&route.home, &peer.session, route.port, expected),
+            "Kimi Web no longer owns this native session"
+        );
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = expected;
+            anyhow::bail!("Kimi Web native owner cannot be verified on this platform");
+        }
+    }
+    Ok(native)
 }
 
 fn host_key(route: &KimiWebWake, peer: &Peer) -> String {
@@ -235,6 +263,9 @@ pub(super) async fn wake_batch(
         .cloned()
         .collect::<Vec<_>>();
     let mut retry_threads: Option<Vec<String>> = None;
+    let mut live_claim = false;
+    let mut blocked_threads: Vec<String> = Vec::new();
+    let mut target_validated = false;
     for active in mail.activation_pending(&peer)? {
         if active.route != "kimi-web" {
             mail.update_activation(
@@ -247,21 +278,42 @@ pub(super) async fn wake_batch(
             )?;
             continue;
         }
-        if active.host.as_deref() != Some(host.as_str()) {
+        let host_changed = matches!(active.host.as_deref(), Some(old) if old != host.as_str());
+        if host_changed {
             // The Kimi Web server or its owned writer changed. Any retained
             // old server-side prompt is gone with it; reset unpresented
             // native evidence so the stable prompt ID can be reconciled.
+            if !target_validated {
+                let _ = validated_native(&route, &peer, &checkout).await?;
+                target_validated = true;
+            }
+            let mut unpresented = Vec::new();
             for thread in &active.threads {
                 if let Some(delivery) = mail.delivery_by_thread(&peer, thread)? {
                     if delivery.message.to == peer.address && !delivery.presented {
-                        mail.reset_unpresented_native_attempt(&delivery.message)?;
-                        if !candidates
-                            .iter()
-                            .any(|msg| msg.thread == delivery.message.thread)
-                        {
-                            candidates.push(delivery.message);
-                        }
+                        unpresented.push(delivery.message);
                     }
+                }
+            }
+            let mut guards = Vec::new();
+            let mut claimed = false;
+            for message in &unpresented {
+                match mail.try_dispatch(message)? {
+                    Some(guard) => guards.push(guard),
+                    None => {
+                        claimed = true;
+                        break;
+                    }
+                }
+            }
+            if claimed {
+                live_claim = true;
+                continue;
+            }
+            for message in unpresented {
+                mail.reset_unpresented_native_attempt(&message)?;
+                if !candidates.iter().any(|msg| msg.thread == message.thread) {
+                    candidates.push(message);
                 }
             }
             mail.update_activation(
@@ -272,17 +324,43 @@ pub(super) async fn wake_batch(
                 None,
                 Some("Kimi Web server or owner changed"),
             )?;
-        } else if active.state == "requested" && retry_threads.is_none() {
-            // A crash or retry left the prompt unconfirmed. Retry only that
-            // exact batch with its stable prompt ID; do not admit new mail.
+            drop(guards);
+        } else if active.state == "requested"
+            && active.host.as_deref() == Some(host.as_str())
+            && retry_threads.is_none()
+        {
+            // A crash or retry left the prompt unconfirmed on this exact
+            // host. Retry only that batch with its stable prompt ID; do not
+            // admit new mail or replay a legacy ambiguous host identity.
+            if !target_validated {
+                let _ = validated_native(&route, &peer, &checkout).await?;
+                target_validated = true;
+            }
             let mut retry = Vec::new();
             for thread in &active.threads {
                 if let Some(delivery) = mail.delivery_by_thread(&peer, thread)? {
                     if delivery.message.to == peer.address && !delivery.presented {
-                        mail.reset_unpresented_native_attempt(&delivery.message)?;
                         retry.push(delivery.message);
                     }
                 }
+            }
+            let mut guards = Vec::new();
+            let mut claimed = false;
+            for message in &retry {
+                match mail.try_dispatch(message)? {
+                    Some(guard) => guards.push(guard),
+                    None => {
+                        claimed = true;
+                        break;
+                    }
+                }
+            }
+            if claimed {
+                live_claim = true;
+                continue;
+            }
+            for message in &retry {
+                mail.reset_unpresented_native_attempt(message)?;
             }
             mail.update_activation(
                 &peer,
@@ -292,12 +370,25 @@ pub(super) async fn wake_batch(
                 None,
                 Some("retrying requested Kimi Web batch with stable prompt ID"),
             )?;
+            drop(guards);
             if !retry.is_empty() {
                 retry_threads = Some(active.threads.clone());
                 candidates = retry;
             }
+        } else if active.host.is_none() {
+            // Legacy records without host evidence are ambiguous. Never
+            // resubmit their rows; keep the retained activation intact.
+            for thread in &active.threads {
+                if !blocked_threads.contains(thread) {
+                    blocked_threads.push(thread.clone());
+                }
+            }
         }
     }
+    if live_claim {
+        return Ok(Some(super::peer::LIVE_RECEIVER));
+    }
+    super::peer::sort_pending_for_wake(&mut candidates);
     if retry_threads.is_none() {
         let accepted = mail.activation_pending(&peer)?.into_iter().any(|active| {
             active.route == "kimi-web"
@@ -330,6 +421,7 @@ pub(super) async fn wake_batch(
     let mut eligible = Vec::new();
     let mut saw_presented = false;
     let mut saw_accepted = false;
+    let mut saw_uncertain = false;
     for msg in &candidates {
         if msg.to != peer.address {
             continue;
@@ -339,12 +431,21 @@ pub(super) async fn wake_batch(
             Kind::Question => exchange.question,
             Kind::Reply => exchange.reply.context("peer reply is missing")?,
         };
-        if leg.presented {
+        let delivery = mail.delivery(msg)?;
+        if blocked_threads.iter().any(|thread| thread == &msg.thread) {
+            saw_uncertain = true;
+            continue;
+        }
+        if leg.presented || delivery.presented {
             saw_presented = true;
             continue;
         }
-        if leg.native.is_some() {
+        if leg.native.is_some() || delivery.native.is_some() {
             saw_accepted = true;
+            continue;
+        }
+        if delivery.state != "queued" {
+            saw_uncertain = true;
             continue;
         }
         eligible.push(leg.message);
@@ -355,28 +456,40 @@ pub(super) async fn wake_batch(
             "Already presented to the receiving session."
         } else if saw_accepted {
             "Kimi Web already accepted a wake request for this message."
+        } else if saw_uncertain {
+            "A prior Kimi Web wake request has an uncertain outcome. The message is retained."
         } else if retry_threads.is_some() {
             super::peer::COALESCED_WAKE
         } else {
             "No eligible Kimi Web delivery."
         }));
     }
-    let mut native = NativeSession::connect(&route.home, route.port, &peer, &checkout).await?;
-    ensure!(
-        native.server_id == route.server_id,
-        "the Kimi Web server changed; rebind the exact session"
-    );
-    if let Some(expected) = &route.owner {
-        #[cfg(target_os = "linux")]
-        ensure!(
-            owner::matches(&route.home, &peer.session, route.port, expected),
-            "Kimi Web no longer owns this native session"
-        );
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = expected;
-            anyhow::bail!("Kimi Web native owner cannot be verified on this platform");
+    let mut native = validated_native(&route, &peer, &checkout).await?;
+    let mut _dispatch_guards = Vec::new();
+    let mut live_receiver = false;
+    let mut retained = Vec::new();
+    for msg in eligible {
+        let still_queued = mail.delivery(&msg).is_ok_and(|delivery| {
+            !delivery.presented && delivery.native.is_none() && delivery.state == "queued"
+        });
+        if !still_queued {
+            continue;
         }
+        match mail.try_dispatch(&msg)? {
+            Some(guard) => {
+                retained.push(msg);
+                _dispatch_guards.push(guard);
+            }
+            None => live_receiver = true,
+        }
+    }
+    eligible = retained;
+    if eligible.is_empty() {
+        return Ok(Some(if live_receiver {
+            super::peer::LIVE_RECEIVER
+        } else {
+            "No eligible Kimi Web delivery."
+        }));
     }
     native
         .session_url

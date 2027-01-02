@@ -19,10 +19,21 @@ fn mcp_client(config_home: &Path, user_home: &Path, cwd: &Path) -> McpClient {
 }
 
 fn mcp_mode(config_home: &Path, user_home: &Path, cwd: &Path, mode: &str) -> McpClient {
+    mcp_native(config_home, user_home, cwd, mode, "")
+}
+
+fn mcp_native(
+    config_home: &Path,
+    user_home: &Path,
+    cwd: &Path,
+    mode: &str,
+    session: &str,
+) -> McpClient {
     let bin = assert_cmd::cargo::cargo_bin("stateroot");
     let mut child = ProcCommand::new(bin)
         .arg("mcp-stdio")
         .env("STATEROOT_MCP_MODE", mode)
+        .env("CURSOR_CONVERSATION_ID", session)
         .env("ENABLE_TOOL_SEARCH", "false")
         .env("STATEROOT_HOME", config_home)
         .env("STATEROOT_TEST_HOME", user_home)
@@ -144,6 +155,91 @@ impl Drop for McpClient {
     fn drop(&mut self) {
         let _ = self.child.kill();
     }
+}
+
+#[test]
+fn peer_tools_bind_native_delivery_and_restrict_attachment_paths() {
+    use stateroot_core::peers::Mailbox;
+    let (config, user, workspace) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (config, user, dir) = (config.path(), user.path(), workspace.path());
+    init_project(config, user, dir);
+    let mail = Mailbox::open(dir).unwrap();
+    let from = mail.join("cursor", "sender").unwrap();
+    let target = mail.join("cursor", "reader").unwrap();
+    let connect = |session: &str| {
+        let mut client = mcp_native(config, user, dir, "full", session);
+        client.call(
+            "initialize",
+            json!({"clientInfo":{"name":"cursor","version":"1"}}),
+        );
+        client
+    };
+    let mut sender = connect("sender");
+    let mut reader = connect("reader");
+    let mut stranger = connect("stranger");
+    let invoke = |client: &mut McpClient, name: &str, args: Value| {
+        McpClient::tool_text(&client.call("tools/call", json!({"name":name,"arguments":args})))
+    };
+    let bytes = b"\0\xff\x11\xaf";
+    std::fs::write(dir.join("你好.bin"), bytes).unwrap();
+    std::fs::write(dir.join(".staterootignore"), "private.bin\n").unwrap();
+    std::fs::write(dir.join("private.bin"), bytes).unwrap();
+    for bad in [
+        "private.bin",
+        "../secret",
+        ".staterootignore",
+        ".git/config",
+    ] {
+        let result = invoke(
+            &mut sender,
+            "peer_message",
+            json!({"action":"ask","text":"bad","to":target.address,"attach":[bad]}),
+        );
+        assert!(result["error"].is_string(), "{result}");
+    }
+    let sent = invoke(
+        &mut sender,
+        "peer_message",
+        json!({"action":"notify","text":"Here is the sample","to":target.address,"attach":["你好.bin"]}),
+    );
+    let thread = sent["thread"].as_str().unwrap_or_else(|| panic!("{sent}"));
+    assert_eq!(sent["from"]["address"], from.address);
+    assert_eq!(sent["attachments"][0]["bytes"], 4);
+    assert!(!sent.to_string().contains(&dir.display().to_string()));
+    std::fs::remove_file(dir.join("你好.bin")).unwrap();
+    for client in [&mut sender, &mut stranger] {
+        let denied = invoke(
+            client,
+            "peer_attachment",
+            json!({"thread":thread,"out":"new.bin","index":1}),
+        );
+        assert!(denied["error"].is_string());
+    }
+    assert!(!dir.join("new.bin").exists());
+    let listing = invoke(&mut reader, "peer_attachment", json!({"thread":thread}));
+    assert_eq!(listing["attachments"], sent["attachments"]);
+    let bad = invoke(
+        &mut reader,
+        "peer_attachment",
+        json!({"thread":thread,"out":"../outside.bin","index":1}),
+    );
+    assert!(bad["error"].is_string());
+    let get = json!({"thread":thread,"out":"new.bin","index":1});
+    let saved = invoke(&mut reader, "peer_attachment", get.clone());
+    assert_eq!(saved["attachment"]["name"], "你好.bin", "{saved}");
+    assert_eq!(std::fs::read(dir.join("new.bin")).unwrap(), bytes);
+    assert!(invoke(&mut reader, "peer_attachment", get)["error"].is_string());
+    assert!(
+        !mail
+            .delivery_by_thread(&target, thread)
+            .unwrap()
+            .unwrap()
+            .presented
+    );
 }
 
 #[test]

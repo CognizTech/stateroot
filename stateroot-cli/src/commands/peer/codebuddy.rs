@@ -354,6 +354,21 @@ impl Client {
             eligible.retain(|message| message.mode == DeliveryMode::Steer);
         }
         eligible.truncate(stateroot_core::peers::MAX_BATCH_MESSAGES);
+        let mut _dispatch_guards = Vec::new();
+        let mut retained = Vec::new();
+        for msg in eligible {
+            let still_queued = mail.delivery(&msg).is_ok_and(|delivery| {
+                !delivery.presented && delivery.native.is_none() && delivery.state == "queued"
+            });
+            if !still_queued {
+                continue;
+            }
+            if let Some(guard) = mail.try_dispatch(&msg)? {
+                retained.push(msg);
+                _dispatch_guards.push(guard);
+            }
+        }
+        eligible = retained;
         if eligible.is_empty() {
             return Ok(());
         }

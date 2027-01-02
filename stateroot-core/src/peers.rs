@@ -3,7 +3,10 @@
 //! The question ID carries its original destination so status and reply lookups
 //! never scan conversations or depend on a machine-local absolute path.
 
+pub mod attachments;
+
 use crate::{harness_identity, local_store, path_identity, roots, safe_io, todo_federation};
+use attachments::PreparedAttachment;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,12 +15,14 @@ use std::{
 };
 use uuid::Uuid;
 
+pub mod project;
+
 /// Bound one coalesced prompt so a large pending backlog can never grow a
 /// single model activation without limit. Remaining mail stays pending for
 /// the next delivery opportunity; every included message keeps its own row.
 pub const MAX_BATCH_MESSAGES: usize = 16;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Peer {
     pub address: String,
     pub harness: String,
@@ -62,7 +67,7 @@ impl std::str::FromStr for DeliveryMode {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PeerProject {
     pub id: String,
     pub name: String,
@@ -172,6 +177,10 @@ pub struct Message {
     /// A lookup pointer only. Authority lives outside both mailboxes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<String>,
+    /// Optional file attachments. Omitted when empty so older clients keep
+    /// reading the same envelope. Bytes live in the receiving mailbox store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<attachments::Attachment>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -903,6 +912,23 @@ impl Mailbox {
         Ok(self.activation_dir(peer)?.join(format!("{batch}.json")))
     }
 
+    /// Activation sidecars must belong to this exact project, peer, checkout,
+    /// harness, native session and fork. Recovery never honors a record copied
+    /// from another identity (or a stale checkout) as a live claim.
+    fn activation_matches_peer(&self, peer: &Peer, record: &ActivationRecord) -> bool {
+        record.schema == "stateroot.peer.activation.v1"
+            && record.project_id == self.project_id
+            && record.peer == peer.address
+            && record.harness == peer.harness
+            && record.session == peer.session
+            && record.fork == peer.fork
+            && (record.checkout.is_empty()
+                || self.checkout(peer).ok().is_some_and(|checkout| {
+                    path_identity::same_directory(Path::new(&record.checkout), &checkout)
+                        .unwrap_or(false)
+                }))
+    }
+
     fn grouping_path(&self, peer: &Peer, thread: &str) -> io::Result<PathBuf> {
         question_recipient(thread)?;
         Ok(self
@@ -1000,7 +1026,9 @@ impl Mailbox {
                 continue;
             }
             if let Some(record) = read::<ActivationRecord>(&path)? {
-                if matches!(record.state.as_str(), "requested" | "accepted") {
+                if matches!(record.state.as_str(), "requested" | "accepted")
+                    && self.activation_matches_peer(peer, &record)
+                {
                     records.push(record);
                 }
             }
@@ -1020,7 +1048,7 @@ impl Mailbox {
     }
 
     pub fn record_activation(&self, peer: &Peer, record: &ActivationRecord) -> io::Result<()> {
-        if record.peer != peer.address {
+        if !self.activation_matches_peer(peer, record) {
             return Err(io::Error::other(
                 "activation evidence belongs to another peer",
             ));
@@ -1091,6 +1119,11 @@ impl Mailbox {
         let Some(mut record) = read::<ActivationRecord>(&file)? else {
             return Ok(None);
         };
+        if !self.activation_matches_peer(peer, &record) {
+            return Err(io::Error::other(
+                "activation evidence belongs to another peer",
+            ));
+        }
         if let Some(state) = state {
             record.state = state.to_owned();
             if !matches!(state, "requested" | "accepted") {
@@ -1130,23 +1163,30 @@ impl Mailbox {
         let dir = self.directory_for(&peer.address)?;
         let active_dir = self.active_activation_dir(peer)?;
         let mut records = Vec::new();
-        let mut paths = Vec::new();
+        let mut active_batches = Vec::new();
         if let Ok(entries) = fs::read_dir(&active_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().is_none_or(|ext| ext != "json") {
                     continue;
                 }
-                if let Some(record) = read::<ActivationRecord>(&path)? {
-                    records.push(record);
+                if let Some(batch) = path.file_stem().and_then(|stem| stem.to_str()) {
+                    active_batches.push(batch.to_owned());
                 }
-                paths.push(path);
+                if let Some(record) = read::<ActivationRecord>(&path)? {
+                    if self.activation_matches_peer(peer, &record) {
+                        records.push(record);
+                    }
+                }
             }
         }
         // Upgrade compatibility: older mailboxes kept a single pointer.
         let legacy_path = dir.join("active-activation.json");
         if let Some(record) = read::<ActivationRecord>(&legacy_path)? {
-            if !records.iter().any(|item| item.batch == record.batch) {
+            if self.activation_matches_peer(peer, &record)
+                && !active_batches.iter().any(|batch| batch == &record.batch)
+                && !records.iter().any(|item| item.batch == record.batch)
+            {
                 records.push(record);
             }
         }
@@ -1179,7 +1219,6 @@ impl Mailbox {
                 self.release_activation(peer, &record.batch, "presented_or_gone")?;
             }
         }
-        let _ = paths;
         Ok(active.into_iter().next())
     }
 
@@ -1189,6 +1228,7 @@ impl Mailbox {
         let dir = self.directory_for(&peer.address)?;
         let active_dir = self.active_activation_dir(peer)?;
         let mut records = Vec::new();
+        let mut active_batches = Vec::new();
         if let Ok(entries) = fs::read_dir(&active_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -1197,14 +1237,22 @@ impl Mailbox {
                 {
                     continue;
                 }
+                if let Some(batch) = path.file_stem().and_then(|stem| stem.to_str()) {
+                    active_batches.push(batch.to_owned());
+                }
                 if let Some(record) = read::<ActivationRecord>(&path)? {
-                    records.push(record);
+                    if self.activation_matches_peer(peer, &record) {
+                        records.push(record);
+                    }
                 }
             }
         }
         let legacy_path = dir.join("active-activation.json");
         if let Some(record) = read::<ActivationRecord>(&legacy_path)? {
-            if !records.iter().any(|item| item.batch == record.batch) {
+            if self.activation_matches_peer(peer, &record)
+                && !active_batches.iter().any(|batch| batch == &record.batch)
+                && !records.iter().any(|item| item.batch == record.batch)
+            {
                 records.push(record);
             }
         }
@@ -1245,7 +1293,10 @@ impl Mailbox {
         let Some(grouping) = self.grouping_for_thread(peer, thread)? else {
             return Ok(None);
         };
-        read(&self.activation_record_path(peer, &grouping.batch)?)
+        Ok(
+            read::<ActivationRecord>(&self.activation_record_path(peer, &grouping.batch)?)?
+                .filter(|record| self.activation_matches_peer(peer, record)),
+        )
     }
 
     /// Attach additional messages delivered by the same already-started model
@@ -1263,6 +1314,11 @@ impl Mailbox {
         let Some(mut record) = read::<ActivationRecord>(&file)? else {
             return Ok(None);
         };
+        if !self.activation_matches_peer(peer, &record) {
+            return Err(io::Error::other(
+                "activation evidence belongs to another peer",
+            ));
+        }
         for thread in additional {
             question_recipient(thread)?;
             if !record.threads.contains(thread) {
@@ -1492,29 +1548,17 @@ impl Mailbox {
                 read::<Message>(&dir.join(folder).join(format!("{thread}.json")))?
             {
                 let origin = message.from_project.as_ref();
+                let remote_sender = origin.is_some() && !message.one_way;
                 if message.thread != thread
                     || message.to != recipient
                     || message.from.address == recipient
-                    || origin.is_some_and(|project| {
-                        project.id.is_empty()
-                            || project.id == self.project_id
-                            || !message.one_way
-                            || message.kind != Kind::Question
-                            || message.from.harness != "stateroot"
-                            || message.from.session
-                                != format!("project-notice-{}", project.sender.address)
-                            || Self::project_address(
-                                &project.id,
-                                &project.sender.harness,
-                                &project.sender.session,
-                                project.sender.fork.as_deref(),
-                            ) != project.sender.address
-                    })
-                    || self.address(
-                        &message.from.harness,
-                        &message.from.session,
-                        message.from.fork.as_deref(),
-                    ) != message.from.address
+                    || project::invalid_origin(&self.project_id, &message)
+                    || (!remote_sender
+                        && self.address(
+                            &message.from.harness,
+                            &message.from.session,
+                            message.from.fork.as_deref(),
+                        ) != message.from.address)
                     || message.work_id.as_ref().is_some_and(|id| {
                         !message.one_way
                             || message.kind != Kind::Question
@@ -1527,6 +1571,7 @@ impl Mailbox {
                         .links
                         .as_ref()
                         .is_some_and(|links| invalid_links(links, &message.thread, message.kind))
+                    || !attachments::valid_list(&message.attachments)
                     || match message.kind {
                         Kind::Question => target != recipient,
                         Kind::Reply => target != message.from.address,
@@ -1756,7 +1801,8 @@ impl Mailbox {
         from_project: Option<PeerProject>,
         link_input: Option<LinkInput>,
         work_id: Option<&str>,
-    ) -> io::Result<Message> {
+        prepared: &[PreparedAttachment],
+    ) -> io::Result<(Message, bool)> {
         if text.trim().is_empty() || from.address == to {
             return Err(io::Error::other(
                 "a peer message needs text and a different recipient",
@@ -1765,6 +1811,7 @@ impl Mailbox {
         let dir = self.directory_for(to)?;
         let _guard =
             safe_io::ResourceLock::acquire(dir.join("mail.lock")).map_err(io::Error::other)?;
+        let now = chrono::Utc::now();
         let (root, plan) = if from_project.is_none() {
             let hook_harness = crate::harness_install::registry::quirk_any(&from.harness)
                 .map_or(from.harness.as_str(), |q| q.id);
@@ -1776,10 +1823,14 @@ impl Mailbox {
             (None, None)
         };
         let links = match link_input {
-            Some(_) if from_project.is_some() => {
-                return Err(io::Error::other(
-                    "cross-project notices cannot link a local exchange",
-                ));
+            Some(input) if from_project.is_some() => {
+                if kind == Kind::Reply && !one_way {
+                    Some(project::reply_links(thread, input)?)
+                } else {
+                    return Err(io::Error::other(
+                        "cross-project notices cannot link a local exchange",
+                    ));
+                }
             }
             Some(input) => {
                 let links = self.resolve_links(&from, to, kind, input, plan.as_deref())?;
@@ -1795,7 +1846,8 @@ impl Mailbox {
         };
         if let Some(existing) = self.lookup(to, thread)? {
             let message = existing.message;
-            let legacy_compatible = message.links.is_none()
+            let legacy_compatible = message.from_project.is_none()
+                && message.links.is_none()
                 && (kind == Kind::Reply
                     || links.as_ref().is_none_or(|links| {
                         links.responds_to.is_none()
@@ -1808,12 +1860,26 @@ impl Mailbox {
                 && message.kind == kind
                 && message.mode == mode
                 && message.one_way == one_way
-                && message.from_project.as_ref().map(|p| &p.id)
-                    == from_project.as_ref().map(|p| &p.id)
+                && message
+                    .from_project
+                    .as_ref()
+                    .map(|p| (&p.id, &p.sender.address))
+                    == from_project.as_ref().map(|p| (&p.id, &p.sender.address))
                 && message.work_id.as_deref() == work_id
                 && (message.links == links || legacy_compatible)
+                && attachments::same_intent(&message.attachments, prepared)
             {
-                return Ok(message);
+                if message
+                    .attachments
+                    .iter()
+                    .any(|a| attachments::expired(&a.expires_at, now))
+                {
+                    return Err(io::Error::other("attachment expired; send a new request"));
+                }
+                if !prepared.is_empty() {
+                    attachments::materialize(&dir, prepared, now)?;
+                }
+                return Ok((message, false));
             }
             return Err(io::Error::other(
                 "this question ID already has a different message",
@@ -1821,12 +1887,13 @@ impl Mailbox {
         }
         let reopen_on_delivery =
             from.harness != "stateroot" || from.session.starts_with("schedule/");
+        let recorded = attachments::materialize(&dir, prepared, now)?;
         let message = Message {
             reopen_on_delivery,
             thread: thread.into(),
             kind,
             to: to.into(),
-            sent_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            sent_at: now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
             root,
             plan,
             from,
@@ -1836,12 +1903,13 @@ impl Mailbox {
             from_project,
             links,
             work_id: work_id.map(str::to_owned),
+            attachments: recorded,
         };
         safe_io::atomic_replace_json(
             &dir.join("pending").join(format!("{thread}.json")),
             &serde_json::to_value(&message)?,
         )?;
-        Ok(message)
+        Ok((message, true))
     }
 
     pub fn ask(&self, from: &Peer, to: &str, text: &str, request_id: Uuid) -> io::Result<Message> {
@@ -1871,6 +1939,23 @@ impl Mailbox {
         one_way: bool,
         links: Option<LinkInput>,
     ) -> io::Result<Message> {
+        self.start_linked_with_attachments(from, to, text, request_id, mode, one_way, links, &[])
+    }
+
+    /// Same as [`Self::start_linked`], with first-class file attachments.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_linked_with_attachments(
+        &self,
+        from: &Peer,
+        to: &str,
+        text: &str,
+        request_id: Uuid,
+        mode: DeliveryMode,
+        one_way: bool,
+        links: Option<LinkInput>,
+        paths: &[PathBuf],
+    ) -> io::Result<Message> {
+        let prepared = attachments::prepare_paths(paths)?;
         let sender = self.own(&from.address, Some(&from.harness))?;
         let recipient = self
             .registration(to)?
@@ -1887,7 +1972,9 @@ impl Mailbox {
             None,
             links,
             None,
+            &prepared,
         )
+        .map(|(message, _)| message)
     }
 
     fn require_distinct_session(sender: &Peer, recipient: &Peer) -> io::Result<()> {
@@ -1916,6 +2003,22 @@ impl Mailbox {
         self.project_notice(source, sender, to, text, request_id, mode, None)
     }
 
+    /// Cross-project one-way notice that carries first-class file attachments.
+    #[allow(clippy::too_many_arguments)]
+    pub fn notify_from_project_with_attachments(
+        &self,
+        source: &Self,
+        sender: &Peer,
+        to: &str,
+        text: &str,
+        request_id: Uuid,
+        mode: DeliveryMode,
+        paths: &[PathBuf],
+    ) -> io::Result<Message> {
+        let prepared = attachments::prepare_paths(paths)?;
+        self.project_notice_prepared(source, sender, to, text, request_id, mode, None, &prepared)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn project_notice(
         &self,
@@ -1926,6 +2029,23 @@ impl Mailbox {
         request_id: Uuid,
         mode: DeliveryMode,
         work_id: Option<&str>,
+    ) -> io::Result<Message> {
+        self.project_notice_prepared(source, sender, to, text, request_id, mode, work_id, &[])
+    }
+
+    /// Project notice using already-prepared attachment bytes. Destination
+    /// materialization happens here; the sender path is never stored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_notice_prepared(
+        &self,
+        source: &Self,
+        sender: &Peer,
+        to: &str,
+        text: &str,
+        request_id: Uuid,
+        mode: DeliveryMode,
+        work_id: Option<&str>,
+        prepared: &[PreparedAttachment],
     ) -> io::Result<Message> {
         if self.project_id == source.project_id {
             return Err(io::Error::other(
@@ -1967,7 +2087,9 @@ impl Mailbox {
             }),
             None,
             work_id,
+            prepared,
         )
+        .map(|(message, _)| message)
     }
 
     /// A service trigger can address the creating agent itself. It has no
@@ -2002,7 +2124,9 @@ impl Mailbox {
             None,
             None,
             None,
+            &[],
         )
+        .map(|(message, _)| message)
     }
 
     /// Internal one-way notice, attributed to StateRoot. This source does
@@ -2037,7 +2161,9 @@ impl Mailbox {
             None,
             None,
             work_id,
+            &[],
         )
+        .map(|(message, _)| message)
     }
 
     pub fn reply(&self, from: &Peer, thread: &str, text: &str) -> io::Result<Message> {
@@ -2051,6 +2177,18 @@ impl Mailbox {
         text: &str,
         mode: DeliveryMode,
     ) -> io::Result<Message> {
+        self.reply_with_mode_and_attachments(from, thread, text, mode, &[])
+    }
+
+    pub fn reply_with_mode_and_attachments(
+        &self,
+        from: &Peer,
+        thread: &str,
+        text: &str,
+        mode: DeliveryMode,
+        paths: &[PathBuf],
+    ) -> io::Result<Message> {
+        let prepared = attachments::prepare_paths(paths)?;
         if question_recipient(thread)? != from.address {
             return Err(io::Error::other("only the addressed peer can reply"));
         }
@@ -2062,36 +2200,75 @@ impl Mailbox {
                 "this is a one-way notice; acknowledge it instead",
             ));
         }
-        let reply = self.send(
-            self.own(&from.address, Some(&from.harness))?,
-            &question.message.from.address,
-            thread,
-            Kind::Reply,
-            text,
-            mode,
-            false,
-            None,
-            Some(LinkInput {
-                relation: Some(Relation::Return),
-                responds_to: Some(thread.to_owned()),
-                ..LinkInput::default()
-            }),
-            None,
-        )?;
+        if question.message.from_project.is_some() {
+            let config = crate::config::config_dir().map_err(io::Error::other)?;
+            return project::reply_confirmed(
+                self, &config, from, thread, &question, text, mode, &prepared,
+            )
+            .map(|reply| reply.message);
+        }
+        let reply = self
+            .send(
+                self.own(&from.address, Some(&from.harness))?,
+                &question.message.from.address,
+                thread,
+                Kind::Reply,
+                text,
+                mode,
+                false,
+                None,
+                Some(LinkInput {
+                    relation: Some(Relation::Return),
+                    responds_to: Some(thread.to_owned()),
+                    ..LinkInput::default()
+                }),
+                None,
+                &prepared,
+            )?
+            .0;
         self.acknowledge(from, thread)?;
         Ok(reply)
     }
 
+    /// Retrieve one attachment as the exact authenticated recipient of the
+    /// message stored in this checkout. Index is 1-based.
+    pub fn fetch_attachment(
+        &self,
+        peer: &Peer,
+        thread: &str,
+        index: usize,
+        out: &Path,
+    ) -> io::Result<attachments::Attachment> {
+        let owned = self.own(&peer.address, Some(&peer.harness))?;
+        if peer != &owned
+            || self.address(&owned.harness, &owned.session, self.fork.as_deref()) != owned.address
+        {
+            return Err(io::Error::other(
+                "only the receiving checkout can fetch a peer attachment",
+            ));
+        }
+        let dir = self.directory_for(&owned.address)?;
+        let _guard =
+            safe_io::ResourceLock::acquire(dir.join("mail.lock")).map_err(io::Error::other)?;
+        let delivery = self
+            .lookup(&owned.address, thread)?
+            .ok_or_else(|| io::Error::other("this peer has no such message"))?;
+        if delivery.message.to != owned.address {
+            return Err(io::Error::other(
+                "only the addressed recipient can fetch this attachment",
+            ));
+        }
+        attachments::fetch_to(
+            &dir,
+            &delivery.message.attachments,
+            index,
+            out,
+            chrono::Utc::now(),
+        )
+    }
+
     pub fn thread(&self, thread: &str) -> io::Result<Thread> {
-        let question = self
-            .lookup(question_recipient(thread)?, thread)?
-            .ok_or_else(|| io::Error::other("peer question not found in this project"))?;
-        let reply = if question.message.one_way {
-            None
-        } else {
-            self.lookup(&question.message.from.address, thread)?
-        };
-        Ok(Thread { question, reply })
+        project::thread(self, thread)
     }
 
     pub fn delivery(&self, msg: &Message) -> io::Result<Delivery> {
@@ -2436,6 +2613,70 @@ mod tests {
     }
 
     #[test]
+    fn activation_identity_mismatch_is_rejected_and_ignored_by_recovery() -> io::Result<()> {
+        let dir = project();
+        let mail = Mailbox::open(dir.path())?;
+        let receiver = mail.join("codex", "receiver")?;
+        let sender = mail.join("cursor", "sender")?;
+        let message = mail.ask(&sender, &receiver.address, "one", Uuid::now_v7())?;
+        let batch = "01890000-0000-7000-8000-000000000021";
+        let record = mail.record_activation_messages(
+            &receiver,
+            batch,
+            "codex-editor-queue",
+            std::slice::from_ref(&message),
+            "accepted",
+            Some("socket:fixture"),
+            None,
+        )?;
+        assert!(mail.activation_active(&receiver)?.is_some());
+        let mut wrong = record.clone();
+        wrong.project_id = "another-project".into();
+        assert!(mail.record_activation(&receiver, &wrong).is_err());
+        let mut wrong = record.clone();
+        wrong.harness = "claude".into();
+        assert!(mail.record_activation(&receiver, &wrong).is_err());
+        let mut wrong = record.clone();
+        wrong.session = "another-session".into();
+        assert!(mail.record_activation(&receiver, &wrong).is_err());
+        let mut wrong = record.clone();
+        wrong.fork = Some("another-fork".into());
+        assert!(mail.record_activation(&receiver, &wrong).is_err());
+        let mut wrong = record.clone();
+        wrong.peer = sender.address.clone();
+        assert!(mail.record_activation(&receiver, &wrong).is_err());
+        let active = mail
+            .pending_dir(&receiver)?
+            .parent()
+            .unwrap()
+            .join("activations/active")
+            .join(format!("{batch}.json"));
+        for (field, value) in [
+            ("project_id", serde_json::json!("another-project")),
+            ("harness", serde_json::json!("claude")),
+            ("session", serde_json::json!("another-session")),
+            ("fork", serde_json::json!("another-fork")),
+            ("peer", serde_json::json!(sender.address)),
+        ] {
+            let mut tampered = serde_json::to_value(&record)?;
+            tampered[field] = value;
+            safe_io::atomic_replace_json(&active, &tampered)?;
+            assert!(
+                mail.activation_pending(&receiver)?.is_empty(),
+                "wrong {field} evidence must not be active"
+            );
+            assert!(
+                mail.activation_active(&receiver)?.is_none(),
+                "wrong {field} evidence must not be active"
+            );
+        }
+        safe_io::atomic_replace_json(&active, &serde_json::to_value(&record)?)?;
+        assert!(mail.activation_pending(&receiver)?.len() == 1);
+        assert!(mail.activation_active(&receiver)?.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn manual_ack_audits_suppression_and_resets_only_unpresented_attempts() -> io::Result<()> {
         let dir = project();
         let mail = Mailbox::open(dir.path())?;
@@ -2469,6 +2710,185 @@ mod tests {
         assert_eq!(after.wake_suppressed, Some(evidence));
         assert_eq!(after.handled.as_ref().unwrap()["thread"], message.thread);
         assert!(!mail.reset_unpresented_native_attempt(&message)?);
+        Ok(())
+    }
+
+    fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn attachments_round_trip_binary_unicode_and_keep_sender_path_private() -> io::Result<()> {
+        let dir = project();
+        let source = tempfile::tempdir().unwrap();
+        let mail = Mailbox::open(dir.path())?;
+        let receiver = mail.join("codex", "receiver")?;
+        let sender = mail.join("cursor", "sender")?;
+        let unicode = write_file(source.path(), "报告.bin", b"\0\xffhello");
+        let twin = write_file(source.path(), "dup/报告.bin", b"\0\xffhello");
+        let other = write_file(source.path(), "notes.txt", b"plain");
+        let request = Uuid::now_v7();
+        let message = mail.start_linked_with_attachments(
+            &sender,
+            &receiver.address,
+            "please inspect",
+            request,
+            DeliveryMode::Followup,
+            false,
+            None,
+            &[unicode.clone(), twin, other],
+        )?;
+        assert_eq!(message.attachments.len(), 3);
+        assert_eq!(message.attachments[0].name, "报告.bin");
+        assert_eq!(message.attachments[1].name, "报告.bin");
+        assert_eq!(message.attachments[0].sha256, message.attachments[1].sha256);
+        assert_eq!(
+            message.attachments[0].reference,
+            format!("sha256:{}", message.attachments[0].sha256)
+        );
+        let encoded = serde_json::to_value(&message)?;
+        let text = encoded.to_string();
+        assert!(!text.contains(source.path().to_str().unwrap()));
+        assert!(encoded.get("attachments").is_some());
+        let blob_dir = mail.pending_dir(&receiver)?.with_file_name("attachments");
+        let blobs = fs::read_dir(&blob_dir)?
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.len() == 64)
+            })
+            .count();
+        assert_eq!(blobs, 2, "identical content reuses one blob");
+        let out = source.path().join("fetched.bin");
+        let mut stale_peer = receiver.clone();
+        stale_peer.session = sender.session.clone();
+        assert!(mail
+            .fetch_attachment(&stale_peer, &message.thread, 1, &out)
+            .is_err());
+        assert!(!out.exists());
+        let fetched = mail.fetch_attachment(&receiver, &message.thread, 1, &out)?;
+        assert_eq!(fetched.name, "报告.bin");
+        assert_eq!(fs::read(&out)?, b"\0\xffhello");
+        assert!(mail
+            .fetch_attachment(&receiver, &message.thread, 2, &out)
+            .is_err());
+        assert!(mail
+            .fetch_attachment(&sender, &message.thread, 1, &source.path().join("nope"))
+            .is_err());
+        let retry = mail.start_linked_with_attachments(
+            &sender,
+            &receiver.address,
+            "please inspect",
+            request,
+            DeliveryMode::Followup,
+            false,
+            None,
+            &[
+                unicode,
+                write_file(source.path(), "dup/报告.bin", b"\0\xffhello"),
+                write_file(source.path(), "notes.txt", b"plain"),
+            ],
+        )?;
+        assert_eq!(retry.attachments, message.attachments);
+        Ok(())
+    }
+
+    #[test]
+    fn attachment_retry_mismatch_expiry_tamper_and_interruption_are_guarded() -> io::Result<()> {
+        let dir = project();
+        let source = tempfile::tempdir().unwrap();
+        let mail = Mailbox::open(dir.path())?;
+        let receiver = mail.join("codex", "receiver")?;
+        let other = mail.join("codex", "other")?;
+        let sender = mail.join("cursor", "sender")?;
+        let file = write_file(source.path(), "a.txt", b"one");
+        let request = Uuid::now_v7();
+        let message = mail.start_linked_with_attachments(
+            &sender,
+            &receiver.address,
+            "intent",
+            request,
+            DeliveryMode::Followup,
+            true,
+            None,
+            std::slice::from_ref(&file),
+        )?;
+        fs::write(&file, b"two").unwrap();
+        assert!(mail
+            .start_linked_with_attachments(
+                &sender,
+                &receiver.address,
+                "intent",
+                request,
+                DeliveryMode::Followup,
+                true,
+                None,
+                std::slice::from_ref(&file),
+            )
+            .is_err());
+        assert!(mail
+            .fetch_attachment(&other, &message.thread, 1, &source.path().join("stolen"))
+            .is_err());
+
+        let store = mail.pending_dir(&receiver)?.with_file_name("attachments");
+        fs::write(store.join(".sr-peer-interrupted-write.tmp"), b"partial").unwrap();
+        let blob = store.join(&message.attachments[0].sha256);
+        fs::write(&blob, b"tampered").unwrap();
+        assert!(mail
+            .fetch_attachment(
+                &receiver,
+                &message.thread,
+                1,
+                &source.path().join("tampered-out")
+            )
+            .is_err());
+
+        fs::write(&blob, b"one").unwrap();
+        let pending = mail
+            .pending_dir(&receiver)?
+            .join(format!("{}.json", message.thread));
+        let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&pending)?)?;
+        value["attachments"][0]["expires_at"] = serde_json::json!("2000-01-01T00:00:00Z");
+        fs::write(&pending, serde_json::to_vec_pretty(&value)?)?;
+        assert!(mail
+            .fetch_attachment(
+                &receiver,
+                &message.thread,
+                1,
+                &source.path().join("expired-out")
+            )
+            .is_err());
+        mail.start_linked_with_attachments(
+            &sender,
+            &receiver.address,
+            "cleanup",
+            Uuid::now_v7(),
+            DeliveryMode::Followup,
+            true,
+            None,
+            &[],
+        )?;
+        assert!(!store.join(".sr-peer-interrupted-write.tmp").exists());
+        assert!(!blob.exists(), "expired unreferenced blob is removed");
+        Ok(())
+    }
+
+    #[test]
+    fn messages_without_attachments_omit_the_field() -> io::Result<()> {
+        let dir = project();
+        let mail = Mailbox::open(dir.path())?;
+        let receiver = mail.join("codex", "receiver")?;
+        let sender = mail.join("cursor", "sender")?;
+        let message = mail.ask(&sender, &receiver.address, "plain", Uuid::now_v7())?;
+        let value = serde_json::to_value(&message)?;
+        assert!(value.get("attachments").is_none());
         Ok(())
     }
 }

@@ -14,6 +14,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+#[cfg(test)]
+use stateroot_core::continuity;
 
 use super::update;
 use super::Ctx;
@@ -23,10 +25,18 @@ const WINDOWS_LAUNCHER: &str = "update-scheduled.js";
 const LAUNCHD_LABEL: &str = "dev.stateroot.selfupdate";
 const CRON_MARKER: &str = "# stateroot-selfupdate";
 const DAY_SECS: u64 = 86_400;
+const CLOUD_OWNED_SCHEDULE_SKIP: &str = "skipped: Cloud-owned (+cloud marker) continuity service is configured; standalone auto-update schedule left unchanged (run `stateroot service install` explicitly to migrate)";
+
+fn cloud_owned(ctx: &Ctx) -> bool {
+    super::service::protected_service(&ctx.config_dir)
+}
 
 /// `stateroot install` hook point: register the daily schedule, best-effort.
 /// The caller owns reporting so machine-mode stdout stays a JSON document.
 pub fn ensure_registered(ctx: &Ctx) -> Option<Result<String>> {
+    if cloud_owned(ctx) {
+        return Some(Ok(CLOUD_OWNED_SCHEDULE_SKIP.to_string()));
+    }
     // Older updaters set NO_AUTO_UPDATE for the install subprocess to
     // prevent recursion. A re-arm may still replace its Windows task.
     let windows_rearm =
@@ -41,6 +51,10 @@ pub fn ensure_registered(ctx: &Ctx) -> Option<Result<String>> {
 pub fn manage(ctx: &Ctx, action: ScheduleAction) -> Result<()> {
     match action {
         ScheduleAction::Install => {
+            if cloud_owned(ctx) {
+                println!("auto-update schedule: {CLOUD_OWNED_SCHEDULE_SKIP}");
+                return Ok(());
+            }
             if skip(ctx, false) {
                 println!("auto-update schedule: skipped (auto-update is disabled)");
                 return Ok(());
@@ -48,10 +62,16 @@ pub fn manage(ctx: &Ctx, action: ScheduleAction) -> Result<()> {
             let detail = register(ctx)?;
             println!("auto-update schedule: {detail}");
         }
-        ScheduleAction::Remove => match remove(ctx)? {
-            Some(detail) => println!("auto-update schedule: removed ({detail})"),
-            None => println!("auto-update schedule: nothing registered"),
-        },
+        ScheduleAction::Remove => {
+            if cloud_owned(ctx) {
+                println!("auto-update schedule: {CLOUD_OWNED_SCHEDULE_SKIP}");
+                return Ok(());
+            }
+            match remove(ctx)? {
+                Some(detail) => println!("auto-update schedule: removed ({detail})"),
+                None => println!("auto-update schedule: nothing registered"),
+            }
+        }
         ScheduleAction::Status => println!("auto-update schedule: {}", status(ctx)),
     }
     Ok(())
@@ -65,7 +85,8 @@ pub enum ScheduleAction {
 }
 
 fn skip(ctx: &Ctx, windows_rearm: bool) -> bool {
-    !ctx.config.update.enabled
+    cloud_owned(ctx)
+        || !ctx.config.update.enabled
         || (!windows_rearm && update::disabled(ctx))
         || std::env::var_os("STATEROOT_DISABLE_SCHEDULED_UPDATE").is_some()
         || std::env::var_os("STATEROOT_TEST_CMD_PROBES").is_some()
@@ -197,6 +218,9 @@ fn launchd_plist_path() -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 fn register(ctx: &Ctx) -> Result<String> {
+    if cloud_owned(ctx) {
+        anyhow::bail!("{CLOUD_OWNED_SCHEDULE_SKIP}");
+    }
     let exe = std::env::current_exe()?;
     if cfg!(target_os = "windows") {
         std::fs::create_dir_all(&ctx.config_dir)?;
@@ -249,6 +273,9 @@ fn register(ctx: &Ctx) -> Result<String> {
 }
 
 fn remove(ctx: &Ctx) -> Result<Option<String>> {
+    if cloud_owned(ctx) {
+        anyhow::bail!("{CLOUD_OWNED_SCHEDULE_SKIP}");
+    }
     if cfg!(target_os = "windows") {
         match run_quiet("schtasks", ["/delete", "/f", "/tn", TASK_NAME]) {
             Ok(()) => {
@@ -287,7 +314,10 @@ fn remove(ctx: &Ctx) -> Result<Option<String>> {
     }
 }
 
-fn status(_ctx: &Ctx) -> String {
+fn status(ctx: &Ctx) -> String {
+    if cloud_owned(ctx) {
+        return CLOUD_OWNED_SCHEDULE_SKIP.to_string();
+    }
     if cfg!(target_os = "windows") {
         match run_quiet("schtasks", ["/query", "/tn", TASK_NAME]) {
             Ok(()) => format!("registered (Windows task `{TASK_NAME}`, daily)"),
@@ -469,5 +499,85 @@ mod tests {
         ctx.config.update.enabled = false;
         assert!(skip(&ctx, true));
         std::env::remove_var("STATEROOT_NO_AUTO_UPDATE");
+    }
+
+    #[test]
+    fn cloud_owned_continuity_blocks_schedule_mutations_for_all_registration_sources() {
+        let _guard = crate::test_env::env_lock();
+        for (label, registration, heartbeat) in [
+            (
+                "registration only (heartbeat offline)",
+                Some("0.1.10-dev.25+cloud"),
+                None,
+            ),
+            (
+                "offline heartbeat marker only",
+                None,
+                Some("0.1.10-dev.25+cloud"),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(version) = registration {
+                std::fs::write(
+                    continuity::service_registration_path(dir.path()),
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "schema_version": "stateroot.continuity-registration.v1",
+                        "kind": "detached",
+                        "installed_at": "2026-01-01T00:00:00Z",
+                        "exe": "/cloud/bin/stateroot",
+                        "config_home": dir.path().display().to_string(),
+                        "build_version": version,
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            if let Some(version) = heartbeat {
+                std::fs::write(
+                    continuity::service_heartbeat_path(dir.path()),
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "schema_version": "stateroot.continuity-heartbeat.v1",
+                        "pid": u32::MAX - 1,
+                        "beat_at": "2020-01-01T00:00:00Z",
+                        "version": version,
+                        "exe": "/cloud/bin/stateroot",
+                        "config_home": dir.path().display().to_string(),
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            let ctx = Ctx {
+                cwd: dir.path().to_path_buf(),
+                config_dir: dir.path().to_path_buf(),
+                config: Default::default(),
+            };
+            assert!(
+                skip(&ctx, true),
+                "{label}: even Windows rearm cannot override"
+            );
+            let error = register(&ctx).unwrap_err().to_string();
+            assert!(
+                error.contains("Cloud-owned (+cloud marker)"),
+                "{label}: {error}"
+            );
+            let error = remove(&ctx).unwrap_err().to_string();
+            assert!(
+                error.contains("Cloud-owned (+cloud marker)"),
+                "{label}: {error}"
+            );
+            let detail = ensure_registered(&ctx)
+                .expect("cloud ownership returns an explicit skip result")
+                .expect("skip is not an error");
+            assert!(
+                detail.contains("Cloud-owned (+cloud marker)"),
+                "{label}: {detail}"
+            );
+            assert!(
+                status(&ctx).contains("Cloud-owned (+cloud marker)"),
+                "{label}"
+            );
+            assert!(!dir.path().join(WINDOWS_LAUNCHER).exists(), "{label}");
+        }
     }
 }

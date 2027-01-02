@@ -9,6 +9,8 @@ use super::{mcp_catalog::Catalog, Ctx};
 
 /// Tool definitions shared by `tools/list` and `stateroot mcp tools`.
 pub const TOOL_DEFS: &[(&str, &str, &str)] = &[
+    ("peer_message", "Send a short ask, notify or reply with optional project-relative file paths. Requires a registered native session. Use to for asks/notices and thread for replies. Reuse request_id on retry.", r#"{"type":"object","additionalProperties":false,"properties":{"action":{"type":"string","enum":["ask","notify","reply"]},"text":{"type":"string"},"to":{"type":"string"},"to_project":{"type":"string"},"thread":{"type":"string"},"mode":{"type":"string","enum":["followup","steer"]},"request_id":{"type":"string","format":"uuid"},"attach":{"type":"array","maxItems":8,"items":{"type":"string"}}},"required":["action","text"]}"#),
+    ("peer_attachment", "List files addressed to this native session. Provide a one-based index and a new project-relative output file to verify and save one attachment.", r#"{"type":"object","additionalProperties":false,"properties":{"thread":{"type":"string"},"index":{"type":"integer","minimum":1},"out":{"type":"string"}},"required":["thread"]}"#),
     (
         "memory_save",
         "Save a durable fact into curated MEMORY.md (add alias). scope=project writes the current project's memory; scope=user writes ~/.stateroot/memories/MEMORY.md. target=user writes USER.md. Prefer the `memory` tool for replace/remove. Not taste — those go to learn_record.",
@@ -165,7 +167,14 @@ pub(super) async fn serve(ctx: &Ctx, route: Option<&super::plugin::Route>) -> an
                     .cloned()
                     .unwrap_or(json!({}));
                 let external = caller_harness != "statesmith" && caller_harness != "cli";
-                let mut reply = call_tool(ctx, &home, &caller_harness, external, id, name, &args);
+                let mut reply = if matches!(name, "peer_message" | "peer_attachment") {
+                    let result = super::mcp_peer::call(ctx, &caller_harness, name, &args)
+                        .await
+                        .unwrap_or_else(|err| json!({"error":err.to_string()}));
+                    tool_result(id, result)
+                } else {
+                    call_tool(ctx, &home, &caller_harness, external, id, name, &args)
+                };
                 if let Some(call) = call {
                     call.finish(&mut catalog.usage, "stateroot", &caller_harness, &mut reply);
                 }

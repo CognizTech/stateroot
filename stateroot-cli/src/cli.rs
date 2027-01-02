@@ -181,7 +181,8 @@ pub enum Command {
         tag: Option<String>,
         /// Manage the OS-level daily auto-update schedule (Task Scheduler /
         /// cron / launchd). `install` registers it, `remove` unregisters,
-        /// `status` reports.
+        /// `status` reports. Left unchanged while a Cloud-owned (+cloud)
+        /// continuity service is configured.
         #[arg(long, value_enum)]
         schedule: Option<crate::commands::update_schedule::ScheduleAction>,
     },
@@ -221,7 +222,10 @@ pub enum Command {
     /// Schedule automatic agent work once, on an interval or using cron.
     Schedule(Box<ObligationArgs>),
     /// Manage the per-user background continuity service (deterministic
-    /// reconciliation of every registered project).
+    /// reconciliation of every registered project). Automatic install,
+    /// self-update rearm, setup, scheduled updates and automatic recovery
+    /// never stop or re-register a Cloud-owned (+cloud marker) service;
+    /// an explicit `stateroot service install` is the migration path.
     Service(ServiceArgs),
     /// Append-only adoption of session evidence between initialized projects.
     Transplant(TransplantArgs),
@@ -321,7 +325,7 @@ pub struct CreatePeer {
     pub foreground: bool,
 }
 
-#[derive(Debug, Args, Clone)]
+#[derive(Debug, Args, Clone, Default)]
 pub struct PeerLinks {
     /// Relationship to an earlier exchange: followup, correction, retry or duplicate
     #[arg(long, value_name = "RELATION", requires = "relates_to")]
@@ -387,6 +391,9 @@ pub enum PeerAction {
         /// Exact peer address or delegate:<exact-id>, plan:<id>, fork:<name>, trunk:<harness>.
         to: String,
         question: String,
+        /// Registered destination project directory. Use an exact peer address for this route.
+        #[arg(long, value_name = "DIR")]
+        to_project: Option<PathBuf>,
         /// Request work on this approved plan in the sending checkout. The peer must confirm.
         #[arg(long)]
         plan: Option<String>,
@@ -396,6 +403,9 @@ pub enum PeerAction {
         /// Reuse this UUID when retrying the same send to this recipient.
         #[arg(long)]
         request_id: Option<uuid::Uuid>,
+        /// Attach a file by path. Repeat for each file. Bytes are stored, never a text chunk.
+        #[arg(long = "attach", value_name = "PATH")]
+        attach: Vec<PathBuf>,
         #[command(flatten)]
         links: PeerLinks,
     },
@@ -422,6 +432,9 @@ pub enum PeerAction {
         answer: String,
         #[arg(long, default_value = "followup")]
         mode: stateroot_core::peers::DeliveryMode,
+        /// Attach a file by path. Repeat for each file. Bytes are stored, never a text chunk.
+        #[arg(long = "attach", value_name = "PATH")]
+        attach: Vec<PathBuf>,
     },
     /// Send a one-way update without requesting an answer
     Notify {
@@ -435,8 +448,21 @@ pub enum PeerAction {
         mode: stateroot_core::peers::DeliveryMode,
         #[arg(long)]
         request_id: Option<uuid::Uuid>,
+        /// Attach a file by path. Repeat for each file. Bytes are stored, never a text chunk.
+        #[arg(long = "attach", value_name = "PATH")]
+        attach: Vec<PathBuf>,
         #[command(flatten)]
         links: PeerLinks,
+    },
+    /// Write one received attachment to a new path
+    Fetch {
+        thread: String,
+        /// 1-based attachment index from peer show or inbox
+        #[arg(long)]
+        index: usize,
+        /// Destination file; must not already exist
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
     },
     /// Read pending messages for this session
     Inbox {
@@ -827,7 +853,15 @@ pub struct ServiceArgs {
 pub enum ServiceAction {
     /// Register the continuity service with the OS (systemd user unit /
     /// LaunchAgent / logon Scheduled Task; WSL registers a Windows-host task
-    /// when user-systemd is unavailable) and start it.
+    /// when user-systemd is unavailable) and start it. An explicit
+    /// `service install` intentionally migrates a Cloud-owned (`+cloud`
+    /// marker in registration.build_version or heartbeat.version) continuity
+    /// service to this binary. Ownership is marker-based, not inferred from
+    /// PATH or executable paths, and an offline heartbeat remains protected.
+    /// Ordinary commands, install, self-update rearm and scheduled updates
+    /// never stop or re-register a Cloud-owned service. Existing platform
+    /// manager verification limitations still apply (for example native
+    /// launchd mutation remains fail-closed on this build).
     Install,
     /// Unregister the continuity service from the OS and stop it.
     Remove,

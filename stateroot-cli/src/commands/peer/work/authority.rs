@@ -207,14 +207,7 @@ impl Grant {
 
 pub(super) fn verify_caller(peer: &Peer) -> Result<()> {
     // Reject an explicitly different native session even if it knows --as.
-    let key = match peer.harness.as_str() {
-        "codex" | "chatgpt-work" => "CODEX_THREAD_ID",
-        "claude" => "CLAUDE_CODE_SESSION_ID",
-        "cursor" => "CURSOR_CONVERSATION_ID",
-        "codebuddy" | "workbuddy" => "CODEBUDDY_SESSION_ID",
-        _ => return Ok(()),
-    };
-    if let Some(session) = std::env::var(key).ok().filter(|s| !s.is_empty()) {
+    if let Some(session) = super::super::native_session(&peer.harness) {
         ensure!(
             peer.session == session,
             "native session does not match the peer"

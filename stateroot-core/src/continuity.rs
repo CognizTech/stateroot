@@ -228,6 +228,17 @@ fn read_delegations(project_dir: &Path) -> (Vec<DelegationView>, Vec<DegradedDel
 
 pub const SERVICE_REGISTRATION_FILE: &str = "continuity-service.registration.json";
 pub const SERVICE_HEARTBEAT_FILE: &str = "continuity-service.heartbeat.json";
+/// Build-metadata marker carried by Cloud continuity builds. Ownership is
+/// recognized only from the persisted registration/heartbeat version fields,
+/// never from executable names or paths.
+pub const CLOUD_OWNER_MARKER: &str = "+cloud";
+
+/// True when a persisted build/version string carries the Cloud owner marker.
+pub fn is_cloud_owner_version(version: &str) -> bool {
+    version
+        .split_once(CLOUD_OWNER_MARKER)
+        .is_some_and(|(_, rest)| rest.is_empty() || rest.starts_with(['.', '-']))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceRegistration {
@@ -249,6 +260,12 @@ pub struct ServiceRegistration {
     pub exe_identity: String,
     #[serde(default)]
     pub build_version: String,
+}
+
+impl ServiceRegistration {
+    pub fn cloud_owned(&self) -> bool {
+        is_cloud_owner_version(&self.build_version)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +296,32 @@ pub struct ServiceHeartbeat {
     pub exe_identity: String,
     #[serde(default)]
     pub projects_scanned: usize,
+}
+
+impl ServiceHeartbeat {
+    pub fn cloud_owned(&self) -> bool {
+        is_cloud_owner_version(&self.version)
+    }
+}
+
+/// A stale or partial registration can still identify the service owner.
+/// Preserve a marker even when a legacy record has no executable path.
+/// Read each record once, without requiring a live process or config lookup.
+pub fn cloud_service_executables(config_dir: &Path) -> impl Iterator<Item = String> {
+    [
+        (service_registration_path(config_dir), "build_version"),
+        (service_heartbeat_path(config_dir), "version"),
+    ]
+    .into_iter()
+    .filter_map(|(path, field)| {
+        let record: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        is_cloud_owner_version(record.get(field)?.as_str()?)
+            .then(|| record["exe"].as_str().unwrap_or_default().to_owned())
+    })
+}
+
+pub fn service_cloud_owned(config_dir: &Path) -> bool {
+    cloud_service_executables(config_dir).next().is_some()
 }
 
 pub fn service_registration_path(config_dir: &Path) -> PathBuf {
@@ -1234,6 +1277,93 @@ pub fn needs_attention_markdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_owner_marker_uses_registration_or_heartbeat_version_without_liveness() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(!service_cloud_owned(home.path()));
+        assert!(is_cloud_owner_version("0.1.10-dev.25+cloud"));
+        assert!(!is_cloud_owner_version("0.1.10-dev.25"));
+        assert!(!is_cloud_owner_version(""));
+        assert!(!is_cloud_owner_version("0.3.0+cloudless"));
+        assert!(is_cloud_owner_version("0.3.0-dev.25+cloud"));
+
+        let registration = |version: &str| {
+            serde_json::json!({
+                "schema_version": "stateroot.continuity-registration.v1",
+                "kind": "detached",
+                "installed_at": now_rfc3339(),
+                "exe": "/cloud/bin/stateroot",
+                "config_home": home.path().display().to_string(),
+                "build_version": version,
+            })
+        };
+        std::fs::write(
+            service_registration_path(home.path()),
+            serde_json::to_vec(&registration("0.1.10-dev.25+cloud")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            service_cloud_owned(home.path()),
+            "registration marker protects while heartbeat is offline/absent"
+        );
+
+        std::fs::write(
+            service_registration_path(home.path()),
+            serde_json::to_vec(&registration("0.1.10-dev.25")).unwrap(),
+        )
+        .unwrap();
+        assert!(!service_cloud_owned(home.path()));
+
+        std::fs::write(
+            service_heartbeat_path(home.path()),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": "stateroot.continuity-heartbeat.v1",
+                "pid": u32::MAX - 1,
+                "beat_at": "2020-01-01T00:00:00Z",
+                "version": "0.1.10-dev.25+cloud",
+                "exe": "/cloud/bin/stateroot",
+                "config_home": home.path().display().to_string(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            service_cloud_owned(home.path()),
+            "heartbeat marker protects even when first registration is not Cloud-owned/stale"
+        );
+
+        std::fs::remove_file(service_registration_path(home.path())).unwrap();
+        assert!(
+            service_cloud_owned(home.path()),
+            "heartbeat marker alone protects an offline/unregistered Cloud owner"
+        );
+
+        std::fs::write(
+            service_heartbeat_path(home.path()),
+            br#"{"version":"0.1.10-dev.25+cloud"}"#,
+        )
+        .unwrap();
+        assert!(
+            service_cloud_owned(home.path()),
+            "minimal persisted marker field still protects"
+        );
+
+        std::fs::write(
+            service_heartbeat_path(home.path()),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": "stateroot.continuity-heartbeat.v1",
+                "pid": u32::MAX - 1,
+                "beat_at": "2020-01-01T00:00:00Z",
+                "version": "0.1.10-dev.25",
+                "exe": "/cloud/bin/stateroot",
+                "config_home": home.path().display().to_string(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!service_cloud_owned(home.path()));
+    }
 
     #[test]
     fn fresh_heartbeat_without_process_identity_stays_explicitly_unknown() {

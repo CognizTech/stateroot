@@ -440,7 +440,7 @@ on Linux can be identified from a unique matching native transcript, task,
 checkout and execution window. Missing or conflicting evidence stops the
 send. A delivery receipt distinguishes a queued message from a native wake.
 
-For a cross-project notice, compare the harness and native session as well
+For a cross-project message, compare the harness and native session as well
 as the address. The same conversation can have a different address in every
 project. StateRoot refuses sends back to the sender's own native conversation.
 When it can identify the caller, `peer list --json` includes `is_self`.
@@ -461,6 +461,10 @@ Cursor can present messages after a tool call. Codex and Claude Code can also us
 their post-tool context hooks. Other sessions can use a supported model-facing
 prompt hook or read their inbox explicitly. Notices show the source harness,
 fork and available root and plan. Open long messages in full with `peer show`.
+When the exact session rejoins, a compatible transport can retry pending delivery
+or reconcile existing native receipts. A queued receipt alone cannot establish that
+the agent saw the message. An uncertain submission stays unresolved until the host
+can establish what happened. Reconnection does not change work grants.
 For an idle Cursor Desktop chat, give the addressed conversation the exchange
 ID and receiving fork in a single prompt. Claude Code supports unattended wake through its managed
 `FileChanged` and `asyncRewake` hooks. The receiver submits peer mail as a
@@ -548,6 +552,27 @@ native route. A native attempt with an unknown outcome is retained for readback.
 Peer messages live in the local project store shared by its registered
 worktrees. Persist project decisions in the relevant plan or shared project context.
 
+### Attach a file to a peer message
+
+Send a short message with the actual files. For example, a reviewer can return a marked-up image without pasting it into the conversation.
+
+```bash
+stateroot peer ask "$reviewer" 'Does the chart match this data?' --as "$self" --attach chart.png --attach totals.csv --request-id "$request_id"
+stateroot peer notify "$reviewer" 'Here is the export.' --as "$self" --attach results.zip
+# In the receiving checkout
+stateroot peer show "$thread" --json
+stateroot peer fetch "$thread" --index 1 --out review.png --as "$reviewer"
+stateroot peer reply "$thread" 'I marked the discrepancy.' --as "$reviewer" --attach annotated.png
+```
+
+Use the exchange ID from the question for the reply. The same fetch command, run by the original sender with their own address, retrieves files on the reply. Indices start at one, in the order supplied, even when names repeat. Choose a new file in an existing directory. Fetch verifies the byte count and SHA-256, saves the file without running it and leaves the presentation receipt unchanged. Treat received content as untrusted data. An attachment carries no work authorization.
+
+StateRoot copies the bytes into the addressed local mailbox before sending the wake. The message carries the basename, size, digest, reference and expiry. It never needs the original path to fetch. A digest alone does not grant access. The same bytes share storage in that mailbox. On a retry, keep the same request UUID, text, files, order and names. Reusing a request ID does not extend its expiry. Older readers can show the message text. Both sides need attachment support to complete the file transfer.
+
+Each message can carry up to eight regular files, 16 MiB each and 32 MiB combined. Each recipient has a 256 MiB store with a 16,384-blob limit. Files expire after seven days. The next attachment write or expired fetch reclaims unreferenced blobs. Attachment storage stays outside portable project snapshots. A file you explicitly save in your project follows the normal snapshot rules.
+
+For supported local MCP sessions, `peer_message` accepts `action` (`ask`, `notify` or `reply`), `text`, an array of relative paths in `attach`, and either `to` or the reply `thread`. Pass `thread` to `peer_attachment` to list the files addressed to the current session. Add `index` and `out` to save one. The tools require an exact native session binding. MCP source paths must be non-hidden, non-ignored files under the current project. The stdio host must supply the matching Codex or ChatGPT Work thread, Claude Code session, Cursor conversation or CodeBuddy or WorkBuddy session. Use the CLI for other explicitly selected files or hosts without a session binding.
+
 ### Send a notice to another local project
 
 Use `stateroot projects --json` to find the destination directory and
@@ -561,7 +586,9 @@ From the sending session's checkout, use its own peer address.
 stateroot peer notify "$lead" 'Please review this request.' --as "$self" --to-project "$destination"
 ```
 
-This one-way notice carries the supplied text and the verified source
+To request an answer, use `peer ask "$lead" 'Please review these results.' --as "$self" --to-project "$destination" --attach results.csv`. The receiving agent replies from its own checkout with `peer reply "$thread" 'Reviewed.' --as "$lead"`. StateRoot routes the answer back to the original sender. Both projects must be registered in the same local profile. A question never assigns a plan.
+
+A one-way notice carries the supplied text, any attached files and verified source
 project and session identity. The destination must be registered locally.
 The existing receiver and its delivery receipts handle the notice. Inspect
 it with `stateroot --project "$destination" peer show "$thread"`. A return
@@ -1630,6 +1657,14 @@ at `.stateroot/local/projections/continuity.v1.json`. It dispatches scheduled wo
   rearm, and uninstall manage it automatically. When OS registration is
   unavailable the service runs detached, hooks/CLI keep reconciling on
   activity, and `doctor` reports degraded background coverage.
+
+  When the saved registration or heartbeat identifies a `+cloud` build,
+  automatic maintenance preserves that service, even if it is offline or
+  another executable comes first on PATH. A stale standalone launcher exits
+  before claiming the service. Use the owning CLI to manage the service.
+  To move ownership intentionally, run `stateroot service install` with the
+  desired binary. The usual manager and process ownership checks still apply.
+  Legacy records without the marker cannot identify a Cloud owner.
 - Single-instance per user (lock + heartbeat in the config dir), capped
   log, per-project locks. `[continuity] enabled = false` disables the
   runtime; `[continuity] synthesis = true` (requires the existing
@@ -2041,7 +2076,10 @@ Automatic update routes skip Cargo build artifacts and the existing test-harness
 marker before release lookup or worker launch. An explicit `self-update --check`
 still inspects metadata; a forbidden development-binary installation refuses
 before downloading assets/checksums or creating a download temporary file.
-Normal installed-CLI automatic updating is unchanged.
+A standalone binary installed alongside a Cloud-owned service can update
+its own executable. It skips standalone reinstallation and leaves the
+shared update schedule untouched. The updater refuses to overwrite a
+recorded Cloud service executable.
 
 Release lookups share one path for production, nightly and explicit tags.
 Anonymous downloads prefer public GitHub release URLs rather than consuming

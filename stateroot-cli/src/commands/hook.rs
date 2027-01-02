@@ -560,7 +560,9 @@ pub(super) async fn run_payload(
         && antigravity_mid_turn_settled(ctx, quirk, project_dir.as_deref(), &payload)
     {
         if let Some(project) = &project_dir {
-            HookContext::default().emit(ctx, quirk, canonical, project, &payload);
+            HookContext::default()
+                .emit(ctx, quirk, canonical, project, &payload)
+                .await;
         }
         return Ok(0);
     }
@@ -596,7 +598,9 @@ pub(super) async fn run_payload(
                 if prompt_injects || post_tool_reanchors {
                     resume_output(ctx, quirk, canonical, project_dir, &payload).await?;
                 } else if !delegated_child && peer_event_delivers(quirk, canonical) {
-                    HookContext::default().emit(ctx, quirk, canonical, project_dir, &payload);
+                    HookContext::default()
+                        .emit(ctx, quirk, canonical, project_dir, &payload)
+                        .await;
                 }
                 Ok(code)
             }
@@ -1393,7 +1397,7 @@ fn direct_merge_turn(event: &str, payload: &Value) -> bool {
 }
 
 impl HookContext {
-    fn emit(
+    async fn emit(
         mut self,
         ctx: &Ctx,
         quirk: &registry::HarnessQuirk,
@@ -1430,6 +1434,13 @@ impl HookContext {
                     }
                     Err(err) => note!("native peer receipt unavailable: {err}"),
                     Ok(false) => {}
+                }
+            }
+            // Rejoin recovery reconciles retained native admissions for this
+            // exact session before the hook offers ordinary queued mail.
+            if matches!(canonical, "session_start" | "user_prompt_submit") && !native_peer {
+                if let Err(error) = super::peer::recover_peer_claims(mail, p).await {
+                    note!("peer delivery reconciliation unavailable: {error}");
                 }
             }
             // During an active turn only explicit steering can enter via a
@@ -1982,7 +1993,9 @@ pub(super) async fn resume_output(
     };
     let mut digest = digest.unwrap_or_default();
     let initial_plan = digest.initial_plan.take();
-    let output = digest.emit(ctx, quirk, canonical, project_dir, payload);
+    let output = digest
+        .emit(ctx, quirk, canonical, project_dir, payload)
+        .await;
     if let Some(full_at) = full_at.filter(|_| output.context_emitted) {
         stateroot_core::persona_injection::confirm_output(&home, &key, full_at);
     }
@@ -2520,6 +2533,7 @@ pub(super) async fn checkpoint_from_spool(
         ) {
             if digest
                 .emit(&hook_ctx, quirk, canonical, project_dir, payload)
+                .await
                 .working_inline
             {
                 crate::telemetry::continuity_delivered(&hook_ctx.config_dir, project_dir, quirk.id);

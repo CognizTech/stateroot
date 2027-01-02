@@ -703,6 +703,458 @@ fn rearm_replaces_the_running_instance() {
     assert_eq!(reg["exe"].as_str().expect("exe"), exe.display().to_string());
 }
 
+fn write_cloud_registration(config_home: &Path, kind: &str, cloud_exe: &Path) {
+    let registration = serde_json::json!({
+        "schema_version": "stateroot.continuity-registration.v1",
+        "kind": kind,
+        "installed_at": "2026-01-01T00:00:00Z",
+        "detail": format!("Cloud fixture ({kind})"),
+        "exe": cloud_exe.display().to_string(),
+        "config_home": config_home.display().to_string(),
+        "exe_identity": "cloud-fixture-identity",
+        "build_version": "0.1.10-dev.25+cloud",
+    });
+    std::fs::write(
+        registration_path(config_home),
+        serde_json::to_vec_pretty(&registration).expect("registration json"),
+    )
+    .expect("write cloud registration");
+}
+
+fn write_cloud_heartbeat(config_home: &Path, cloud_exe: &Path) {
+    let heartbeat = serde_json::json!({
+        "schema_version": "stateroot.continuity-heartbeat.v1",
+        "pid": 0,
+        "beat_at": "2020-01-01T00:00:00Z",
+        "version": "0.1.10-dev.25+cloud",
+        "exe": cloud_exe.display().to_string(),
+        "config_home": config_home.display().to_string(),
+    });
+    std::fs::write(
+        heartbeat_path(config_home),
+        serde_json::to_vec_pretty(&heartbeat).expect("heartbeat json"),
+    )
+    .expect("write cloud heartbeat");
+}
+
+fn current_build_version(config_home: &Path, user_home: &Path, project: &Path) -> String {
+    let out = stateroot(config_home, user_home, project)
+        .arg("--version")
+        .assert()
+        .success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).expect("utf8");
+    stdout
+        .trim()
+        .strip_prefix("stateroot ")
+        .expect("stateroot --version prefix")
+        .to_string()
+}
+
+fn preserve_settings(config_home: &Path) -> (String, u64, bool) {
+    let mut config = stateroot_core::config::load_config(config_home).expect("config");
+    config.user_id = "cloud-shared-settings".into();
+    config.continuity.poll_interval_seconds = 17;
+    config.continuity.synthesis = true;
+    stateroot_core::config::save_config(config_home, &config).expect("save config");
+    (
+        config.user_id,
+        config.continuity.poll_interval_seconds,
+        config.continuity.synthesis,
+    )
+}
+
+fn assert_settings(config_home: &Path, expected: &(String, u64, bool)) {
+    let config = stateroot_core::config::load_config(config_home).expect("config after");
+    assert_eq!(config.user_id, expected.0);
+    assert_eq!(config.continuity.poll_interval_seconds, expected.1);
+    assert_eq!(config.continuity.synthesis, expected.2);
+    assert!(config.continuity.enabled);
+}
+
+#[test]
+fn cloud_owned_continuity_is_not_taken_over_by_install_or_schedule() {
+    for (label, with_registration, kind, with_heartbeat) in [
+        (
+            "registration only / heartbeat offline",
+            true,
+            "detached",
+            false,
+        ),
+        (
+            "registration and offline heartbeat",
+            true,
+            "wsl-schtasks",
+            true,
+        ),
+        (
+            "heartbeat-only marker / no registration",
+            false,
+            "detached",
+            true,
+        ),
+    ] {
+        let (config_home, user_home) = homes();
+        let project = tempfile::tempdir().expect("project");
+        init_project(config_home.path(), user_home.path(), project.path());
+        let settings = preserve_settings(config_home.path());
+        let manifest_path = project.path().join(".stateroot/manifest.json");
+        let manifest_before = std::fs::read(&manifest_path).expect("manifest");
+        let data_path = project.path().join(".stateroot/local/cloud-keep.txt");
+        std::fs::create_dir_all(data_path.parent().expect("data parent")).expect("data dir");
+        std::fs::write(&data_path, b"project-data-sentinel").expect("data");
+
+        let cloud_exe = user_home.path().join(".local/bin/stateroot");
+        std::fs::create_dir_all(cloud_exe.parent().expect("cloud parent")).expect("cloud dir");
+        std::fs::write(&cloud_exe, b"cloud-binary-fixture").expect("cloud binary");
+
+        let xdg = user_home.path().join("xdg");
+        let launcher = config_home.path().join("continuity-service.launcher.vbs");
+        let task = config_home.path().join("continuity-service.task.xml");
+        let unit = xdg.join("systemd/user/stateroot-continuity.service");
+        let plist = user_home
+            .path()
+            .join("Library/LaunchAgents/dev.stateroot.continuity.plist");
+        let sentinels: Vec<(std::path::PathBuf, &[u8])> = vec![
+            (launcher.clone(), b"cloud-launcher-sentinel"),
+            (task.clone(), b"cloud-task-sentinel"),
+            (unit.clone(), b"cloud-systemd-sentinel"),
+            (plist.clone(), b"cloud-launchd-sentinel"),
+        ];
+        for (path, body) in &sentinels {
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("sentinel dir");
+            std::fs::write(path, body).expect("sentinel");
+        }
+        if with_registration {
+            write_cloud_registration(config_home.path(), kind, &cloud_exe);
+        }
+        if with_heartbeat {
+            write_cloud_heartbeat(config_home.path(), &cloud_exe);
+        }
+        let registration_before = std::fs::read(registration_path(config_home.path())).ok();
+        let heartbeat_before = std::fs::read(heartbeat_path(config_home.path())).ok();
+
+        // Simulate an old task invoking the wrong binary. No real manager is used.
+        stateroot(config_home.path(), user_home.path(), project.path())
+            .args(["service", "run"])
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+            .success()
+            .stderr(predicates::str::contains("Cloud-owned"));
+        for command in ["start", "restart"] {
+            stateroot(config_home.path(), user_home.path(), project.path())
+                .args(["service", command])
+                .assert()
+                .failure()
+                .stderr(predicates::str::contains("Cloud-owned"));
+        }
+        let out = stateroot(config_home.path(), user_home.path(), project.path())
+            .env("HOME", user_home.path())
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("WSL_DISTRO_NAME", "Ubuntu-Fixture")
+            .args(["install", "--json"])
+            .assert()
+            .success();
+        let document: serde_json::Value =
+            serde_json::from_slice(&out.get_output().stdout).expect("install json");
+        assert_eq!(
+            document["schema_version"], "stateroot.integration-health.v1",
+            "{label}"
+        );
+        let stderr = String::from_utf8(out.get_output().stderr.clone()).expect("utf8");
+        assert!(
+            stderr.contains("Cloud-owned (+cloud marker)"),
+            "{label}: {stderr}"
+        );
+        assert!(
+            stderr.contains("auto-update schedule: skipped: Cloud-owned (+cloud marker)"),
+            "{label}: {stderr}"
+        );
+        assert_eq!(
+            std::fs::read(registration_path(config_home.path())).ok(),
+            registration_before,
+            "{label}: registration bytes must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read(heartbeat_path(config_home.path())).ok(),
+            heartbeat_before,
+            "{label}: heartbeat bytes must remain untouched"
+        );
+        for (path, body) in &sentinels {
+            assert_eq!(
+                std::fs::read(path)
+                    .expect("sentinel still present")
+                    .as_slice(),
+                *body,
+                "{label}: descriptor {} mutated",
+                path.display()
+            );
+        }
+        assert_settings(config_home.path(), &settings);
+        assert_eq!(
+            std::fs::read(&manifest_path).expect("manifest after"),
+            manifest_before,
+            "{label}: project manifest changed"
+        );
+        assert_eq!(
+            std::fs::read(&data_path).expect("data after"),
+            b"project-data-sentinel",
+            "{label}: project data changed"
+        );
+    }
+}
+
+#[test]
+fn cloud_owned_heartbeat_blocks_automatic_recovery_with_current_registration() {
+    let (config_home, user_home) = homes();
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+    let settings = preserve_settings(config_home.path());
+    stateroot(config_home.path(), user_home.path(), project.path())
+        .args(["service", "install"])
+        .assert()
+        .success();
+    let reg_before = std::fs::read(registration_path(config_home.path())).expect("registration");
+    let cloud_exe = user_home.path().join(".local/bin/stateroot");
+    std::fs::create_dir_all(cloud_exe.parent().expect("cloud parent")).expect("cloud dir");
+    std::fs::write(&cloud_exe, b"cloud-binary-fixture").expect("cloud binary");
+    write_cloud_heartbeat(config_home.path(), &cloud_exe);
+    let beat_before = std::fs::read(heartbeat_path(config_home.path())).expect("heartbeat");
+
+    let out = stateroot(config_home.path(), user_home.path(), project.path())
+        .env("HOME", user_home.path())
+        .env("XDG_CONFIG_HOME", user_home.path().join("xdg"))
+        .arg("install")
+        .assert()
+        .success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).expect("utf8");
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).expect("utf8");
+    assert!(
+        !stdout.contains("continuity service started")
+            && !stdout.contains("re-registering continuity service"),
+        "automatic recovery/rearm must not start: {stdout}"
+    );
+    assert!(
+        stderr.contains("Cloud-owned (+cloud marker)"),
+        "missing ownership note: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(registration_path(config_home.path())).expect("registration after"),
+        reg_before
+    );
+    assert_eq!(
+        std::fs::read(heartbeat_path(config_home.path())).expect("heartbeat after"),
+        beat_before
+    );
+    assert_settings(config_home.path(), &settings);
+}
+
+#[test]
+fn explicit_service_install_migrates_cloud_owned_service_and_preserves_settings_and_data() {
+    for (label, with_registration, with_heartbeat) in [
+        ("registration+offline heartbeat", true, true),
+        ("registration only", true, false),
+        ("heartbeat-only marker", false, true),
+    ] {
+        let (config_home, user_home) = homes();
+        let project = tempfile::tempdir().expect("project");
+        init_project(config_home.path(), user_home.path(), project.path());
+        let settings = preserve_settings(config_home.path());
+        let expected_version =
+            current_build_version(config_home.path(), user_home.path(), project.path());
+        let manifest_path = project.path().join(".stateroot/manifest.json");
+        let manifest_before = std::fs::read(&manifest_path).expect("manifest");
+        let data_path = project.path().join(".stateroot/local/cloud-keep.txt");
+        std::fs::create_dir_all(data_path.parent().expect("parent")).expect("data dir");
+        std::fs::write(&data_path, b"project-data-sentinel").expect("data");
+
+        let cloud_exe = user_home.path().join(".local/bin/stateroot");
+        std::fs::create_dir_all(cloud_exe.parent().expect("cloud parent")).expect("cloud dir");
+        std::fs::write(&cloud_exe, b"cloud-binary-fixture").expect("cloud binary");
+        if with_registration {
+            write_cloud_registration(config_home.path(), "detached", &cloud_exe);
+        }
+        if with_heartbeat {
+            write_cloud_heartbeat(config_home.path(), &cloud_exe);
+        }
+        assert!(
+            stateroot_core::continuity::service_cloud_owned(config_home.path()),
+            "{label}: cloud ownership fixture"
+        );
+
+        let out = stateroot(config_home.path(), user_home.path(), project.path())
+            .env("HOME", user_home.path())
+            .env("XDG_CONFIG_HOME", user_home.path().join("xdg"))
+            .env("WSL_DISTRO_NAME", "Ubuntu-Fixture")
+            .args(["service", "install"])
+            .assert()
+            .success();
+        let stderr = String::from_utf8(out.get_output().stderr.clone()).expect("utf8");
+        assert!(
+            stderr.contains("migrating Cloud-owned (+cloud marker) continuity service"),
+            "{label}: {stderr}"
+        );
+
+        let registration_bytes =
+            std::fs::read(registration_path(config_home.path())).expect("new registration");
+        let registration: stateroot_core::continuity::ServiceRegistration =
+            serde_json::from_slice(&registration_bytes).expect("registration schema");
+        assert!(!registration.cloud_owned(), "{label}");
+        assert_eq!(registration.build_version, expected_version, "{label}");
+        assert!(!registration.build_version.contains("+cloud"), "{label}");
+        let exe = assert_cmd::cargo::cargo_bin("stateroot");
+        assert_eq!(registration.exe, exe.display().to_string(), "{label}");
+        assert_eq!(
+            registration.config_home,
+            config_home.path().display().to_string(),
+            "{label}"
+        );
+        assert!(
+            !stateroot_core::continuity::service_cloud_owned(config_home.path()),
+            "{label}: ownership is now standalone"
+        );
+        assert!(
+            !heartbeat_path(config_home.path()).exists(),
+            "{label}: old Cloud heartbeat cleared"
+        );
+        assert_settings(config_home.path(), &settings);
+        assert_eq!(
+            std::fs::read(&manifest_path).expect("manifest after"),
+            manifest_before,
+            "{label}"
+        );
+        assert_eq!(
+            std::fs::read(&data_path).expect("data after"),
+            b"project-data-sentinel",
+            "{label}"
+        );
+        let status = stateroot(config_home.path(), user_home.path(), project.path())
+            .env("HOME", user_home.path())
+            .env("XDG_CONFIG_HOME", user_home.path().join("xdg"))
+            .args(["service", "status", "--json"])
+            .assert()
+            .success();
+        let payload: serde_json::Value =
+            serde_json::from_slice(&status.get_output().stdout).expect("status json");
+        assert_eq!(payload["registered"], true, "{label}");
+    }
+}
+
+#[test]
+fn explicit_service_install_clears_cloud_heartbeat_marker_on_current_standalone_registration() {
+    let (config_home, user_home) = homes();
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+    let settings = preserve_settings(config_home.path());
+    let xdg = user_home.path().join("xdg");
+    stateroot(config_home.path(), user_home.path(), project.path())
+        .env("HOME", user_home.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("WSL_DISTRO_NAME", "Ubuntu-Fixture")
+        .args(["service", "install"])
+        .assert()
+        .success();
+    let cloud_exe = user_home.path().join(".local/bin/stateroot");
+    std::fs::create_dir_all(cloud_exe.parent().expect("cloud parent")).expect("cloud dir");
+    std::fs::write(&cloud_exe, b"cloud-binary-fixture").expect("cloud binary");
+    write_cloud_heartbeat(config_home.path(), &cloud_exe);
+    assert!(stateroot_core::continuity::service_cloud_owned(
+        config_home.path()
+    ));
+
+    let out = stateroot(config_home.path(), user_home.path(), project.path())
+        .env("HOME", user_home.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("WSL_DISTRO_NAME", "Ubuntu-Fixture")
+        .args(["service", "install"])
+        .assert()
+        .success();
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).expect("utf8");
+    assert!(
+        stderr.contains("migrating Cloud-owned (+cloud marker) continuity service"),
+        "{stderr}"
+    );
+    assert!(!stateroot_core::continuity::service_cloud_owned(
+        config_home.path()
+    ));
+    assert!(!heartbeat_path(config_home.path()).exists());
+    let registration: stateroot_core::continuity::ServiceRegistration = serde_json::from_slice(
+        &std::fs::read(registration_path(config_home.path())).expect("registration"),
+    )
+    .expect("registration schema");
+    assert!(!registration.cloud_owned());
+    assert_settings(config_home.path(), &settings);
+}
+
+#[test]
+fn standalone_owned_registration_is_rearmed_by_install() {
+    let (config_home, user_home) = homes();
+    let project = tempfile::tempdir().expect("project");
+    init_project(config_home.path(), user_home.path(), project.path());
+    let settings = preserve_settings(config_home.path());
+    let expected_version =
+        current_build_version(config_home.path(), user_home.path(), project.path());
+    let old_exe = user_home.path().join(".local/bin/old-stateroot");
+    std::fs::create_dir_all(old_exe.parent().expect("old parent")).expect("old dir");
+    std::fs::write(&old_exe, b"old-standalone-binary").expect("old binary");
+    let registration = serde_json::json!({
+        "schema_version": "stateroot.continuity-registration.v1",
+        "kind": "detached",
+        "installed_at": "2026-01-01T00:00:00Z",
+        "detail": "standalone fixture",
+        "exe": old_exe.display().to_string(),
+        "config_home": config_home.path().display().to_string(),
+        "exe_identity": "old-standalone-identity",
+        "build_version": "0.1.10-dev.1",
+    });
+    std::fs::write(
+        registration_path(config_home.path()),
+        serde_json::to_vec_pretty(&registration).expect("json"),
+    )
+    .expect("write standalone registration");
+    std::fs::write(
+        heartbeat_path(config_home.path()),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": "stateroot.continuity-heartbeat.v1",
+            "pid": 0,
+            "beat_at": "2020-01-01T00:00:00Z",
+            "version": "0.1.10-dev.1",
+            "exe": old_exe.display().to_string(),
+            "config_home": config_home.path().display().to_string(),
+        }))
+        .expect("heartbeat json"),
+    )
+    .expect("write standalone heartbeat");
+    assert!(!stateroot_core::continuity::service_cloud_owned(
+        config_home.path()
+    ));
+
+    let out = stateroot(config_home.path(), user_home.path(), project.path())
+        .env("HOME", user_home.path())
+        .env("XDG_CONFIG_HOME", user_home.path().join("xdg"))
+        .arg("install")
+        .assert()
+        .success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).expect("utf8");
+    assert!(
+        stdout.contains("re-registering continuity service"),
+        "normal standalone rearm output: {stdout}"
+    );
+    let registration: stateroot_core::continuity::ServiceRegistration = serde_json::from_slice(
+        &std::fs::read(registration_path(config_home.path())).expect("registrations"),
+    )
+    .expect("registration schema");
+    let exe = assert_cmd::cargo::cargo_bin("stateroot");
+    assert_eq!(registration.build_version, expected_version);
+    assert_eq!(registration.exe, exe.display().to_string());
+    assert_eq!(
+        registration.config_home,
+        config_home.path().display().to_string()
+    );
+    assert!(!registration.cloud_owned());
+    assert!(!heartbeat_path(config_home.path()).exists());
+    assert_settings(config_home.path(), &settings);
+}
+
 /// Whether the spawned child has exited (test-local reaping probe).
 fn service_pid_gone(child: &mut Child) -> bool {
     child.try_wait().expect("wait").is_some()

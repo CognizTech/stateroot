@@ -65,6 +65,9 @@ pub fn maybe_spawn_scheduled_update(config_dir: &Path, interval_hours: i64) {
         if self_replace_refusal(&worker).is_some() {
             return;
         }
+        if cloud_owned_executable_refusal(config_dir, &worker).is_some() {
+            return;
+        }
         spawn_scheduled_update(config_dir, interval_hours, &worker);
     }
 }
@@ -815,6 +818,39 @@ fn self_replace_refusal(exe: &Path) -> Option<String> {
     })
 }
 
+fn same_executable_path(recorded: &str, target: &Path) -> bool {
+    let recorded = recorded.trim().trim_matches('"');
+    if recorded.is_empty() {
+        return false;
+    }
+    if recorded == target.display().to_string() {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(recorded),
+        std::fs::canonicalize(target),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Replacing the executable of a configured Cloud-owned continuity service
+/// would take over that service even without re-registration. Cloud ownership
+/// comes only from the persisted `+cloud` marker; the path check merely limits
+/// the refusal to the recorded service executable (standalone binaries at
+/// other paths may still update their own bytes, with rearm skipped).
+fn cloud_owned_executable_refusal(config_dir: &Path, target: &Path) -> Option<String> {
+    let recorded_match = stateroot_core::continuity::cloud_service_executables(config_dir)
+        .any(|path| same_executable_path(&path, target));
+    recorded_match.then(|| {
+        format!(
+            "refusing to self-replace the Cloud-owned (+cloud marker) continuity service executable ({}) — run `stateroot service install` explicitly to migrate",
+            target.display()
+        )
+    })
+}
+
 /// [`download_and_install`] with a quiet switch for the background path
 /// (no install output, failures only traced).
 pub async fn download_and_install_quiet(
@@ -826,6 +862,14 @@ pub async fn download_and_install_quiet(
     // Admission precedes the network: a forbidden installation is refused
     // before any asset/checksum request or download temp file.
     if let Some(message) = self_replace_refusal(&current_exe) {
+        if quiet {
+            tracing::warn!("{message}");
+        } else {
+            note_update(&message);
+        }
+        return Ok(current_exe);
+    }
+    if let Some(message) = cloud_owned_executable_refusal(&ctx.config_dir, &current_exe) {
         if quiet {
             tracing::warn!("{message}");
         } else {
@@ -850,18 +894,29 @@ pub async fn download_and_install_quiet(
     } else {
         note_update(&message);
     }
-    rearm_install(&outcome.installed_path, quiet);
+    rearm_install(&ctx.config_dir, &outcome.installed_path, quiet);
     Ok(outcome.installed_path)
 }
 
 /// A successful update re-arms harness wiring with the NEW binary: hook
 /// formats, plugins, and MCP registrations go stale across versions (the
 /// 0.1.1 hooks.json incident — the binary moved on, the wiring never
-/// migrated). Best-effort: a failed re-arm never fails the update.
-fn rearm_install(installed: &Path, quiet: bool) {
+/// migrated). Best-effort: a failed re-arm never fails the update. A
+/// configured Cloud-owned continuity service makes the standalone rearm a
+/// no-op so shared service ownership, settings and data stay untouched.
+fn rearm_install(config_dir: &Path, installed: &Path, quiet: bool) {
     if std::env::var_os("STATEROOT_SKIP_REARM").is_some()
         || std::env::var("STATEROOT_INSTALL_VIA").ok().as_deref() == Some("extension")
     {
+        return;
+    }
+    if super::service::protected_service(config_dir) {
+        let message = "Cloud-owned (+cloud marker) continuity service detected — updated binary without standalone install/rearm; service, registration, heartbeat and settings left unchanged (run `stateroot service install` explicitly to migrate)";
+        if quiet {
+            tracing::info!("{message}");
+        } else {
+            note_update(message);
+        }
         return;
     }
     let mut cmd = std::process::Command::new(installed);
@@ -984,7 +1039,9 @@ pub async fn maybe_auto_update(ctx: &Ctx) {
     // before any release lookup. Explicit `self-update` keeps its own path:
     // it still inspects metadata on demand.
     if let Ok(exe) = std::env::current_exe() {
-        if self_replace_refusal(&exe).is_some() {
+        if self_replace_refusal(&exe).is_some()
+            || cloud_owned_executable_refusal(&ctx.config_dir, &exe).is_some()
+        {
             return;
         }
     }
@@ -1495,6 +1552,109 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         path
+    }
+
+    #[test]
+    fn cloud_owned_executable_refusal_requires_marker_and_recorded_exe() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let target = dir.path().join("installed-stateroot");
+        std::fs::write(&target, b"fixture").expect("target");
+        assert!(
+            cloud_owned_executable_refusal(dir.path(), &target).is_none(),
+            "no marker: ordinary standalone binary"
+        );
+        let registration = |version: &str, exe: &Path| {
+            serde_json::json!({
+                "schema_version": "stateroot.continuity-registration.v1",
+                "kind": "detached",
+                "installed_at": "2026-01-01T00:00:00Z",
+                "exe": exe.display().to_string(),
+                "config_home": dir.path().display().to_string(),
+                "build_version": version,
+            })
+        };
+        let registration_path = stateroot_core::continuity::service_registration_path(dir.path());
+        std::fs::write(
+            &registration_path,
+            serde_json::to_vec(&registration("0.1.10-dev.25+cloud", &target)).unwrap(),
+        )
+        .expect("cloud registration");
+        let refusal = cloud_owned_executable_refusal(dir.path(), &target).expect("refusal");
+        assert!(refusal.contains("Cloud-owned (+cloud marker)"), "{refusal}");
+        assert!(refusal.contains("service install"), "{refusal}");
+        let other = dir.path().join("other-stateroot");
+        std::fs::write(&other, b"other").expect("other");
+        assert!(
+            cloud_owned_executable_refusal(dir.path(), &other).is_none(),
+            "standalone binary at a different path may still update its own bytes"
+        );
+        std::fs::write(
+            &registration_path,
+            serde_json::to_vec(&registration("0.1.10-dev.25", &target)).unwrap(),
+        )
+        .expect("standalone registration");
+        assert!(
+            cloud_owned_executable_refusal(dir.path(), &target).is_none(),
+            "standalone-owned service executable is a normal upgrade target"
+        );
+        std::fs::write(
+            stateroot_core::continuity::service_heartbeat_path(dir.path()),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": "stateroot.continuity-heartbeat.v1",
+                "pid": u32::MAX - 1,
+                "beat_at": "2020-01-01T00:00:00Z",
+                "version": "0.1.10-dev.25+cloud",
+                "exe": target.display().to_string(),
+                "config_home": dir.path().display().to_string(),
+            }))
+            .unwrap(),
+        )
+        .expect("offline cloud heartbeat");
+        assert!(
+            cloud_owned_executable_refusal(dir.path(), &target).is_some(),
+            "heartbeat.version marker protects the recorded executable even offline"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rearm_install_skips_cloud_owned_service_but_runs_for_standalone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tmp");
+        let marker = dir.path().join("rearm-ran");
+        let stub = dir.path().join("installed-stateroot");
+        std::fs::write(
+            &stub,
+            format!("#!/bin/sh\nprintf ran > '{}'\n", marker.display()),
+        )
+        .expect("stub");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub");
+        let registration_path = stateroot_core::continuity::service_registration_path(dir.path());
+        std::fs::write(
+            &registration_path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": "stateroot.continuity-registration.v1",
+                "kind": "detached",
+                "installed_at": "2026-01-01T00:00:00Z",
+                "exe": "/cloud/bin/stateroot",
+                "config_home": dir.path().display().to_string(),
+                "build_version": "0.1.10-dev.25+cloud",
+            }))
+            .unwrap(),
+        )
+        .expect("cloud registration");
+        rearm_install(dir.path(), &stub, true);
+        assert!(
+            !marker.exists(),
+            "Cloud-owned service must not trigger standalone install/rearm"
+        );
+        std::fs::remove_file(&registration_path).expect("remove cloud registration");
+        rearm_install(dir.path(), &stub, true);
+        assert!(
+            marker.exists(),
+            "normal standalone update still re-arms install"
+        );
     }
 
     #[cfg(unix)]

@@ -207,6 +207,9 @@ pub(super) async fn bind(
 ) -> Result<()> {
     Native::open(socket).await?.thread(peer, checkout).await?;
     mail.bind_codex_socket(&peer.address, socket)?;
+    if let Err(error) = super::peer::recover_peer(mail, peer).await {
+        tracing::debug!("Codex peer recovery unavailable: {error:#}");
+    }
     Ok(())
 }
 
@@ -556,6 +559,7 @@ struct PendingRetry {
     original_client_id: String,
     retry_messages: Vec<Message>,
     saw_native: bool,
+    allow_retry: bool,
 }
 
 enum RetryReconcile {
@@ -627,10 +631,22 @@ async fn reconcile_pending_retry(
     if retry.saw_native {
         return Ok(RetryReconcile::Unknown(UNCERTAIN_WAKE));
     }
+    if !retry.allow_retry {
+        // Missing, legacy or changed host-generation evidence cannot prove
+        // the original submission is absent. Keep the retained attempt intact.
+        return Ok(RetryReconcile::Unknown(UNCERTAIN_WAKE));
+    }
     let retry_prompt = batch_prompt(checkout, peer, &retry.record.route, &retry.retry_messages)?;
     let retry_client_id = batch_client_id(&retry.retry_messages, peer);
     if retry_client_id == retry.original_client_id && retry_prompt != retry.original_prompt {
         return Ok(RetryReconcile::Unknown(UNCERTAIN_WAKE));
+    }
+    let mut dispatch_guards = Vec::new();
+    for message in &retry.retry_messages {
+        let Some(guard) = mail.try_dispatch(message)? else {
+            return Ok(RetryReconcile::Unknown(super::peer::LIVE_RECEIVER));
+        };
+        dispatch_guards.push(guard);
     }
     for message in &retry.retry_messages {
         mail.reset_unpresented_native_attempt(message)?;
@@ -643,6 +659,7 @@ async fn reconcile_pending_retry(
         None,
         Some("retrying requested batch with identical native identity"),
     )?;
+    drop(dispatch_guards);
     Ok(RetryReconcile::ProvenAbsent(retry.retry_messages.clone()))
 }
 
@@ -671,6 +688,9 @@ pub(super) async fn wake_batch(
     let mut retry: Option<PendingRetry> = None;
     let mut retry_threads: Option<Vec<String>> = None;
     let mut host_unavailable = false;
+    let mut live_claim = false;
+    let mut preflight_queue: Option<CodexQueue> = None;
+    let mut preflight_ordinary = true;
     for record in mail.activation_pending(&resolved)? {
         if !record.route.starts_with("codex") {
             mail.update_activation(
@@ -689,17 +709,44 @@ pub(super) async fn wake_batch(
             // cannot contain the old submission anymore, so retained
             // unpresented rows may be submitted again with their exact
             // original identity and content.
+            let mut unpresented = Vec::new();
             for thread in &record.threads {
                 if let Some(delivery) = mail.delivery_by_thread(&resolved, thread)? {
                     if delivery.message.to == resolved.address && !delivery.presented {
-                        mail.reset_unpresented_native_attempt(&delivery.message)?;
-                        if !candidates
-                            .iter()
-                            .any(|message| message.thread == delivery.message.thread)
-                        {
-                            candidates.push(delivery.message);
-                        }
+                        unpresented.push(delivery.message);
                     }
+                }
+            }
+            if preflight_queue.is_none() {
+                let ordinary = unpresented.iter().all(super::peer::ordinary_pointer_wake);
+                let Some(queue) = connect_queue(mail, &resolved, &checkout, ordinary).await? else {
+                    host_unavailable = true;
+                    continue;
+                };
+                preflight_ordinary = ordinary;
+                preflight_queue = Some(queue);
+            }
+            let mut guards = Vec::new();
+            let mut claimed = false;
+            for message in &unpresented {
+                match mail.try_dispatch(message)? {
+                    Some(guard) => guards.push(guard),
+                    None => {
+                        claimed = true;
+                        break;
+                    }
+                }
+            }
+            if claimed {
+                // A live receiver still owns this row. Keep the old batch
+                // intact and do not resubmit until that claim settles.
+                live_claim = true;
+                continue;
+            }
+            for message in unpresented {
+                mail.reset_unpresented_native_attempt(&message)?;
+                if !candidates.iter().any(|item| item.thread == message.thread) {
+                    candidates.push(message);
                 }
             }
             mail.update_activation(
@@ -710,6 +757,7 @@ pub(super) async fn wake_batch(
                 None,
                 Some("native host changed"),
             )?;
+            drop(guards);
             continue;
         }
         if !host_live || relation == HostRelation::Absent {
@@ -787,8 +835,12 @@ pub(super) async fn wake_batch(
                 original_client_id,
                 retry_messages: unpresented,
                 saw_native,
+                allow_retry: host_live && relation == HostRelation::Unchanged,
             });
         }
+    }
+    if live_claim {
+        return Ok(Some(super::peer::LIVE_RECEIVER));
     }
     if let Some(retry_batch) = retry.as_ref() {
         match reconcile_pending_retry(mail, &resolved, &checkout, retry_batch).await? {
@@ -801,6 +853,7 @@ pub(super) async fn wake_batch(
             }
         }
     }
+    super::peer::sort_pending_for_wake(&mut candidates);
     // A retained follow-up must not start a second native admission while an
     // earlier accepted activation for this exact recipient is unpresented.
     if retry_threads.is_none() {
@@ -903,16 +956,39 @@ pub(super) async fn wake_batch(
     let ordinary = eligible.iter().all(super::peer::ordinary_pointer_wake);
     #[cfg(not(target_os = "linux"))]
     let ordinary = true;
-    let Some(mut queue) = connect_queue(mail, &resolved, &checkout, ordinary).await? else {
+    let queue = if preflight_queue.is_some() && ordinary == preflight_ordinary {
+        preflight_queue
+    } else {
+        connect_queue(mail, &resolved, &checkout, ordinary).await?
+    };
+    let Some(mut queue) = queue else {
         return Ok(None);
     };
-    eligible.retain(|message| {
-        !mail
-            .delivery(message)
-            .is_ok_and(|delivery| delivery.presented)
-    });
+    let mut _dispatch_guards = Vec::new();
+    let mut live_receiver = false;
+    let mut retained = Vec::new();
+    for message in eligible {
+        let still_queued = mail.delivery(&message).is_ok_and(|delivery| {
+            !delivery.presented && delivery.native.is_none() && delivery.state == "queued"
+        });
+        if !still_queued {
+            continue;
+        }
+        match mail.try_dispatch(&message)? {
+            Some(guard) => {
+                retained.push(message);
+                _dispatch_guards.push(guard);
+            }
+            None => live_receiver = true,
+        }
+    }
+    eligible = retained;
     if eligible.is_empty() {
-        return Ok(Some("Already presented to the receiving session."));
+        return Ok(Some(if live_receiver {
+            super::peer::LIVE_RECEIVER
+        } else {
+            "Already presented to the receiving session."
+        }));
     }
     let prompt = batch_prompt(&checkout, &resolved, queue.route, &eligible)?;
     let batch = uuid::Uuid::now_v7().to_string();
@@ -1268,14 +1344,9 @@ async fn bind_loaded_thread(thread: Value, socket: PathBuf) -> Result<()> {
     };
     let mailbox = Mailbox::open(&checkout)?;
     let peer = mailbox.join("codex", session)?;
-    if mailbox.bind_codex_socket(&peer.address, &socket)? {
-        for message in mailbox.inbox(&peer, usize::MAX)? {
-            let (_, receipt) = mailbox.codex_wake_paths(&message)?;
-            if !receipt.try_exists()? {
-                super::peer::wake(&mailbox, &message).await?;
-                break;
-            }
-        }
+    mailbox.bind_codex_socket(&peer.address, &socket)?;
+    if let Err(error) = super::peer::recover_peer(&mailbox, &peer).await {
+        tracing::debug!("Codex restored thread peer recovery unavailable: {error:#}");
     }
     Ok(())
 }
